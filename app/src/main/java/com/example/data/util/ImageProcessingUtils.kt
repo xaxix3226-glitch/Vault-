@@ -1,0 +1,380 @@
+package com.example.data.util
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.PointF
+import android.media.ExifInterface
+import android.net.Uri
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.UUID
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+enum class EnhanceFilter {
+    ORIGINAL,
+    ENHANCE,
+    BLACK_AND_WHITE
+}
+
+data class QuadPoints(
+    val topLeft: PointF = PointF(0.05f, 0.05f),
+    val topRight: PointF = PointF(0.95f, 0.05f),
+    val bottomRight: PointF = PointF(0.95f, 0.95f),
+    val bottomLeft: PointF = PointF(0.05f, 0.95f)
+)
+
+data class ImagePage(
+    val id: String = UUID.randomUUID().toString(),
+    val uri: Uri,
+    val initialExifRotation: Int = 0,
+    val manualRotationDegrees: Int = 0,
+    val filter: EnhanceFilter = EnhanceFilter.ORIGINAL,
+    val brightness: Float = 0f, // -100f to +100f
+    val contrast: Float = 0f,   // -100f to +100f
+    val perspectiveQuad: QuadPoints? = null,
+    val isScreenshot: Boolean = false,
+    val isAutoTrimmed: Boolean = false
+) {
+    val totalRotation: Int
+        get() = (initialExifRotation + manualRotationDegrees) % 360
+}
+
+object ImageProcessingUtils {
+
+    /**
+     * Reads EXIF orientation from an image URI and returns rotation degrees (0, 90, 180, 270).
+     */
+    fun getExifOrientationDegrees(context: Context, uri: Uri): Int {
+        return try {
+            val inputStream: InputStream? = context.contentResolver.openInputStream(uri)
+            inputStream?.use { stream ->
+                val exifInterface = ExifInterface(stream)
+                when (exifInterface.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            } ?: 0
+        } catch (e: Exception) {
+            0
+        }
+    }
+
+    /**
+     * Checks if an image is likely a device screenshot based on filename or aspect ratio.
+     */
+    fun isScreenshotUri(uri: Uri, width: Int, height: Int): Boolean {
+        val uriStr = uri.toString().lowercase()
+        val pathSegment = uri.lastPathSegment?.lowercase() ?: ""
+        val matchesName = uriStr.contains("screenshot") || uriStr.contains("screen_shot") ||
+            uriStr.contains("screencap") || pathSegment.contains("screenshot")
+
+        if (matchesName) return true
+        if (width > 0 && height > 0) {
+            val ratio = max(width, height).toFloat() / kotlin.math.min(width, height).toFloat()
+            // Typical mobile screen aspect ratios: 16:9 (1.78) to 22:9 (2.44)
+            return ratio in 1.70f..2.55f
+        }
+        return false
+    }
+
+    /**
+     * Trims standard status bar (~3.5%) and navigation bar (~5%) from a screenshot bitmap.
+     */
+    fun autoTrimScreenshot(source: Bitmap): Bitmap {
+        val isPortrait = source.height >= source.width
+        return try {
+            if (isPortrait) {
+                val trimTop = (source.height * 0.038f).roundToInt().coerceAtLeast(0)
+                val trimBottom = (source.height * 0.052f).roundToInt().coerceAtLeast(0)
+                val newHeight = source.height - trimTop - trimBottom
+                if (newHeight > 100) {
+                    Bitmap.createBitmap(source, 0, trimTop, source.width, newHeight)
+                } else {
+                    source
+                }
+            } else {
+                val trimSides = (source.width * 0.04f).roundToInt().coerceAtLeast(0)
+                val newWidth = source.width - (trimSides * 2)
+                if (newWidth > 100) {
+                    Bitmap.createBitmap(source, trimSides, 0, newWidth, source.height)
+                } else {
+                    source
+                }
+            }
+        } catch (e: Exception) {
+            source
+        }
+    }
+
+    /**
+     * Rotates a bitmap by specified degrees (0, 90, 180, 270).
+     */
+    fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
+        if (degrees % 360 == 0) return source
+        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
+    /**
+     * Warps 4 quadrilateral corner points (normalized 0f..1f) to flatten a photographed page.
+     */
+    fun warpQuadToRect(source: Bitmap, quad: QuadPoints): Bitmap {
+        return try {
+            val w = source.width.toFloat()
+            val h = source.height.toFloat()
+
+            val src = floatArrayOf(
+                quad.topLeft.x * w, quad.topLeft.y * h,
+                quad.topRight.x * w, quad.topRight.y * h,
+                quad.bottomRight.x * w, quad.bottomRight.y * h,
+                quad.bottomLeft.x * w, quad.bottomLeft.y * h
+            )
+
+            // Compute output dimensions based on average width and height of the quad
+            val topWidth = hypot(src[2] - src[0], src[3] - src[1])
+            val bottomWidth = hypot(src[4] - src[6], src[5] - src[7])
+            val avgWidth = max(topWidth, bottomWidth).roundToInt().coerceIn(200, 4000)
+
+            val leftHeight = hypot(src[6] - src[0], src[7] - src[1])
+            val rightHeight = hypot(src[4] - src[2], src[5] - src[3])
+            val avgHeight = max(leftHeight, rightHeight).roundToInt().coerceIn(200, 4000)
+
+            val dst = floatArrayOf(
+                0f, 0f,
+                avgWidth.toFloat(), 0f,
+                avgWidth.toFloat(), avgHeight.toFloat(),
+                0f, avgHeight.toFloat()
+            )
+
+            val matrix = Matrix()
+            matrix.setPolyToPoly(src, 0, dst, 0, 4)
+
+            val warped = Bitmap.createBitmap(avgWidth, avgHeight, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(warped)
+            canvas.drawColor(Color.WHITE)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(source, matrix, paint)
+            warped
+        } catch (e: Exception) {
+            e.printStackTrace()
+            source
+        }
+    }
+
+    /**
+     * Applies enhancement filters (Enhance, Black & White) and brightness/contrast sliders.
+     */
+    fun applyEnhancements(
+        source: Bitmap,
+        filter: EnhanceFilter,
+        brightness: Float, // -100 to 100
+        contrast: Float    // -100 to 100
+    ): Bitmap {
+        if (filter == EnhanceFilter.ORIGINAL && brightness == 0f && contrast == 0f) {
+            return source
+        }
+
+        return try {
+            val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+            val cm = ColorMatrix()
+
+            when (filter) {
+                EnhanceFilter.ORIGINAL -> {
+                    // Start identity
+                }
+                EnhanceFilter.ENHANCE -> {
+                    // Brighten shadows, boost contrast slightly for textbook clarity
+                    val contrastScale = 1.35f
+                    val translate = (-0.5f * contrastScale + 0.5f) * 255f + 15f
+                    cm.set(
+                        floatArrayOf(
+                            contrastScale, 0f, 0f, 0f, translate,
+                            0f, contrastScale, 0f, 0f, translate,
+                            0f, 0f, contrastScale, 0f, translate,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                }
+                EnhanceFilter.BLACK_AND_WHITE -> {
+                    // High-contrast B&W text threshold
+                    cm.setSaturation(0f)
+                    val bwContrast = 2.4f
+                    val translate = (-0.5f * bwContrast + 0.5f) * 255f + 25f
+                    val highContrastMatrix = ColorMatrix(
+                        floatArrayOf(
+                            bwContrast, 0f, 0f, 0f, translate,
+                            0f, bwContrast, 0f, 0f, translate,
+                            0f, 0f, bwContrast, 0f, translate,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                    cm.postConcat(highContrastMatrix)
+                }
+            }
+
+            // User brightness slider adjustment (-100..100 -> translate -100..100)
+            if (brightness != 0f) {
+                val bMatrix = ColorMatrix(
+                    floatArrayOf(
+                        1f, 0f, 0f, 0f, brightness * 1.2f,
+                        0f, 1f, 0f, 0f, brightness * 1.2f,
+                        0f, 0f, 1f, 0f, brightness * 1.2f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+                cm.postConcat(bMatrix)
+            }
+
+            // User contrast slider adjustment (-100..100 -> scale 0.5..2.5)
+            if (contrast != 0f) {
+                val cScale = if (contrast > 0) 1f + (contrast / 50f) else 1f + (contrast / 150f)
+                val cTranslate = (-0.5f * cScale + 0.5f) * 255f
+                val cMatrix = ColorMatrix(
+                    floatArrayOf(
+                        cScale, 0f, 0f, 0f, cTranslate,
+                        0f, cScale, 0f, 0f, cTranslate,
+                        0f, 0f, cScale, 0f, cTranslate,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+                cm.postConcat(cMatrix)
+            }
+
+            paint.colorFilter = ColorMatrixColorFilter(cm)
+            canvas.drawBitmap(source, 0f, 0f, paint)
+            output
+        } catch (e: Exception) {
+            source
+        }
+    }
+
+    /**
+     * Saves a crop as high-quality lossless/compact WebP capped at 4000px longest side.
+     * Computes SHA-256 hash for duplicate detection.
+     * Returns Pair(absolutePath, sha256HexHash).
+     */
+    fun saveCropToWebPWithHash(
+        targetDir: File,
+        bitmap: Bitmap,
+        prefix: String
+    ): Pair<String, String>? {
+        return try {
+            if (!targetDir.exists()) targetDir.mkdirs()
+
+            // Cap longest side at 4000px
+            val longestSide = max(bitmap.width, bitmap.height)
+            val preparedBitmap = if (longestSide > 4000) {
+                val scale = 4000f / longestSide
+                val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
+                val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+            } else {
+                bitmap
+            }
+
+            val fileName = "${prefix}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.webp"
+            val file = File(targetDir, fileName)
+
+            val byteStream = ByteArrayOutputStream()
+            // Android API supports WEBP format universally
+            @Suppress("DEPRECATION")
+            preparedBitmap.compress(Bitmap.CompressFormat.WEBP, 95, byteStream)
+            val bytes = byteStream.toByteArray()
+
+            FileOutputStream(file).use { out ->
+                out.write(bytes)
+            }
+
+            // Compute SHA-256 hash
+            val digest = MessageDigest.getInstance("SHA-256")
+            val hashBytes = digest.digest(bytes)
+            val hashHex = hashBytes.joinToString("") { "%02x".format(it) }
+
+            Pair(file.absolutePath, hashHex)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    /**
+     * Computes the SHA-256 hash of an existing file.
+     */
+    fun computeFileSha256(filePath: String): String? {
+        return try {
+            val file = File(filePath)
+            if (!file.exists()) return null
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(8192)
+                var read: Int
+                while (input.read(buffer).also { read = it } != -1) {
+                    digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Auto-suggests the next question label based on previous label or standard pattern.
+     * e.g., "Q2.1" -> "Q2.2", "Q1" -> "Q2", "Q2c" -> "Q2d", "Question 3" -> "Question 4"
+     */
+    fun suggestNextLabel(previousLabel: String?, totalSavedInTopic: Int = 0): String {
+        if (previousLabel.isNullOrBlank()) {
+            return "Q${totalSavedInTopic + 1}"
+        }
+
+        val trimmed = previousLabel.trim()
+
+        // 1. Match sub-index patterns like "Q2.1" or "Paper 1 - Q3.4"
+        val subIndexRegex = Regex("^(.*\\b[A-Za-z]?\\d+\\.)(\\d+)(\\s*)$")
+        val subMatch = subIndexRegex.matchEntire(trimmed)
+        if (subMatch != null) {
+            val prefix = subMatch.groupValues[1]
+            val number = subMatch.groupValues[2].toIntOrNull() ?: 1
+            val suffix = subMatch.groupValues[3]
+            return "$prefix${number + 1}$suffix"
+        }
+
+        // 2. Match trailing letter after digits e.g. "Q1a" -> "Q1b", "Question 2b" -> "Question 2c"
+        val letterSuffixRegex = Regex("^(.*\\d+)([a-yA-Y])(\\s*)$")
+        val letterMatch = letterSuffixRegex.matchEntire(trimmed)
+        if (letterMatch != null) {
+            val prefix = letterMatch.groupValues[1]
+            val lastChar = letterMatch.groupValues[2].first()
+            val suffix = letterMatch.groupValues[3]
+            return "$prefix${lastChar + 1}$suffix"
+        }
+
+        // 3. Match trailing number e.g. "Q12" or "Question 4"
+        val trailingNumberRegex = Regex("^(.*?)(\\d+)(\\s*)$")
+        val match = trailingNumberRegex.matchEntire(trimmed)
+        if (match != null) {
+            val prefix = match.groupValues[1]
+            val number = match.groupValues[2].toLongOrNull() ?: 1L
+            val suffix = match.groupValues[3]
+            return "$prefix${number + 1}$suffix"
+        }
+
+        return "$trimmed (next)"
+    }
+}

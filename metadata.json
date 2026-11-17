@@ -1,0 +1,6 @@
+{
+  "name": "StudyVault",
+  "description": "Offline local study hub with subjects, practice topics, notes, and progress tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

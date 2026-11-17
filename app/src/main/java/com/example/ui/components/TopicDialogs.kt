@@ -1,0 +1,144 @@
+package com.example.ui.components
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.data.local.entity.TopicEntity
+import com.example.ui.theme.DangerRed
+import com.example.ui.theme.DeepTeal
+
+@Composable
+fun AddEditTopicDialog(
+    initialTopic: TopicEntity? = null,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String) -> Unit
+) {
+    var name by remember { mutableStateOf(initialTopic?.name ?: "") }
+    var isError by remember { mutableStateOf(false) }
+    val isEditing = initialTopic != null
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (isEditing) "Rename Topic" else "New Topic",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = {
+                        name = it
+                        if (isError && it.isNotBlank()) isError = false
+                    },
+                    label = { Text("Topic Name") },
+                    placeholder = { Text("e.g. Thermodynamics, Derivatives") },
+                    isError = isError,
+                    supportingText = {
+                        if (isError) {
+                            Text("Topic name cannot be empty", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("topic_name_input"),
+                    shape = RoundedCornerShape(12.dp)
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (name.isBlank()) {
+                        isError = true
+                    } else {
+                        onConfirm(name.trim())
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                modifier = Modifier.testTag("dialog_confirm_topic_button")
+            ) {
+                Text(if (isEditing) "Save Changes" else "Add Topic")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dialog_dismiss_topic_button")
+            ) {
+                Text("Cancel")
+            }
+        },
+        shape = RoundedCornerShape(20.dp)
+    )
+}
+
+@Composable
+fun DeleteTopicConfirmDialog(
+    topic: TopicEntity,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = DangerRed
+            )
+        },
+        title = {
+            Text(
+                text = "Delete \"${topic.name}\"?",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Text(
+                text = "Are you sure you want to delete this topic? Any practice questions inside it will also be deleted.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                modifier = Modifier.testTag("confirm_delete_topic_button")
+            ) {
+                Text("Delete Topic")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("cancel_delete_topic_button")
+            ) {
+                Text("Keep")
+            }
+        },
+        shape = RoundedCornerShape(20.dp)
+    )
+}
