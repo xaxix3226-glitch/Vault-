@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -63,7 +64,6 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.TopicEntity
-import com.example.ui.components.AddQuestionDialog
 import com.example.ui.components.DeleteQuestionConfirmDialog
 import com.example.ui.components.EditQuestionLabelDialog
 import com.example.ui.components.EmptyStateView
@@ -83,9 +83,8 @@ fun QuestionListScreen(
     allTopics: List<TopicEntity>,
     questions: List<QuestionEntity>,
     onBack: () -> Unit,
-    onQuestionClick: (index: Int) -> Unit,
+    onQuestionClick: (questionId: Long, index: Int) -> Unit,
     onOpenImportEngine: () -> Unit,
-    onQuickAddQuestion: (questionUri: Uri?, answerUri: Uri?, label: String?) -> Unit,
     onReplaceQuestionCrop: (questionId: Long) -> Unit,
     onReplaceAnswerCrop: (questionId: Long) -> Unit,
     onToggleFavourite: (QuestionEntity) -> Unit,
@@ -95,30 +94,45 @@ fun QuestionListScreen(
 ) {
     BackHandler { onBack() }
 
-    var showQuickAddDialog by remember { mutableStateOf(false) }
     var editingQuestionLabel by remember { mutableStateOf<QuestionEntity?>(null) }
     var movingQuestion by remember { mutableStateOf<QuestionEntity?>(null) }
     var deletingQuestion by remember { mutableStateOf<QuestionEntity?>(null) }
+
+    val currentTopicColor = remember(allTopics, currentTopicId) {
+        allTopics.firstOrNull { it.id == currentTopicId }?.color
+    }
 
     Scaffold(
         containerColor = OffWhiteBackground,
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = topicName,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${questions.size} practice ${if (questions.size == 1) "question" else "questions"}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (currentTopicColor != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(currentTopicColor))
+                                    .testTag("question_list_topic_color_dot")
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Column {
+                            Text(
+                                text = topicName,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${questions.size} practice ${if (questions.size == 1) "question" else "questions"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 },
                 navigationIcon = {
@@ -160,11 +174,9 @@ fun QuestionListScreen(
                 EmptyStateView(
                     icon = Icons.Default.Crop,
                     title = "No questions yet",
-                    message = "Import an exam paper, past test, or worksheet to crop high-resolution questions and answers.",
-                    actionLabel = "Import & Crop Questions",
-                    onActionClick = onOpenImportEngine,
-                    secondaryActionLabel = "Quick Add from Gallery",
-                    onSecondaryActionClick = { showQuickAddDialog = true }
+                    message = "Import a PDF or images to add practice questions and answers to this topic.",
+                    actionLabel = "Import & Crop",
+                    onActionClick = onOpenImportEngine
                 )
             }
         } else {
@@ -183,7 +195,7 @@ fun QuestionListScreen(
                     QuestionListItem(
                         question = question,
                         index = index,
-                        onClick = { onQuestionClick(index) },
+                        onClick = { onQuestionClick(question.id, index) },
                         onToggleFavourite = { onToggleFavourite(question) },
                         onEditLabel = { editingQuestionLabel = question },
                         onReplaceQuestionCrop = { onReplaceQuestionCrop(question.id) },
@@ -194,16 +206,6 @@ fun QuestionListScreen(
                 }
             }
         }
-    }
-
-    if (showQuickAddDialog) {
-        AddQuestionDialog(
-            onDismiss = { showQuickAddDialog = false },
-            onConfirm = { qUri, aUri, label ->
-                onQuickAddQuestion(qUri, aUri, label)
-                showQuickAddDialog = false
-            }
-        )
     }
 
     editingQuestionLabel?.let { question ->
@@ -352,7 +354,7 @@ private fun QuestionListItem(
                     onDismissRequest = { menuExpanded = false }
                 ) {
                     DropdownMenuItem(
-                        text = { Text("Replace Question Crop") },
+                        text = { Text("Replace Question Pages") },
                         leadingIcon = {
                             Icon(Icons.Default.Crop, contentDescription = null, tint = DeepTeal)
                         },
@@ -363,7 +365,7 @@ private fun QuestionListItem(
                         modifier = Modifier.testTag("menu_replace_question_crop_${question.id}")
                     )
                     DropdownMenuItem(
-                        text = { Text("Replace Answer Crop") },
+                        text = { Text("Replace Answer Pages") },
                         leadingIcon = {
                             Icon(Icons.Default.Lightbulb, contentDescription = null, tint = WarmAmber)
                         },

@@ -6,7 +6,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
- * Topic belongs to a Subject (e.g., Calculus, Thermodynamics).
+ * Topic belongs to a Subject (e.g., Calculus, Thermodynamics) and carries its own colour badge.
  */
 @Entity(
     tableName = "topics",
@@ -24,5 +24,6 @@ data class TopicEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
     val subjectId: Long,
-    val name: String
+    val name: String,
+    val color: Long = 0xFF0F766E
 )

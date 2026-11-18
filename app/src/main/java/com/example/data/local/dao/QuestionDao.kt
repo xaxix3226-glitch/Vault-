@@ -36,6 +36,9 @@ interface QuestionDao {
     @Query("SELECT * FROM questions WHERE id = :id LIMIT 1")
     fun getQuestionById(id: Long): Flow<QuestionEntity?>
 
+    @Query("SELECT * FROM questions WHERE id IN (:ids) ORDER BY id ASC")
+    fun getQuestionsByIds(ids: List<Long>): Flow<List<QuestionEntity>>
+
     @Query("SELECT * FROM questions WHERE id = :id LIMIT 1")
     suspend fun getQuestionByIdSync(id: Long): QuestionEntity?
 
@@ -99,4 +102,13 @@ interface QuestionDao {
 
     @Query("DELETE FROM questions WHERE id = :id")
     suspend fun deleteQuestionById(id: Long)
+
+    @Query("SELECT * FROM questions ORDER BY id ASC")
+    suspend fun getAllQuestionsSync(): List<QuestionEntity>
+
+    @Query("UPDATE questions SET questionImagePath = :newPath WHERE questionImagePath = :oldPath")
+    suspend fun replaceQuestionImagePathEverywhere(oldPath: String, newPath: String)
+
+    @Query("UPDATE questions SET answerImagePath = :newPath WHERE answerImagePath = :oldPath")
+    suspend fun replaceAnswerImagePathEverywhere(oldPath: String, newPath: String)
 }

@@ -377,4 +377,199 @@ object ImageProcessingUtils {
 
         return "$trimmed (next)"
     }
+
+    /**
+     * Auto-trims blank white margins at top, bottom, left, and right of a page bitmap.
+     * Leaves completely blank/transparent bitmaps untouched to avoid collapsing empty pages.
+     */
+    fun trimWhiteMargins(
+        source: Bitmap,
+        whiteThreshold: Int = 240,
+        paddingPx: Int = 8
+    ): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w < 24 || h < 24) return source
+
+        return try {
+            val pixels = IntArray(w * h)
+            source.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            var minX = w
+            var minY = h
+            var maxX = -1
+            var maxY = -1
+
+            // Fast scan using stride of 2 on large pages, refining bounds around edges
+            val step = if (w * h > 500_000) 2 else 1
+            var y = 0
+            while (y < h) {
+                val rowOffset = y * w
+                var x = 0
+                while (x < w) {
+                    val px = pixels[rowOffset + x]
+                    val a = (px ushr 24) and 0xFF
+                    if (a > 20) {
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        if (r < whiteThreshold || g < whiteThreshold || b < whiteThreshold) {
+                            if (x < minX) minX = x
+                            if (x > maxX) maxX = x
+                            if (y < minY) minY = y
+                            if (y > maxY) maxY = y
+                        }
+                    }
+                    x += step
+                }
+                y += step
+            }
+
+            if (maxX < minX || maxY < minY) {
+                return source
+            }
+
+            // Expand slightly back for step accuracy + generous readable padding
+            val pad = paddingPx + step
+            val left = (minX - pad).coerceIn(0, w - 1)
+            val top = (minY - pad).coerceIn(0, h - 1)
+            val right = (maxX + pad).coerceIn(left + 1, w)
+            val bottom = (maxY + pad).coerceIn(top + 1, h)
+
+            val cropW = right - left
+            val cropH = bottom - top
+            if (cropW < 16 || cropH < 16 || (left == 0 && top == 0 && cropW == w && cropH == h)) {
+                return source
+            }
+
+            Bitmap.createBitmap(source, left, top, cropW, cropH)
+        } catch (_: Exception) {
+            source
+        }
+    }
+
+    /**
+     * Checks whether a bitmap is effectively black & white / grayscale (no meaningful colour).
+     */
+    fun isEffectivelyGrayscale(
+        bitmap: Bitmap,
+        sampleStep: Int = 4,
+        colorTolerance: Int = 18,
+        maxColoredFraction: Float = 0.005f
+    ): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return false
+
+        return try {
+            val pixels = IntArray(w * h)
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            var sampled = 0
+            var colored = 0
+
+            var y = 0
+            while (y < h) {
+                val rowOffset = y * w
+                var x = 0
+                while (x < w) {
+                    val px = pixels[rowOffset + x]
+                    val a = (px ushr 24) and 0xFF
+                    if (a > 20) {
+                        sampled++
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        val diffRG = kotlin.math.abs(r - g)
+                        val diffGB = kotlin.math.abs(g - b)
+                        val diffRB = kotlin.math.abs(r - b)
+                        if (max(diffRG, max(diffGB, diffRB)) > colorTolerance) {
+                            colored++
+                        }
+                    }
+                    x += sampleStep
+                }
+                y += sampleStep
+            }
+
+            if (sampled == 0) return true
+            (colored.toFloat() / sampled.toFloat()) <= maxColoredFraction
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Converts a bitmap cleanly to pure luminance grayscale (R=G=B) so WebP drops chroma planes.
+     */
+    fun toGrayscaleBitmap(source: Bitmap): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= 0 || h <= 0) return source
+        return try {
+            val pixels = IntArray(w * h)
+            source.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (i in pixels.indices) {
+                val px = pixels[i]
+                val a = (px ushr 24) and 0xFF
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val lum = ((r * 299 + g * 587 + b * 114) / 1000).coerceIn(0, 255)
+                pixels[i] = (a shl 24) or (lum shl 16) or (lum shl 8) or lum
+            }
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.RGB_565)
+        } catch (_: Exception) {
+            source
+        }
+    }
+
+    /**
+     * Downscales width proportionally if wider than [maxWidthPx]. Never upscales small images.
+     */
+    fun downscaleWidthIfLarger(
+        source: Bitmap,
+        maxWidthPx: Int = StorageSettings.TARGET_MAX_WIDTH_PX
+    ): Bitmap {
+        if (source.width <= maxWidthPx || maxWidthPx <= 0) return source
+        val ratio = maxWidthPx.toFloat() / source.width.toFloat()
+        val targetH = (source.height * ratio).roundToInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, maxWidthPx, targetH, true)
+    }
+
+    /**
+     * Compresses [bitmap] to lossy WebP bytes at [quality], automatically converting
+     * monochrome/B&W pages to grayscale before encoding to save significant space.
+     */
+    fun compressToWebPBytes(
+        bitmap: Bitmap,
+        quality: Int = CompressionQuality.BALANCED.webpQuality,
+        optimizeGrayscale: Boolean = true
+    ): ByteArray {
+        val grayscaleCopy = if (optimizeGrayscale && isEffectivelyGrayscale(bitmap)) {
+            toGrayscaleBitmap(bitmap)
+        } else {
+            null
+        }
+        val target = grayscaleCopy ?: bitmap
+        return try {
+            val byteStream = ByteArrayOutputStream()
+            val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION")
+                Bitmap.CompressFormat.WEBP
+            }
+            target.compress(format, quality.coerceIn(1, 100), byteStream)
+            byteStream.toByteArray()
+        } finally {
+            if (grayscaleCopy != null && grayscaleCopy !== bitmap && !grayscaleCopy.isRecycled) {
+                grayscaleCopy.recycle()
+            }
+        }
+    }
+
+    fun computeSha256(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        return digest.digest(bytes).joinToString("") { "%02x".format(it) }
+    }
 }

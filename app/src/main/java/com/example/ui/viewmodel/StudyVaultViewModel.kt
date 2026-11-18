@@ -3,20 +3,33 @@ package com.example.ui.viewmodel
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
-import com.example.data.local.AppDatabase
+import androidx.lifecycle.viewmodel.CreationExtras
+import com.example.data.DataModule
 import com.example.data.local.dao.QuestionWithTopicInfo
+import com.example.data.local.entity.NoteAttachment
+import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
+import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
 import com.example.data.repository.StudyVaultRepository
 import com.example.data.repository.StudyVaultStats
 import com.example.data.repository.SubjectStudyMeta
+import com.example.data.util.CompressionQuality
 import com.example.data.util.ImageStorageManager
+import com.example.data.util.NoteAttachmentManager
+import com.example.data.util.RecompressionReport
+import com.example.data.util.StorageManager
+import com.example.data.util.StorageSettings
+import com.example.data.util.StorageSummary
 import com.example.ui.navigation.StudyVaultScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -26,23 +39,60 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class CompressionUiState(
+    val isRunning: Boolean = false,
+    val processed: Int = 0,
+    val total: Int = 0,
+    val lastReport: RecompressionReport? = null
+)
+
+data class PendingDuplicatePdf(
+    val subjectId: Long,
+    val folderId: Long?,
+    val prepared: NoteAttachmentManager.PreparedPdfImport
+)
+
+data class PdfImportUiState(
+    val isImporting: Boolean = false,
+    val processed: Int = 0,
+    val total: Int = 0,
+    val currentFileName: String = "",
+    val pendingDuplicates: List<PendingDuplicatePdf> = emptyList(),
+    val importErrors: List<String> = emptyList(),
+    val lastImportedCount: Int = 0
+)
 
 class StudyVaultViewModel(
     private val app: Application,
-    private val repository: StudyVaultRepository
+    private val repository: StudyVaultRepository,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
 ) : AndroidViewModel(app) {
 
-    // ---------------- Navigation Backstack ----------------
-    private val _backstack = MutableStateFlow<List<StudyVaultScreen>>(listOf(StudyVaultScreen.Home))
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.runStartupCleanup(app)
+        }
+    }
+
+    // ---------------- Navigation Backstack (Survives Rotation & Process Death) ----------------
+    private val _backstack = MutableStateFlow<List<StudyVaultScreen>>(
+        StudyVaultScreen.backstackFromJsonString(savedStateHandle["nav_backstack_json"])
+    )
     val backstack: StateFlow<List<StudyVaultScreen>> = _backstack.asStateFlow()
 
     fun navigateTo(screen: StudyVaultScreen) {
-        _backstack.value = _backstack.value + screen
+        val next = _backstack.value + screen
+        _backstack.value = next
+        savedStateHandle["nav_backstack_json"] = StudyVaultScreen.backstackToJsonString(next)
     }
 
     fun navigateBack(): Boolean {
         if (_backstack.value.size > 1) {
-            _backstack.value = _backstack.value.dropLast(1)
+            val next = _backstack.value.dropLast(1)
+            _backstack.value = next
+            savedStateHandle["nav_backstack_json"] = StudyVaultScreen.backstackToJsonString(next)
             return true
         }
         return false
@@ -90,6 +140,69 @@ class StudyVaultViewModel(
             initialValue = SubjectStudyMeta()
         )
 
+    // ---------------- Storage & Quality Settings ----------------
+    private val _storageSummary = MutableStateFlow(StorageSummary())
+    val storageSummary: StateFlow<StorageSummary> = _storageSummary.asStateFlow()
+
+    private val _compressionQuality = MutableStateFlow(StorageSettings.getQuality(app))
+    val compressionQuality: StateFlow<CompressionQuality> = _compressionQuality.asStateFlow()
+
+    private val _compressionUiState = MutableStateFlow(CompressionUiState())
+    val compressionUiState: StateFlow<CompressionUiState> = _compressionUiState.asStateFlow()
+
+    fun refreshStorageStats() {
+        viewModelScope.launch {
+            _storageSummary.value = repository.getStorageSummary(app)
+        }
+    }
+
+    fun setCompressionQuality(quality: CompressionQuality) {
+        StorageSettings.setQuality(app, quality)
+        _compressionQuality.value = quality
+    }
+
+    fun compressExistingQuestions() {
+        if (_compressionUiState.value.isRunning) return
+        val quality = _compressionQuality.value
+        viewModelScope.launch {
+            _compressionUiState.value = CompressionUiState(isRunning = true, processed = 0, total = 0)
+            val report = repository.compressExistingQuestions(app, quality) { processed, total ->
+                _compressionUiState.value = CompressionUiState(
+                    isRunning = true,
+                    processed = processed,
+                    total = total
+                )
+            }
+            _compressionUiState.value = CompressionUiState(
+                isRunning = false,
+                processed = report.processedCount,
+                total = report.processedCount,
+                lastReport = report
+            )
+            refreshStorageStats()
+        }
+    }
+
+    fun clearAppCache(onCleared: (Long) -> Unit = {}) {
+        viewModelScope.launch {
+            val freed = withContext(Dispatchers.IO) {
+                StorageManager.clearAllCache(app)
+            }
+            refreshStorageStats()
+            onCleared(freed)
+        }
+    }
+
+    fun removeStoredPdfFromStorageSettings(documentId: Long, onRemoved: () -> Unit = {}) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.deleteNoteDocument(app, documentId)
+            }
+            refreshStorageStats()
+            onRemoved()
+        }
+    }
+
     // ---------------- Subject Actions ----------------
     fun addSubject(name: String, color: Long) {
         if (name.isBlank()) return
@@ -119,17 +232,17 @@ class StudyVaultViewModel(
     fun getTopicsForSubject(subjectId: Long): Flow<List<TopicEntity>> =
         repository.getTopicsForSubject(subjectId)
 
-    fun addTopic(subjectId: Long, name: String) {
+    fun addTopic(subjectId: Long, name: String, color: Long? = null) {
         if (name.isBlank()) return
         viewModelScope.launch {
-            repository.insertTopic(subjectId, name)
+            repository.insertTopic(subjectId, name, color)
         }
     }
 
-    fun updateTopic(id: Long, subjectId: Long, name: String) {
+    fun updateTopic(id: Long, subjectId: Long, name: String, color: Long? = null) {
         if (name.isBlank()) return
         viewModelScope.launch {
-            repository.updateTopic(id, subjectId, name)
+            repository.updateTopic(id, subjectId, name, color)
         }
     }
 
@@ -143,24 +256,32 @@ class StudyVaultViewModel(
     fun getNotesForSubject(subjectId: Long): Flow<List<NoteEntity>> =
         repository.getNotesForSubject(subjectId)
 
-    fun addNote(subjectId: Long, title: String, body: String) {
-        if (title.isBlank() && body.isBlank()) return
+    fun addNote(subjectId: Long, title: String, body: String, attachments: List<NoteAttachment> = emptyList()) {
+        if (title.isBlank() && body.isBlank() && attachments.isEmpty()) return
         viewModelScope.launch {
             repository.insertNote(
                 subjectId = subjectId,
-                title = if (title.isBlank()) "Untitled Note" else title,
-                body = body
+                title = if (title.isBlank()) attachments.firstOrNull()?.displayName?.removeSuffix(".pdf") ?: "Untitled Note" else title,
+                body = body,
+                attachmentsJson = NoteAttachment.listToJsonString(attachments)
             )
         }
     }
 
-    fun updateNote(id: Long, subjectId: Long, title: String, body: String) {
+    fun updateNote(
+        id: Long,
+        subjectId: Long,
+        title: String,
+        body: String,
+        attachments: List<NoteAttachment>? = null
+    ) {
         viewModelScope.launch {
             repository.updateNote(
                 id = id,
                 subjectId = subjectId,
-                title = if (title.isBlank()) "Untitled Note" else title,
-                body = body
+                title = if (title.isBlank()) attachments?.firstOrNull()?.displayName?.removeSuffix(".pdf") ?: "Untitled Note" else title,
+                body = body,
+                attachmentsJson = attachments?.let { NoteAttachment.listToJsonString(it) }
             )
         }
     }
@@ -171,9 +292,210 @@ class StudyVaultViewModel(
         }
     }
 
+    fun renamePdfAttachment(noteId: Long, attachmentId: String, newDisplayName: String) {
+        viewModelScope.launch {
+            repository.renamePdfAttachment(noteId, attachmentId, newDisplayName)
+        }
+    }
+
+    fun deletePdfAttachment(noteId: Long, attachmentId: String) {
+        viewModelScope.launch {
+            repository.deletePdfAttachment(app, noteId, attachmentId)
+        }
+    }
+
+    // ---------------- Notes PDF Library & Folders ----------------
+    private val _pdfImportUiState = MutableStateFlow(PdfImportUiState())
+    val pdfImportUiState: StateFlow<PdfImportUiState> = _pdfImportUiState.asStateFlow()
+
+    fun getFoldersForSubject(subjectId: Long): Flow<List<NoteFolderEntity>> =
+        repository.getFoldersForSubject(subjectId)
+
+    fun createNoteFolder(subjectId: Long, name: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            repository.createNoteFolder(subjectId, name)
+        }
+    }
+
+    fun renameNoteFolder(folderId: Long, newName: String) {
+        if (newName.isBlank()) return
+        viewModelScope.launch {
+            repository.renameNoteFolder(folderId, newName)
+        }
+    }
+
+    fun deleteNoteFolder(folderId: Long) {
+        viewModelScope.launch {
+            repository.deleteNoteFolder(folderId)
+        }
+    }
+
+    fun getDocumentsForSubject(subjectId: Long): Flow<List<NoteDocumentEntity>> =
+        repository.getDocumentsForSubject(subjectId)
+
+    fun importPdfDocuments(
+        subjectId: Long,
+        folderId: Long?,
+        uris: List<Uri>
+    ) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _pdfImportUiState.value = PdfImportUiState(
+                isImporting = true,
+                processed = 0,
+                total = uris.size,
+                currentFileName = "Preparing PDFs..."
+            )
+            val duplicates = mutableListOf<PendingDuplicatePdf>()
+            val errors = mutableListOf<String>()
+            var addedCount = 0
+
+            uris.forEachIndexed { idx, uri ->
+                val resolvedName = withContext(Dispatchers.IO) {
+                    NoteAttachmentManager.resolvePdfDisplayName(app, uri)
+                }
+                _pdfImportUiState.value = _pdfImportUiState.value.copy(
+                    processed = idx,
+                    currentFileName = resolvedName
+                )
+
+                val prep = withContext(Dispatchers.IO) {
+                    NoteAttachmentManager.preparePdfDocumentImport(app, uri)
+                }
+                when (prep) {
+                    is NoteAttachmentManager.PdfImportPreparation.Error -> {
+                        errors.add(prep.message)
+                    }
+                    is NoteAttachmentManager.PdfImportPreparation.Ready -> {
+                        val existingDup = withContext(Dispatchers.IO) {
+                            repository.findDuplicatePdfInSubject(subjectId, prep.item.sha256Hash)
+                        }
+                        if (existingDup != null) {
+                            duplicates.add(
+                                PendingDuplicatePdf(
+                                    subjectId = subjectId,
+                                    folderId = folderId,
+                                    prepared = prep.item
+                                )
+                            )
+                        } else {
+                            repository.insertNoteDocument(
+                                subjectId = subjectId,
+                                folderId = folderId,
+                                displayName = prep.item.displayName,
+                                filePath = prep.item.filePath,
+                                coverPath = prep.item.coverPath,
+                                pageCount = prep.item.pageCount,
+                                sizeBytes = prep.item.sizeBytes,
+                                sha256Hash = prep.item.sha256Hash
+                            )
+                            addedCount++
+                        }
+                    }
+                }
+                _pdfImportUiState.value = _pdfImportUiState.value.copy(
+                    processed = idx + 1
+                )
+            }
+
+            _pdfImportUiState.value = PdfImportUiState(
+                isImporting = false,
+                processed = uris.size,
+                total = uris.size,
+                currentFileName = "",
+                pendingDuplicates = duplicates,
+                importErrors = errors,
+                lastImportedCount = addedCount
+            )
+        }
+    }
+
+    fun resolveDuplicatePdf(addAnyway: Boolean) {
+        val current = _pdfImportUiState.value
+        val first = current.pendingDuplicates.firstOrNull() ?: return
+        val remaining = current.pendingDuplicates.drop(1)
+        _pdfImportUiState.value = current.copy(pendingDuplicates = remaining)
+
+        viewModelScope.launch {
+            if (addAnyway) {
+                repository.insertNoteDocument(
+                    subjectId = first.subjectId,
+                    folderId = first.folderId,
+                    displayName = first.prepared.displayName,
+                    filePath = first.prepared.filePath,
+                    coverPath = first.prepared.coverPath,
+                    pageCount = first.prepared.pageCount,
+                    sizeBytes = first.prepared.sizeBytes,
+                    sha256Hash = first.prepared.sha256Hash
+                )
+            } else {
+                withContext(Dispatchers.IO) {
+                    NoteAttachmentManager.deleteAttachmentFile(first.prepared.filePath)
+                    NoteAttachmentManager.deleteAttachmentFile(first.prepared.coverPath)
+                }
+            }
+        }
+    }
+
+    fun clearPdfImportErrors() {
+        _pdfImportUiState.value = _pdfImportUiState.value.copy(importErrors = emptyList())
+    }
+
+    fun renameNoteDocument(documentId: Long, newName: String) {
+        viewModelScope.launch {
+            repository.renameNoteDocument(documentId, newName)
+        }
+    }
+
+    fun moveNoteDocumentToFolder(documentId: Long, folderId: Long?) {
+        viewModelScope.launch {
+            repository.moveNoteDocumentToFolder(documentId, folderId)
+        }
+    }
+
+    fun moveNoteDocumentToSubject(documentId: Long, targetSubjectId: Long) {
+        viewModelScope.launch {
+            repository.moveNoteDocumentToSubject(documentId, targetSubjectId)
+        }
+    }
+
+    fun deleteNoteDocument(documentId: Long) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.deleteNoteDocument(app, documentId)
+            }
+        }
+    }
+
+    fun markPdfDocumentOpened(documentId: Long, lastPage: Int) {
+        if (documentId <= 0L) return
+        viewModelScope.launch {
+            repository.updateDocumentReadingProgress(
+                documentId = documentId,
+                lastPage = lastPage,
+                lastOpenedAt = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun updatePdfDocumentLastPage(documentId: Long, lastPage: Int) {
+        if (documentId <= 0L) return
+        viewModelScope.launch {
+            repository.updateDocumentReadingProgress(
+                documentId = documentId,
+                lastPage = lastPage,
+                lastOpenedAt = null
+            )
+        }
+    }
+
     // ---------------- Question Actions ----------------
     fun getQuestionsForTopic(topicId: Long): Flow<List<QuestionEntity>> =
         repository.getQuestionsForTopic(topicId)
+
+    fun getQuestionsByIds(ids: List<Long>): Flow<List<QuestionEntity>> =
+        repository.getQuestionsByIds(ids)
 
     fun getQuestionsForSubjectAll(subjectId: Long): Flow<List<QuestionEntity>> =
         repository.getQuestionsForSubject(subjectId)
@@ -236,6 +558,7 @@ class StudyVaultViewModel(
         questionImagePath: String,
         answerImagePath: String?,
         label: String?,
+        subjectId: Long? = null,
         onSaved: (Long) -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -244,7 +567,8 @@ class StudyVaultViewModel(
                 questionImagePath = questionImagePath,
                 answerImagePath = answerImagePath,
                 label = label,
-                isFavourite = false
+                isFavourite = false,
+                subjectId = subjectId
             )
             onSaved(qId)
         }
@@ -283,14 +607,18 @@ class StudyVaultViewModel(
     // ---------------- Backup & Restore ----------------
     fun exportBackup(destinationUri: Uri, onResult: (Result<Int>) -> Unit) {
         viewModelScope.launch {
-            val result = com.example.data.util.BackupManager.exportBackup(app, destinationUri)
+            val result = withContext(Dispatchers.IO) {
+                com.example.data.util.BackupManager.exportBackup(app, destinationUri)
+            }
             onResult(result)
         }
     }
 
     fun importBackup(sourceUri: Uri, onResult: (Result<Int>) -> Unit) {
         viewModelScope.launch {
-            val result = com.example.data.util.BackupManager.importBackup(app, sourceUri)
+            val result = withContext(Dispatchers.IO) {
+                com.example.data.util.BackupManager.importBackup(app, sourceUri)
+            }
             onResult(result)
         }
     }
@@ -336,7 +664,7 @@ class StudyVaultViewModel(
             val compSciId = repository.insertSubject("Computer Science", 0xFF7C3AED)
 
             val calculusTopicId = repository.insertTopic(mathId, "Calculus & Limits")
-            val lAlgTopicId = repository.insertTopic(mathId, "Linear Algebra")
+            repository.insertTopic(mathId, "Linear Algebra")
             repository.insertTopic(mathId, "Probability & Statistics")
 
             val thermoTopicId = repository.insertTopic(physicsId, "Thermodynamics")
@@ -356,7 +684,6 @@ class StudyVaultViewModel(
                 "1. Energy cannot be created or destroyed.\n2. Entropy of an isolated system always increases.\n3. Entropy approaches a constant value as temperature approaches absolute zero."
             )
 
-            // Seed starter questions in Calculus and Thermodynamics for instant practice
             repository.insertQuestion(
                 topicId = calculusTopicId,
                 questionImagePath = null,
@@ -385,10 +712,10 @@ class StudyVaultViewModel(
         fun provideFactory(application: Application): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    val db = AppDatabase.getInstance(application)
-                    val repo = StudyVaultRepository(db)
-                    return StudyVaultViewModel(application, repo) as T
+                override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
+                    val repo = DataModule.provideRepository(application)
+                    val savedStateHandle = extras.createSavedStateHandle()
+                    return StudyVaultViewModel(application, repo, savedStateHandle) as T
                 }
             }
         }

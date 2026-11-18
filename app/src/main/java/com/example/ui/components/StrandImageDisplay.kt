@@ -1,0 +1,178 @@
+package com.example.ui.components
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import android.os.Build
+import android.util.Log
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
+import com.example.ui.theme.DeepTeal
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.max
+
+data class StrandTile(
+    val bitmap: Bitmap,
+    val imageBitmap: ImageBitmap,
+    val aspectRatio: Float
+)
+
+/**
+ * Loads a potentially very tall strand image file safely by slicing it into crisp
+ * BitmapRegionDecoder tiles <= 2048px high, avoiding GPU MAX_TEXTURE_SIZE crashes and blur.
+ */
+suspend fun decodeStrandTiles(file: File, maxTileDimension: Int = 2048): List<StrandTile> =
+    withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() <= 0L) return@withContext emptyList()
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val width = bounds.outWidth
+            val height = bounds.outHeight
+            if (width <= 0 || height <= 0) return@withContext emptyList()
+
+            var sampleSize = 1
+            while (width / (sampleSize * 2) >= maxTileDimension) {
+                sampleSize *= 2
+            }
+
+            if (height <= maxTileDimension && width <= maxTileDimension) {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@withContext emptyList()
+                return@withContext listOf(
+                    StrandTile(
+                        bitmap = bmp,
+                        imageBitmap = bmp.asImageBitmap(),
+                        aspectRatio = bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()
+                    )
+                )
+            }
+
+            val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                BitmapRegionDecoder.newInstance(file.absolutePath)
+            } else {
+                @Suppress("DEPRECATION")
+                BitmapRegionDecoder.newInstance(file.absolutePath, false)
+            }
+
+            val tiles = mutableListOf<StrandTile>()
+            try {
+                val sliceHeightSrc = maxTileDimension * sampleSize
+                var top = 0
+                while (top < height) {
+                    val bottom = minOf(top + sliceHeightSrc, height)
+                    val rect = Rect(0, top, width, bottom)
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val tileBmp = decoder.decodeRegion(rect, opts)
+                    if (tileBmp != null) {
+                        tiles.add(
+                            StrandTile(
+                                bitmap = tileBmp,
+                                imageBitmap = tileBmp.asImageBitmap(),
+                                aspectRatio = tileBmp.width.toFloat() / tileBmp.height.coerceAtLeast(1).toFloat()
+                            )
+                        )
+                    }
+                    top = bottom
+                }
+            } finally {
+                decoder.recycle()
+            }
+            tiles
+        } catch (e: Exception) {
+            Log.e("StrandImageDisplay", "Failed decoding strand tiles for ${file.name}", e)
+            emptyList()
+        }
+    }
+
+/**
+ * Renders a question or answer strand edge-to-edge at full screen width,
+ * with zero fixed-height boxes and zero padding, suitable for continuous vertical scrolling.
+ */
+@Composable
+fun StrandImageDisplay(
+    imageFile: File,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null
+) {
+    var tiles by remember(imageFile.absolutePath, imageFile.lastModified()) {
+        mutableStateOf<List<StrandTile>?>(null)
+    }
+
+    LaunchedEffect(imageFile.absolutePath, imageFile.lastModified()) {
+        tiles = decodeStrandTiles(imageFile)
+    }
+
+    DisposableEffect(imageFile.absolutePath) {
+        onDispose {
+            tiles?.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+        }
+    }
+
+    val loadedTiles = tiles
+    if (loadedTiles == null) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(180.dp)
+                .background(Color.White),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(color = DeepTeal)
+        }
+    } else if (loadedTiles.isNotEmpty()) {
+        val clickModifier = if (onClick != null) {
+            Modifier.clickable { onClick() }
+        } else {
+            Modifier
+        }
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .background(Color.White)
+                .then(clickModifier)
+        ) {
+            loadedTiles.forEachIndexed { index, tile ->
+                Image(
+                    bitmap = tile.imageBitmap,
+                    contentDescription = if (index == 0) contentDescription else null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(tile.aspectRatio),
+                    contentScale = ContentScale.FillWidth
+                )
+            }
+        }
+    }
+}

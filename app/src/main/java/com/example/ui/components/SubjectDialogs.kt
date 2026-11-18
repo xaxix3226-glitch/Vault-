@@ -6,8 +6,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -29,17 +27,18 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.SubjectEntity
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.SubjectColorPalette
+import com.example.ui.theme.firstUnusedColor
 
 @Composable
 fun AddEditSubjectDialog(
     initialSubject: SubjectEntity? = null,
+    existingColors: Set<Long> = emptySet(),
     onDismiss: () -> Unit,
     onConfirm: (name: String, color: Long) -> Unit
 ) {
     var name by remember { mutableStateOf(initialSubject?.name ?: "") }
     var selectedColor by remember {
-        mutableLongStateOf(initialSubject?.color ?: SubjectColorPalette.first())
+        mutableLongStateOf(initialSubject?.color ?: firstUnusedColor(existingColors))
     }
     var isError by remember { mutableStateOf(false) }
 
@@ -49,7 +48,7 @@ fun AddEditSubjectDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = if (isEditing) "Rename Subject" else "New Subject",
+                text = if (isEditing) "Edit Subject" else "New Subject",
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -76,11 +75,14 @@ fun AddEditSubjectDialog(
                     shape = RoundedCornerShape(12.dp)
                 )
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 ColorPicker(
                     selectedColor = selectedColor,
-                    onColorSelected = { selectedColor = it }
+                    onColorSelected = { selectedColor = it },
+                    label = "Subject Color",
+                    usedColors = existingColors,
+                    editableOwnColor = initialSubject?.color
                 )
             }
         },

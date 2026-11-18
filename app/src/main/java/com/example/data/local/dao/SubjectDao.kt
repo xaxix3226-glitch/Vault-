@@ -14,6 +14,9 @@ interface SubjectDao {
     @Query("SELECT * FROM subjects ORDER BY createdAt ASC")
     fun getAllSubjects(): Flow<List<SubjectEntity>>
 
+    @Query("SELECT * FROM subjects ORDER BY createdAt ASC")
+    suspend fun getAllSubjectsSync(): List<SubjectEntity>
+
     @Query("SELECT * FROM subjects WHERE id = :id LIMIT 1")
     fun getSubjectById(id: Long): Flow<SubjectEntity?>
 

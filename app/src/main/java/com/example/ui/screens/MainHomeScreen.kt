@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -78,7 +79,8 @@ fun MainHomeScreen(
     onDeleteSubject: (SubjectEntity) -> Unit,
     onPopulateSampleData: () -> Unit,
     onExportBackup: (android.net.Uri, (Result<Int>) -> Unit) -> Unit = { _, _ -> },
-    onImportBackup: (android.net.Uri, (Result<Int>) -> Unit) -> Unit = { _, _ -> }
+    onImportBackup: (android.net.Uri, (Result<Int>) -> Unit) -> Unit = { _, _ -> },
+    onOpenSettings: () -> Unit = {}
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -129,6 +131,16 @@ fun MainHomeScreen(
                         Icon(
                             imageVector = Icons.Default.FolderZip,
                             contentDescription = "Backup & Restore",
+                            tint = DeepTeal
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.testTag("settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Settings",
                             tint = DeepTeal
                         )
                     }
@@ -214,10 +226,13 @@ fun MainHomeScreen(
         }
     }
 
+    val usedSubjectColors = remember(subjects) { subjects.map { it.color }.toSet() }
+
     // Add Subject Dialog
     if (showAddDialog) {
         AddEditSubjectDialog(
             initialSubject = null,
+            existingColors = usedSubjectColors,
             onDismiss = { showAddDialog = false },
             onConfirm = { name, color ->
                 onAddSubject(name, color)
@@ -226,10 +241,11 @@ fun MainHomeScreen(
         )
     }
 
-    // Rename Subject Dialog
+    // Rename / Edit Subject Dialog
     editingSubject?.let { subject ->
         AddEditSubjectDialog(
             initialSubject = subject,
+            existingColors = usedSubjectColors,
             onDismiss = { editingSubject = null },
             onConfirm = { name, color ->
                 onUpdateSubject(subject.id, name, color)

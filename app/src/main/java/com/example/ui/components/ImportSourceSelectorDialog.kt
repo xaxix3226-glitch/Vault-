@@ -1,9 +1,9 @@
 package com.example.ui.components
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,34 +14,34 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.NoPhotography
-import androidx.compose.material.icons.filled.Screenshot
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,78 +54,74 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.example.data.util.ImportCacheManager
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.WarmAmber
 import java.io.File
+
+private enum class ImportSourceStep {
+    MAIN_CHOICE,
+    IMAGES_SUBCHOICE
+}
 
 @Composable
 fun ImportSourceSelectorDialog(
-    slotTitle: String = "Paper Document",
+    slotTitle: String = "Document",
     onDismiss: () -> Unit,
-    onDocumentsSelected: (List<Uri>) -> Unit,
-    onQuickAddSelected: () -> Unit
+    onDocumentsSelected: (uris: List<Uri>, isPdf: Boolean) -> Unit,
+    onImportError: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
 
+    var currentStep by rememberSaveable { mutableStateOf(ImportSourceStep.MAIN_CHOICE) }
     var showCameraDeniedDialog by remember { mutableStateOf(false) }
-    var showCameraBatchDialog by remember { mutableStateOf(false) }
-    val capturedCameraUris = remember { mutableStateListOf<Uri>() }
+    var tempCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // PDF File Picker
+    // 1. PDF File Picker
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            onDocumentsSelected(listOf(uri))
-            onDismiss()
+            onDocumentsSelected(listOf(uri), true)
         }
     }
 
-    // Multi-Image Gallery Picker (Zero-permission system Photo Picker)
-    val multiImagePickerLauncher = rememberLauncherForActivityResult(
+    // 2. Gallery Multi-Image Picker (system Photo Picker, supports screenshots & photos)
+    val galleryPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            onDocumentsSelected(uris)
-            onDismiss()
+            onDocumentsSelected(uris, false)
         }
     }
 
-    // Screenshot Picker
-    val screenshotPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia()
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            onDocumentsSelected(uris)
-            onDismiss()
-        }
-    }
-
-    // Camera launcher
-    var tempCameraUri by remember { mutableStateOf<Uri?>(null) }
+    // 3. Camera Single Photo Capture (writes directly into cache)
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        if (success && tempCameraUri != null) {
-            capturedCameraUris.add(tempCameraUri!!)
-            showCameraBatchDialog = true
+        val file = tempCameraFilePath?.let { File(it) }
+        if (success && file != null && file.exists() && file.length() > 0L) {
+            onDocumentsSelected(listOf(Uri.fromFile(file)), false)
+        } else if (success) {
+            Log.e("ImportEngine", "Camera capture succeeded but output file was missing or empty")
+            onImportError("Captured photo could not be saved. Please try again.")
         }
     }
 
     fun launchCameraInternal() {
         try {
-            val cacheDir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
-            val photoFile = File(cacheDir, "study_${System.currentTimeMillis()}.jpg")
+            val cacheDir = ImportCacheManager.getCacheDir(context)
+            val photoFile = File(cacheDir, "cam_${System.currentTimeMillis()}.jpg")
+            tempCameraFilePath = photoFile.absolutePath
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.provider",
                 photoFile
             )
-            tempCameraUri = uri
             cameraLauncher.launch(uri)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("ImportEngine", "Failed to launch camera", e)
+            onImportError("Unable to open camera: ${e.localizedMessage ?: "Unknown error"}")
         }
     }
 
@@ -152,30 +148,6 @@ fun ImportSourceSelectorDialog(
         }
     }
 
-    // Batch camera review dialog
-    if (showCameraBatchDialog) {
-        CameraBatchDialog(
-            capturedUris = capturedCameraUris,
-            onAddAnotherPage = {
-                showCameraBatchDialog = false
-                launchCameraInternal()
-            },
-            onDone = { uris ->
-                showCameraBatchDialog = false
-                onDocumentsSelected(uris)
-                onDismiss()
-            },
-            onCancel = {
-                showCameraBatchDialog = false
-                if (capturedCameraUris.isNotEmpty()) {
-                    onDocumentsSelected(capturedCameraUris.toList())
-                    onDismiss()
-                }
-            }
-        )
-    }
-
-    // Camera Denied Dialog
     if (showCameraDeniedDialog) {
         AlertDialog(
             onDismissRequest = { showCameraDeniedDialog = false },
@@ -183,7 +155,7 @@ fun ImportSourceSelectorDialog(
             title = { Text("Camera Permission Required") },
             text = {
                 Text(
-                    text = "StudyVault needs camera access to capture physical exam questions and solution memos. You can grant camera permission in system settings or choose images from your gallery instead.",
+                    text = "StudyVault needs camera access to take photos of study materials. You can grant permission in system settings or pick images from your gallery instead.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -191,7 +163,7 @@ fun ImportSourceSelectorDialog(
                 Button(
                     onClick = {
                         showCameraDeniedDialog = false
-                        multiImagePickerLauncher.launch(
+                        galleryPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
                     },
@@ -212,17 +184,41 @@ fun ImportSourceSelectorDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Column {
-                Text(
-                    text = "Import $slotTitle",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Choose source for questions or memo solutions",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (currentStep == ImportSourceStep.IMAGES_SUBCHOICE) {
+                    IconButton(
+                        onClick = { currentStep = ImportSourceStep.MAIN_CHOICE },
+                        modifier = Modifier
+                            .size(36.dp)
+                            .testTag("import_images_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to import options"
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                Column {
+                    Text(
+                        text = if (currentStep == ImportSourceStep.MAIN_CHOICE) {
+                            "Import $slotTitle"
+                        } else {
+                            "Import Images"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (currentStep == ImportSourceStep.MAIN_CHOICE) {
+                            "Choose PDF or Images"
+                        } else {
+                            "Select from gallery or take a photo"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         },
         text = {
@@ -232,66 +228,53 @@ fun ImportSourceSelectorDialog(
                     .testTag("import_sources_list"),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                ImportSourceOption(
-                    title = "PDF File",
-                    subtitle = "Past papers, exam worksheets, memos",
-                    icon = Icons.Default.Description,
-                    iconTint = DeepTeal,
-                    onClick = {
-                        pdfPickerLauncher.launch(arrayOf("application/pdf"))
-                    },
-                    testTag = "source_pdf"
-                )
+                if (currentStep == ImportSourceStep.MAIN_CHOICE) {
+                    ImportSourceOption(
+                        title = "PDF",
+                        subtitle = "Exam papers, worksheets, or memos",
+                        icon = Icons.Default.Description,
+                        iconTint = DeepTeal,
+                        onClick = {
+                            pdfPickerLauncher.launch(arrayOf("application/pdf"))
+                        },
+                        testTag = "source_pdf"
+                    )
 
-                ImportSourceOption(
-                    title = "Multi-Image Document (Gallery)",
-                    subtitle = "Select multiple photos as pages of one document",
-                    icon = Icons.Default.Collections,
-                    iconTint = Color(0xFF7C3AED),
-                    onClick = {
-                        multiImagePickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    testTag = "source_gallery"
-                )
+                    ImportSourceOption(
+                        title = "Images",
+                        subtitle = "Pick from gallery or take a photo",
+                        icon = Icons.Default.Image,
+                        iconTint = Color(0xFF7C3AED),
+                        onClick = {
+                            currentStep = ImportSourceStep.IMAGES_SUBCHOICE
+                        },
+                        testTag = "source_images"
+                    )
+                } else {
+                    ImportSourceOption(
+                        title = "Pick from Gallery",
+                        subtitle = "Select photos or screenshots (single or multiple)",
+                        icon = Icons.Default.PhotoLibrary,
+                        iconTint = Color(0xFF7C3AED),
+                        onClick = {
+                            galleryPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        testTag = "source_images_gallery"
+                    )
 
-                ImportSourceOption(
-                    title = "Camera (Batch Mode)",
-                    subtitle = "Snap multiple printed textbook or test pages",
-                    icon = Icons.Default.CameraAlt,
-                    iconTint = Color(0xFF2563EB),
-                    onClick = {
-                        capturedCameraUris.clear()
-                        startCameraFlow()
-                    },
-                    testTag = "source_camera"
-                )
-
-                ImportSourceOption(
-                    title = "Screenshot",
-                    subtitle = "Crop digital problems & auto-trim status bars",
-                    icon = Icons.Default.Screenshot,
-                    iconTint = WarmAmber,
-                    onClick = {
-                        screenshotPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    testTag = "source_screenshot"
-                )
-
-                ImportSourceOption(
-                    title = "Quick Add from Gallery",
-                    subtitle = "Directly pick question & answer images without cropping",
-                    icon = Icons.Default.Image,
-                    iconTint = Color(0xFF059669),
-                    onClick = {
-                        onDismiss()
-                        onQuickAddSelected()
-                    },
-                    testTag = "source_quick_add"
-                )
+                    ImportSourceOption(
+                        title = "Take Photo",
+                        subtitle = "Capture a page with your camera",
+                        icon = Icons.Default.CameraAlt,
+                        iconTint = Color(0xFF2563EB),
+                        onClick = {
+                            startCameraFlow()
+                        },
+                        testTag = "source_images_camera"
+                    )
+                }
             }
         },
         confirmButton = {},
@@ -329,11 +312,11 @@ private fun ImportSourceOption(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Surface(
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(44.dp),
                 shape = RoundedCornerShape(10.dp),
                 color = iconTint.copy(alpha = 0.12f)
             ) {
@@ -342,17 +325,17 @@ private fun ImportSourceOption(
                         imageVector = icon,
                         contentDescription = null,
                         tint = iconTint,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(24.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(14.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -367,7 +350,7 @@ private fun ImportSourceOption(
                 imageVector = Icons.Default.ChevronRight,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.outlineVariant,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(20.dp)
             )
         }
     }

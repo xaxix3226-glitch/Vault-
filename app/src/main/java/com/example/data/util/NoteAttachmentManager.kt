@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.example.data.local.entity.NoteAttachment
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.UUID
@@ -136,5 +137,271 @@ object NoteAttachmentManager {
      */
     fun deleteAll(attachments: List<NoteAttachment>) {
         attachments.forEach { deleteAttachmentFile(it.filePath) }
+    }
+
+    /**
+     * Opens the Android system Share sheet for an internal PDF attachment via FileProvider.
+     */
+    fun sharePdfAttachment(context: Context, filePath: String, displayName: String) {
+        try {
+            val file = File(filePath)
+            if (!file.exists()) return
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.provider",
+                file
+            )
+            val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                putExtra(android.content.Intent.EXTRA_SUBJECT, displayName)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = android.content.Intent.createChooser(shareIntent, "Share $displayName").apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    private const val NOTE_COVERS_DIR = "note_covers"
+    const val COVER_WIDTH_PX = 400
+
+    fun getCoversDir(context: Context): File {
+        val dir = File(context.filesDir, NOTE_COVERS_DIR)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    data class PreparedPdfImport(
+        val displayName: String,
+        val filePath: String,
+        val coverPath: String?,
+        val pageCount: Int,
+        val sizeBytes: Long,
+        val sha256Hash: String
+    )
+
+    sealed interface PdfImportPreparation {
+        data class Ready(val item: PreparedPdfImport) : PdfImportPreparation
+        data class Error(
+            val displayName: String,
+            val isPasswordProtected: Boolean,
+            val message: String
+        ) : PdfImportPreparation
+    }
+
+    fun resolvePdfDisplayName(context: Context, sourceUri: Uri): String {
+        var displayName = "Document.pdf"
+        try {
+            context.contentResolver.query(sourceUri, null, null, null, null)?.use { cursor ->
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (cursor.moveToFirst() && nameIndex != -1) {
+                    displayName = cursor.getString(nameIndex) ?: displayName
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (displayName == "Document.pdf" && !sourceUri.lastPathSegment.isNullOrBlank()) {
+            displayName = sourceUri.lastPathSegment!!.substringAfterLast("/")
+        }
+        return if (displayName.endsWith(".pdf", ignoreCase = true)) {
+            displayName
+        } else {
+            "$displayName.pdf"
+        }
+    }
+
+    /**
+     * Copies a picked PDF into private internal storage, hashes it, validates with PdfRenderer,
+     * extracts exact page count, and generates a ~400px wide WebP cover of page 1.
+     */
+    fun preparePdfDocumentImport(context: Context, sourceUri: Uri): PdfImportPreparation {
+        val displayName = resolvePdfDisplayName(context, sourceUri)
+        val sanitizedBase = displayName.substringBeforeLast(".")
+            .replace("[^a-zA-Z0-9_\\-]".toRegex(), "_")
+            .take(32)
+            .ifBlank { "document" }
+        val uniqueFileName = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}_${sanitizedBase}.pdf"
+        val targetFile = File(getAttachmentsDir(context), uniqueFileName)
+
+        return try {
+            val inputStream = context.contentResolver.openInputStream(sourceUri)
+                ?: return PdfImportPreparation.Error(
+                    displayName = displayName,
+                    isPasswordProtected = false,
+                    message = "Could not open \"$displayName\" for reading."
+                )
+
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            inputStream.use { input ->
+                FileOutputStream(targetFile).use { out ->
+                    val buffer = ByteArray(16 * 1024)
+                    var read: Int
+                    while (input.read(buffer).also { read = it } != -1) {
+                        out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                    }
+                    out.fd.sync()
+                }
+            }
+
+            val sizeBytes = targetFile.length()
+            if (sizeBytes <= 0L) {
+                runCatching { targetFile.delete() }
+                return PdfImportPreparation.Error(
+                    displayName = displayName,
+                    isPasswordProtected = false,
+                    message = "\"$displayName\" is an empty file."
+                )
+            }
+
+            val sha256Hash = digest.digest().joinToString("") { "%02x".format(it) }
+
+            val pfd = android.os.ParcelFileDescriptor.open(
+                targetFile,
+                android.os.ParcelFileDescriptor.MODE_READ_ONLY
+            )
+            var pageCount = 0
+            var coverPath: String? = null
+            try {
+                val renderer = android.graphics.pdf.PdfRenderer(pfd)
+                try {
+                    pageCount = renderer.pageCount
+                    if (pageCount <= 0) {
+                        throw IllegalStateException("PDF contains 0 pages.")
+                    }
+                    coverPath = renderCoverThumbnail(context, renderer, sanitizedBase)
+                } finally {
+                    runCatching { renderer.close() }
+                }
+            } finally {
+                runCatching { pfd.close() }
+            }
+
+            PdfImportPreparation.Ready(
+                PreparedPdfImport(
+                    displayName = displayName,
+                    filePath = targetFile.absolutePath,
+                    coverPath = coverPath,
+                    pageCount = pageCount,
+                    sizeBytes = sizeBytes,
+                    sha256Hash = sha256Hash
+                )
+            )
+        } catch (_: SecurityException) {
+            runCatching { targetFile.delete() }
+            PdfImportPreparation.Error(
+                displayName = displayName,
+                isPasswordProtected = true,
+                message = "\"$displayName\" is password-protected and cannot be imported."
+            )
+        } catch (e: Throwable) {
+            runCatching { targetFile.delete() }
+            PdfImportPreparation.Error(
+                displayName = displayName,
+                isPasswordProtected = false,
+                message = "\"$displayName\" could not be opened (${e.localizedMessage ?: "corrupted or invalid PDF"})."
+            )
+        }
+    }
+
+    private fun renderCoverThumbnail(
+        context: Context,
+        renderer: android.graphics.pdf.PdfRenderer,
+        sanitizedBase: String
+    ): String? {
+        return try {
+            renderer.openPage(0).use { page ->
+                val targetW = COVER_WIDTH_PX
+                val ratio = targetW.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                val targetH = (page.height * ratio).toInt().coerceIn(1, 1200)
+                val bmp = android.graphics.Bitmap.createBitmap(
+                    targetW,
+                    targetH,
+                    android.graphics.Bitmap.Config.ARGB_8888
+                )
+                try {
+                    bmp.eraseColor(android.graphics.Color.WHITE)
+                    page.render(
+                        bmp,
+                        null,
+                        null,
+                        android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                    )
+                    val coverFile = File(
+                        getCoversDir(context),
+                        "cover_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}_${sanitizedBase}.webp"
+                    )
+                    val bytes = ImageProcessingUtils.compressToWebPBytes(
+                        bitmap = bmp,
+                        quality = 80,
+                        optimizeGrayscale = true
+                    )
+                    FileOutputStream(coverFile).use { out ->
+                        out.write(bytes)
+                        out.fd.sync()
+                    }
+                    coverFile.absolutePath
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Generates and stores a ~400px wide WebP cover from an already-stored internal PDF file.
+     * Useful when backfilling covers for migrated or imported PDFs.
+     */
+    fun generateCoverForExistingPdf(context: Context, pdfPath: String, displayName: String): Pair<Int, String?> {
+        val file = File(pdfPath)
+        if (!file.exists() || file.length() <= 0L) return Pair(0, null)
+        return try {
+            val pfd = android.os.ParcelFileDescriptor.open(
+                file,
+                android.os.ParcelFileDescriptor.MODE_READ_ONLY
+            )
+            pfd.use { fd ->
+                android.graphics.pdf.PdfRenderer(fd).use { renderer ->
+                    val sanitizedBase = displayName.substringBeforeLast(".")
+                        .replace("[^a-zA-Z0-9_\\-]".toRegex(), "_")
+                        .take(24)
+                        .ifBlank { "doc" }
+                    val cover = if (renderer.pageCount > 0) {
+                        renderCoverThumbnail(context, renderer, sanitizedBase)
+                    } else null
+                    Pair(renderer.pageCount, cover)
+                }
+            }
+        } catch (_: Throwable) {
+            Pair(0, null)
+        }
+    }
+
+    /**
+     * Exports a copy of a stored internal PDF to a user-chosen destination URI.
+     */
+    fun exportPdfCopyToUri(context: Context, filePath: String, destinationUri: Uri): Result<Long> {
+        return runCatching {
+            val sourceFile = File(filePath)
+            if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+                throw IllegalStateException("PDF file is missing on device.")
+            }
+            val outputStream = context.contentResolver.openOutputStream(destinationUri)
+                ?: throw IllegalStateException("Could not open export destination.")
+            outputStream.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    input.copyTo(out)
+                }
+            }
+            sourceFile.length()
+        }
     }
 }

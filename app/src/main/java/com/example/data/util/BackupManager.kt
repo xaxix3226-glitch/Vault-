@@ -7,22 +7,27 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 object BackupManager {
 
+    private val PRECOMPRESSED_EXTENSIONS = setOf("webp", "jpg", "jpeg", "png", "pdf", "zip")
+
     /**
-     * Exports the local SQLite database and all cropped question/answer images
-     * into a single compressed .zip file at the user-specified destination Uri.
+     * Exports the local SQLite database and all question/answer images & note attachments
+     * into a .zip archive. Already-compressed media (WebP, JPEG, PNG, PDF) is written with
+     * ZipEntry.STORED to avoid double-compressing and bloating backup size/CPU time.
      */
     fun exportBackup(context: Context, destinationUri: Uri): Result<Int> {
         return runCatching {
-            // Checkpoint database to flush WAL log to main db file
             try {
                 val db = AppDatabase.getInstance(context)
-                db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(FULL)").close()
+                db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->
+                    cursor.moveToFirst()
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -32,14 +37,13 @@ object BackupManager {
                 ?: throw IllegalStateException("Could not open destination stream")
 
             ZipOutputStream(outputStream).use { zipOut ->
-                // 1. Pack database file
+                // 1. Pack database file (DEFLATED)
                 val dbFile = context.getDatabasePath("study_vault.db")
                 if (dbFile.exists()) {
                     addFileToZip(zipOut, dbFile, "database/study_vault.db")
                     entryCount++
                 }
 
-                // Pack WAL / SHM files if present
                 val walFile = File(dbFile.parentFile, "study_vault.db-wal")
                 if (walFile.exists()) {
                     addFileToZip(zipOut, walFile, "database/study_vault.db-wal")
@@ -52,7 +56,7 @@ object BackupManager {
                     entryCount++
                 }
 
-                // 2. Pack cropped images directory
+                // 2. Pack cropped images directory (STORED for .webp/.jpg/.png)
                 val imagesDir = File(context.filesDir, "question_vault")
                 if (imagesDir.exists() && imagesDir.isDirectory) {
                     imagesDir.listFiles()?.forEach { imageFile ->
@@ -63,12 +67,23 @@ object BackupManager {
                     }
                 }
 
-                // 3. Pack note attachments directory
+                // 3. Pack note attachments & PDFs directory (STORED for .pdf/.webp/.jpg/.png)
                 val noteAttachmentsDir = File(context.filesDir, "note_attachments")
                 if (noteAttachmentsDir.exists() && noteAttachmentsDir.isDirectory) {
                     noteAttachmentsDir.listFiles()?.forEach { attachmentFile ->
                         if (attachmentFile.isFile) {
                             addFileToZip(zipOut, attachmentFile, "note_attachments/${attachmentFile.name}")
+                            entryCount++
+                        }
+                    }
+                }
+
+                // 4. Pack PDF cover thumbnails directory (STORED for .webp)
+                val noteCoversDir = File(context.filesDir, "note_covers")
+                if (noteCoversDir.exists() && noteCoversDir.isDirectory) {
+                    noteCoversDir.listFiles()?.forEach { coverFile ->
+                        if (coverFile.isFile) {
+                            addFileToZip(zipOut, coverFile, "note_covers/${coverFile.name}")
                             entryCount++
                         }
                     }
@@ -88,10 +103,15 @@ object BackupManager {
             val inputStream: InputStream = context.contentResolver.openInputStream(sourceUri)
                 ?: throw IllegalStateException("Could not open source backup stream")
 
+            AppDatabase.closeAndResetInstance()
+
             val dbFile = context.getDatabasePath("study_vault.db")
             dbFile.parentFile?.mkdirs()
+            File(dbFile.parentFile, "study_vault.db-wal").delete()
+            File(dbFile.parentFile, "study_vault.db-shm").delete()
             val imagesDir = File(context.filesDir, "question_vault").apply { mkdirs() }
             val noteAttachmentsDir = File(context.filesDir, "note_attachments").apply { mkdirs() }
+            val noteCoversDir = File(context.filesDir, "note_covers").apply { mkdirs() }
 
             ZipInputStream(inputStream).use { zipIn ->
                 var entry: ZipEntry? = zipIn.nextEntry
@@ -112,6 +132,10 @@ object BackupManager {
                             entryName.startsWith("note_attachments/") -> {
                                 val fileName = entryName.substringAfter("note_attachments/")
                                 File(noteAttachmentsDir, fileName)
+                            }
+                            entryName.startsWith("note_covers/") -> {
+                                val fileName = entryName.substringAfter("note_covers/")
+                                File(noteCoversDir, fileName)
                             }
                             else -> null
                         }
@@ -134,11 +158,34 @@ object BackupManager {
     }
 
     private fun addFileToZip(zipOut: ZipOutputStream, file: File, entryPath: String) {
+        val ext = file.extension.lowercase()
         val entry = ZipEntry(entryPath)
+        if (ext in PRECOMPRESSED_EXTENSIONS) {
+            val length = file.length()
+            val crc = computeCrc32(file)
+            entry.method = ZipEntry.STORED
+            entry.size = length
+            entry.compressedSize = length
+            entry.crc = crc
+        } else {
+            entry.method = ZipEntry.DEFLATED
+        }
         zipOut.putNextEntry(entry)
         FileInputStream(file).use { input ->
             input.copyTo(zipOut)
         }
         zipOut.closeEntry()
+    }
+
+    private fun computeCrc32(file: File): Long {
+        val crc = CRC32()
+        val buffer = ByteArray(16 * 1024)
+        FileInputStream(file).use { input ->
+            var read: Int
+            while (input.read(buffer).also { read = it } != -1) {
+                crc.update(buffer, 0, read)
+            }
+        }
+        return crc.value
     }
 }

@@ -1,12 +1,20 @@
 package com.example.ui.navigation
 
+import org.json.JSONArray
+import org.json.JSONObject
+
 sealed interface StudyVaultScreen {
     data object Home : StudyVaultScreen
+    data object Settings : StudyVaultScreen
+    data object StorageSettings : StudyVaultScreen
     data class SubjectHome(val subjectId: Long) : StudyVaultScreen
     data class PracticeProblems(val subjectId: Long) : StudyVaultScreen
     data class TopicQuestions(val subjectId: Long, val topicId: Long, val topicName: String) : StudyVaultScreen
     data class QuestionViewer(
         val title: String,
+        val subjectId: Long,
+        val topicId: Long? = null,
+        val tappedQuestionId: Long? = null,
         val questionIds: List<Long>,
         val initialIndex: Int = 0
     ) : StudyVaultScreen
@@ -23,6 +31,15 @@ sealed interface StudyVaultScreen {
         val missedQuestionIds: List<Long>
     ) : StudyVaultScreen
     data class Notes(val subjectId: Long) : StudyVaultScreen
+    data class PdfNoteViewer(
+        val subjectId: Long,
+        val documentId: Long = 0L,
+        val noteId: Long = 0L,
+        val attachmentId: String = "",
+        val filePath: String,
+        val displayName: String,
+        val initialPage: Int = 0
+    ) : StudyVaultScreen
     data class ImportEngine(
         val subjectId: Long,
         val targetTopicId: Long? = null,
@@ -31,4 +48,184 @@ sealed interface StudyVaultScreen {
         val replaceQuestionId: Long? = null,
         val isReplacingAnswer: Boolean = false
     ) : StudyVaultScreen
+
+    fun toJson(): JSONObject {
+        return JSONObject().apply {
+            when (this@StudyVaultScreen) {
+                is Home -> put("type", "Home")
+                is Settings -> put("type", "Settings")
+                is StorageSettings -> put("type", "StorageSettings")
+                is SubjectHome -> {
+                    put("type", "SubjectHome")
+                    put("subjectId", subjectId)
+                }
+                is PracticeProblems -> {
+                    put("type", "PracticeProblems")
+                    put("subjectId", subjectId)
+                }
+                is TopicQuestions -> {
+                    put("type", "TopicQuestions")
+                    put("subjectId", subjectId)
+                    put("topicId", topicId)
+                    put("topicName", topicName)
+                }
+                is QuestionViewer -> {
+                    put("type", "QuestionViewer")
+                    put("title", title)
+                    put("subjectId", subjectId)
+                    if (topicId != null) put("topicId", topicId)
+                    if (tappedQuestionId != null) put("tappedQuestionId", tappedQuestionId)
+                    put("questionIds", JSONArray(questionIds))
+                    put("initialIndex", initialIndex)
+                }
+                is Favourites -> {
+                    put("type", "Favourites")
+                    put("subjectId", subjectId)
+                }
+                is QuizSetup -> {
+                    put("type", "QuizSetup")
+                    put("subjectId", subjectId)
+                }
+                is QuizFlow -> {
+                    put("type", "QuizFlow")
+                    put("subjectId", subjectId)
+                    put("questionIds", JSONArray(questionIds))
+                }
+                is QuizResults -> {
+                    put("type", "QuizResults")
+                    put("subjectId", subjectId)
+                    put("score", score)
+                    put("total", total)
+                    put("missedQuestionIds", JSONArray(missedQuestionIds))
+                }
+                is Notes -> {
+                    put("type", "Notes")
+                    put("subjectId", subjectId)
+                }
+                is PdfNoteViewer -> {
+                    put("type", "PdfNoteViewer")
+                    put("subjectId", subjectId)
+                    put("documentId", documentId)
+                    put("noteId", noteId)
+                    put("attachmentId", attachmentId)
+                    put("filePath", filePath)
+                    put("displayName", displayName)
+                    put("initialPage", initialPage)
+                }
+                is ImportEngine -> {
+                    put("type", "ImportEngine")
+                    put("subjectId", subjectId)
+                    if (targetTopicId != null) put("targetTopicId", targetTopicId)
+                    if (initialDocUri != null) put("initialDocUri", initialDocUri)
+                    if (initialDocUris != null) put("initialDocUris", JSONArray(initialDocUris))
+                    if (replaceQuestionId != null) put("replaceQuestionId", replaceQuestionId)
+                    put("isReplacingAnswer", isReplacingAnswer)
+                }
+            }
+        }
+    }
+
+    companion object {
+        fun backstackToJsonString(stack: List<StudyVaultScreen>): String {
+            val arr = JSONArray()
+            stack.forEach { arr.put(it.toJson()) }
+            return arr.toString()
+        }
+
+        fun backstackFromJsonString(jsonStr: String?): List<StudyVaultScreen> {
+            if (jsonStr.isNullOrBlank()) return listOf(Home)
+            return try {
+                val arr = JSONArray(jsonStr)
+                val list = mutableListOf<StudyVaultScreen>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    fromJson(obj)?.let { list.add(it) }
+                }
+                if (list.isEmpty()) listOf(Home) else list
+            } catch (e: Exception) {
+                listOf(Home)
+            }
+        }
+
+        fun fromJson(obj: JSONObject): StudyVaultScreen? {
+            return when (obj.optString("type")) {
+                "Home" -> Home
+                "Settings" -> Settings
+                "StorageSettings" -> StorageSettings
+                "SubjectHome" -> SubjectHome(obj.getLong("subjectId"))
+                "PracticeProblems" -> PracticeProblems(obj.getLong("subjectId"))
+                "TopicQuestions" -> TopicQuestions(
+                    subjectId = obj.getLong("subjectId"),
+                    topicId = obj.getLong("topicId"),
+                    topicName = obj.optString("topicName", "Topic")
+                )
+                "QuestionViewer" -> {
+                    val qArr = obj.optJSONArray("questionIds")
+                    val ids = mutableListOf<Long>()
+                    if (qArr != null) {
+                        for (i in 0 until qArr.length()) ids.add(qArr.getLong(i))
+                    }
+                    QuestionViewer(
+                        title = obj.optString("title", "Questions"),
+                        subjectId = obj.getLong("subjectId"),
+                        topicId = if (obj.has("topicId")) obj.getLong("topicId") else null,
+                        tappedQuestionId = if (obj.has("tappedQuestionId")) obj.getLong("tappedQuestionId") else null,
+                        questionIds = ids,
+                        initialIndex = obj.optInt("initialIndex", 0)
+                    )
+                }
+                "Favourites" -> Favourites(obj.getLong("subjectId"))
+                "QuizSetup" -> QuizSetup(obj.getLong("subjectId"))
+                "QuizFlow" -> {
+                    val qArr = obj.optJSONArray("questionIds")
+                    val ids = mutableListOf<Long>()
+                    if (qArr != null) {
+                        for (i in 0 until qArr.length()) ids.add(qArr.getLong(i))
+                    }
+                    QuizFlow(
+                        subjectId = obj.getLong("subjectId"),
+                        questionIds = ids
+                    )
+                }
+                "QuizResults" -> {
+                    val qArr = obj.optJSONArray("missedQuestionIds")
+                    val ids = mutableListOf<Long>()
+                    if (qArr != null) {
+                        for (i in 0 until qArr.length()) ids.add(qArr.getLong(i))
+                    }
+                    QuizResults(
+                        subjectId = obj.getLong("subjectId"),
+                        score = obj.optInt("score", 0),
+                        total = obj.optInt("total", 0),
+                        missedQuestionIds = ids
+                    )
+                }
+                "Notes" -> Notes(obj.getLong("subjectId"))
+                "PdfNoteViewer" -> PdfNoteViewer(
+                    subjectId = obj.getLong("subjectId"),
+                    documentId = obj.optLong("documentId", 0L),
+                    noteId = obj.optLong("noteId", 0L),
+                    attachmentId = obj.optString("attachmentId", ""),
+                    filePath = obj.getString("filePath"),
+                    displayName = obj.optString("displayName", "Document.pdf"),
+                    initialPage = obj.optInt("initialPage", 0)
+                )
+                "ImportEngine" -> {
+                    val uArr = obj.optJSONArray("initialDocUris")
+                    val uris = if (uArr != null) {
+                        MutableList(uArr.length()) { idx -> uArr.getString(idx) }
+                    } else null
+                    ImportEngine(
+                        subjectId = obj.getLong("subjectId"),
+                        targetTopicId = if (obj.has("targetTopicId")) obj.getLong("targetTopicId") else null,
+                        initialDocUri = if (obj.has("initialDocUri")) obj.getString("initialDocUri") else null,
+                        initialDocUris = uris,
+                        replaceQuestionId = if (obj.has("replaceQuestionId")) obj.getLong("replaceQuestionId") else null,
+                        isReplacingAnswer = obj.optBoolean("isReplacingAnswer", false)
+                    )
+                }
+                else -> null
+            }
+        }
+    }
 }

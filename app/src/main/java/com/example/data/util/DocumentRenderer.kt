@@ -5,10 +5,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import java.io.InputStream
+import android.util.Log
+import android.util.LruCache
+import java.io.File
+import java.io.FileInputStream
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 sealed interface DocumentLoadResult {
     data class Success(val title: String, val pageCount: Int, val isPdf: Boolean) : DocumentLoadResult
@@ -18,10 +23,15 @@ sealed interface DocumentLoadResult {
 
 class DocumentRenderer(private val context: Context) {
 
+    companion object {
+        private const val TAG = "ImportEngine"
+    }
+
+    private val pdfLock = Any()
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
     private var pdfRenderer: PdfRenderer? = null
+    private var pdfFilePath: String? = null
 
-    // For multi-image documents
     private val _imagePages = mutableListOf<ImagePage>()
     val imagePages: List<ImagePage>
         get() = _imagePages.toList()
@@ -35,137 +45,253 @@ class DocumentRenderer(private val context: Context) {
     var documentTitle: String = "Empty Document"
         private set
 
-    // Cache up to 3 rendered bitmaps at a time to prevent OOM
-    private val pageCache = mutableMapOf<Int, Bitmap>()
+    val cachedFilePaths: List<String>
+        get() = if (isPdf) {
+            listOfNotNull(pdfFilePath)
+        } else {
+            _imagePages.mapNotNull { it.uri.path }
+        }
 
-    /**
-     * Opens a single Uri (PDF or image).
-     */
-    fun openDocument(uri: Uri): DocumentLoadResult {
-        close()
-        val mimeType = context.contentResolver.getType(uri) ?: ""
-        val uriString = uri.toString().lowercase()
-
-        val mightBePdf = mimeType.contains("pdf", ignoreCase = true) ||
-            uriString.contains(".pdf") ||
-            (context.contentResolver.getType(uri) == null && !uriString.contains("image"))
-
-        if (mightBePdf) {
-            try {
-                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-                if (pfd != null) {
-                    parcelFileDescriptor = pfd
-                    pdfRenderer = PdfRenderer(pfd)
-                    pageCount = pdfRenderer?.pageCount ?: 0
-                    isPdf = true
-                    documentTitle = uri.lastPathSegment?.substringAfterLast('/') ?: "Document.pdf"
-                    return DocumentLoadResult.Success(documentTitle, pageCount, isPdf = true)
-                }
-            } catch (e: SecurityException) {
-                close()
-                return DocumentLoadResult.PasswordProtected
-            } catch (e: Exception) {
-                close()
+    // Bounded thumbnail cache for smooth grid scrolling without OOM
+    private val thumbnailCache = object : LruCache<Int, Bitmap>(40) {
+        override fun entryRemoved(evicted: Boolean, key: Int, oldValue: Bitmap?, newValue: Bitmap?) {
+            if (evicted && oldValue != null && !oldValue.isRecycled) {
+                oldValue.recycle()
             }
         }
-
-        // Single image fallback
-        return openImages(listOf(uri), uri.lastPathSegment?.substringAfterLast('/') ?: "Image")
     }
 
-    /**
-     * Opens a multi-image document from a list of image URIs.
-     */
+    // Cache up to 3 full/high-res rendered bitmaps
+    private val pageCache = mutableMapOf<Int, Bitmap>()
+
+    fun openDocument(uri: Uri): DocumentLoadResult {
+        return try {
+            val mimeType = try {
+                context.contentResolver.getType(uri) ?: ""
+            } catch (e: Exception) {
+                ""
+            }
+            val uriString = uri.toString().lowercase()
+            val mightBePdf = mimeType.contains("pdf", ignoreCase = true) ||
+                uriString.endsWith(".pdf") ||
+                uriString.contains(".pdf?") ||
+                uriString.contains("/pdf")
+
+            val cachedFile = ImportCacheManager.copyUriToCache(context, uri, isPdfHint = mightBePdf)
+            val isActuallyPdf = mightBePdf || cachedFile.extension.equals("pdf", ignoreCase = true) || isPdfMagicHeader(cachedFile)
+
+            if (isActuallyPdf) {
+                openCachedPdf(cachedFile)
+            } else {
+                openCachedImages(listOf(cachedFile), cachedFile.name)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open document URI: $uri", e)
+            close()
+            DocumentLoadResult.Error(e.localizedMessage ?: "Failed to import selected file.")
+        }
+    }
+
     fun openImages(uris: List<Uri>, title: String? = null): DocumentLoadResult {
-        close()
         if (uris.isEmpty()) {
-            return DocumentLoadResult.Error("No images provided.")
+            return DocumentLoadResult.Error("No images selected.")
         }
-
-        isPdf = false
-        _imagePages.clear()
-
-        uris.forEach { uri ->
-            val exifRotation = ImageProcessingUtils.getExifOrientationDegrees(context, uri)
-            // Read image dimensions without full decode to check if screenshot
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            try {
-                val stream: InputStream? = context.contentResolver.openInputStream(uri)
-                BitmapFactory.decodeStream(stream, null, options)
-                stream?.close()
-            } catch (ignored: Exception) {}
-
-            val isScreenshot = ImageProcessingUtils.isScreenshotUri(uri, options.outWidth, options.outHeight)
-            _imagePages.add(
-                ImagePage(
-                    uri = uri,
-                    initialExifRotation = exifRotation,
-                    isScreenshot = isScreenshot
-                )
-            )
+        return try {
+            val cachedFiles = ImportCacheManager.copyUrisToCache(context, uris, isPdfHint = false)
+            openCachedImages(cachedFiles, title)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open image URIs", e)
+            close()
+            DocumentLoadResult.Error(e.localizedMessage ?: "Failed to import selected images.")
         }
+    }
 
-        pageCount = _imagePages.size
-        documentTitle = title ?: if (uris.size == 1) {
-            uris.first().lastPathSegment?.substringAfterLast('/') ?: "Image.jpg"
+    fun openFromCachedPaths(paths: List<String>, isPdfHint: Boolean): DocumentLoadResult {
+        val files = paths.map { File(it) }.filter { it.exists() && it.length() > 0L }
+        if (files.isEmpty()) {
+            return DocumentLoadResult.Error("Cached document files are no longer available.")
+        }
+        return if (isPdfHint || (files.size == 1 && files.first().extension.equals("pdf", ignoreCase = true))) {
+            openCachedPdf(files.first())
         } else {
-            "Images (${uris.size} pages)"
+            openCachedImages(files)
         }
-
-        return DocumentLoadResult.Success(documentTitle, pageCount, isPdf = false)
     }
 
-    /**
-     * Adds more image pages to the current image document.
-     */
-    fun addImagePages(uris: List<Uri>) {
-        if (isPdf) return
-        uris.forEach { uri ->
-            val exifRotation = ImageProcessingUtils.getExifOrientationDegrees(context, uri)
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    fun openCachedPdf(pdfFile: File): DocumentLoadResult {
+        close()
+        return synchronized(pdfLock) {
             try {
-                val stream: InputStream? = context.contentResolver.openInputStream(uri)
-                BitmapFactory.decodeStream(stream, null, options)
-                stream?.close()
-            } catch (ignored: Exception) {}
-
-            val isScreenshot = ImageProcessingUtils.isScreenshotUri(uri, options.outWidth, options.outHeight)
-            _imagePages.add(
-                ImagePage(
-                    uri = uri,
-                    initialExifRotation = exifRotation,
-                    isScreenshot = isScreenshot
-                )
-            )
+                if (!pdfFile.exists() || pdfFile.length() <= 0L) {
+                    return@synchronized DocumentLoadResult.Error("The selected PDF file is empty or missing.")
+                }
+                val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                parcelFileDescriptor = pfd
+                pdfRenderer = PdfRenderer(pfd)
+                val count = pdfRenderer?.pageCount ?: 0
+                if (count <= 0) {
+                    close()
+                    return@synchronized DocumentLoadResult.Error("This PDF document has no pages.")
+                }
+                pdfFilePath = pdfFile.absolutePath
+                pageCount = count
+                isPdf = true
+                documentTitle = pdfFile.name
+                DocumentLoadResult.Success(documentTitle, pageCount, isPdf = true)
+            } catch (e: SecurityException) {
+                Log.e(TAG, "PDF is password protected: ${pdfFile.name}", e)
+                close()
+                DocumentLoadResult.PasswordProtected
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to render PDF: ${pdfFile.name}", e)
+                close()
+                DocumentLoadResult.Error("Could not open PDF: ${e.localizedMessage ?: "Invalid or corrupted PDF file."}")
+            }
         }
-        pageCount = _imagePages.size
-        invalidateCache()
+    }
+
+    fun openCachedImages(files: List<File>, title: String? = null): DocumentLoadResult {
+        close()
+        if (files.isEmpty()) {
+            return DocumentLoadResult.Error("No image files provided.")
+        }
+
+        return try {
+            isPdf = false
+            _imagePages.clear()
+
+            files.forEach { file ->
+                if (!file.exists() || file.length() <= 0L) {
+                    throw IllegalStateException("Image file '${file.name}' is empty.")
+                }
+
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                FileInputStream(file).use { stream ->
+                    BitmapFactory.decodeStream(stream, null, options)
+                }
+
+                if (options.outWidth <= 0 || options.outHeight <= 0) {
+                    throw IllegalStateException("Could not decode image '${file.name}'.")
+                }
+
+                val exifRotation = try {
+                    val exif = ExifInterface(file.absolutePath)
+                    when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                        ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                        ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                        ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                        else -> 0
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to read EXIF orientation for ${file.name}", e)
+                    0
+                }
+
+                _imagePages.add(
+                    ImagePage(
+                        uri = Uri.fromFile(file),
+                        initialExifRotation = exifRotation,
+                        isScreenshot = false
+                    )
+                )
+            }
+
+            pageCount = _imagePages.size
+            documentTitle = title ?: if (files.size == 1) {
+                files.first().name
+            } else {
+                "Images (${files.size} pages)"
+            }
+
+            DocumentLoadResult.Success(documentTitle, pageCount, isPdf = false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open cached images", e)
+            close()
+            DocumentLoadResult.Error("Could not load selected image(s): ${e.localizedMessage ?: "Unsupported image format."}")
+        }
+    }
+
+    private fun isPdfMagicHeader(file: File): Boolean {
+        return try {
+            val header = ByteArray(4)
+            FileInputStream(file).use { it.read(header) }
+            String(header) == "%PDF"
+        } catch (e: Exception) {
+            false
+        }
     }
 
     /**
-     * Reorders an image page from index to new index.
+     * Renders a low-resolution thumbnail lazily for the page grid. Thread-safe with PdfRenderer lock.
      */
-    fun moveImagePage(from: Int, to: Int) {
-        if (isPdf || from !in _imagePages.indices || to !in _imagePages.indices) return
-        val item = _imagePages.removeAt(from)
-        _imagePages.add(to, item)
-        invalidateCache()
+    fun renderThumbnail(pageIndex: Int, targetWidthPx: Int = 360): Bitmap? {
+        if (pageIndex < 0 || pageIndex >= pageCount) return null
+
+        thumbnailCache.get(pageIndex)?.let {
+            if (!it.isRecycled) return it
+        }
+
+        val thumb: Bitmap? = if (isPdf) {
+            synchronized(pdfLock) {
+                val renderer = pdfRenderer ?: return@synchronized null
+                try {
+                    val page = renderer.openPage(pageIndex)
+                    val ratio = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                    val scale = ratio.coerceIn(0.25f, 1.0f)
+                    val targetW = (page.width * scale).roundToInt().coerceAtLeast(1)
+                    val targetH = (page.height * scale).roundToInt().coerceAtLeast(1)
+
+                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
+                    bmp.eraseColor(Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    bmp
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error rendering PDF thumbnail $pageIndex", e)
+                    null
+                }
+            }
+        } else {
+            renderImagePage(pageIndex, maxDimension = targetWidthPx)
+        }
+
+        if (thumb != null) {
+            thumbnailCache.put(pageIndex, thumb)
+        }
+        return thumb
     }
 
-    /**
-     * Deletes an image page at the given index.
-     */
-    fun removeImagePage(index: Int): Boolean {
-        if (isPdf || index !in _imagePages.indices) return false
-        _imagePages.removeAt(index)
-        pageCount = _imagePages.size
-        invalidateCache()
-        return true
+    fun getPageDimensions(pageIndex: Int): Pair<Int, Int>? {
+        if (pageIndex < 0 || pageIndex >= pageCount) return null
+        return if (isPdf) {
+            synchronized(pdfLock) {
+                val renderer = pdfRenderer ?: return@synchronized null
+                try {
+                    val page = renderer.openPage(pageIndex)
+                    val targetW = StorageSettings.TARGET_MAX_WIDTH_PX
+                    val ratio = targetW.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                    val w = targetW
+                    val h = (page.height * ratio).roundToInt().coerceAtLeast(1)
+                    page.close()
+                    Pair(w, h)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+        } else {
+            val pageInfo = _imagePages.getOrNull(pageIndex) ?: return null
+            val localFile = pageInfo.uri.path?.let { File(it) } ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            FileInputStream(localFile).use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            if (pageInfo.totalRotation == 90 || pageInfo.totalRotation == 270) {
+                Pair(bounds.outHeight, bounds.outWidth)
+            } else {
+                Pair(bounds.outWidth, bounds.outHeight)
+            }
+        }
     }
 
-    /**
-     * Rotates an image page by 90 degrees (clockwise or counter-clockwise).
-     */
     fun rotateImagePage(index: Int, clockwise: Boolean) {
         if (isPdf || index !in _imagePages.indices) return
         val current = _imagePages[index]
@@ -173,26 +299,9 @@ class DocumentRenderer(private val context: Context) {
         val newRotation = (current.manualRotationDegrees + delta + 360) % 360
         _imagePages[index] = current.copy(manualRotationDegrees = newRotation)
         evictPageFromCache(index)
+        thumbnailCache.remove(index)
     }
 
-    /**
-     * Updates an image page configuration (filters, brightness, perspective, etc.).
-     */
-    fun updateImagePage(index: Int, updatedPage: ImagePage) {
-        if (isPdf || index !in _imagePages.indices) return
-        _imagePages[index] = updatedPage
-        evictPageFromCache(index)
-    }
-
-    fun getImagePage(index: Int): ImagePage? {
-        if (isPdf || index !in _imagePages.indices) return null
-        return _imagePages[index]
-    }
-
-    /**
-     * Renders a page bitmap for interactive display and cropping.
-     * Caches recently accessed pages (max 3) and frees memory when navigating.
-     */
     fun renderPage(pageIndex: Int, scale: Float = 2.0f): Bitmap? {
         if (pageIndex < 0 || pageIndex >= pageCount) return null
 
@@ -200,7 +309,6 @@ class DocumentRenderer(private val context: Context) {
             if (!it.isRecycled) return it
         }
 
-        // Manage memory cache
         if (pageCache.size >= 3) {
             val oldestKey = pageCache.keys.firstOrNull { it != pageIndex }
             if (oldestKey != null) {
@@ -210,9 +318,9 @@ class DocumentRenderer(private val context: Context) {
         }
 
         val bitmap = if (isPdf) {
-            renderPdfPage(pageIndex, scale)
+            renderPdfPage(pageIndex, targetWidthPx = StorageSettings.TARGET_MAX_WIDTH_PX)
         } else {
-            renderImagePage(pageIndex, downsampleForDisplay = true)
+            renderImagePage(pageIndex, maxDimension = 2048)
         }
 
         if (bitmap != null) {
@@ -222,43 +330,65 @@ class DocumentRenderer(private val context: Context) {
     }
 
     /**
-     * Gets a full-resolution bitmap for high-precision cropping (capped at 4000px longest side).
+     * Renders a page for stitching: PDFs at target width 1400px (not larger),
+     * images capped at 1400px width without upscaling small images.
      */
-    fun getFullResolutionPageBitmap(pageIndex: Int): Bitmap? {
-        if (isPdf) {
-            return renderPdfPage(pageIndex, scale = 2.5f)
-        }
-        return renderImagePage(pageIndex, downsampleForDisplay = false)
-    }
-
-    private fun renderPdfPage(pageIndex: Int, scale: Float): Bitmap? {
-        val renderer = pdfRenderer ?: return null
-        return try {
-            val page = renderer.openPage(pageIndex)
-            val targetWidth = (page.width * scale).toInt().coerceAtLeast(1)
-            val targetHeight = (page.height * scale).toInt().coerceAtLeast(1)
-
-            val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-            bitmap.eraseColor(Color.WHITE)
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            page.close()
-            bitmap
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null
+    fun renderPageForStitching(pageIndex: Int): Bitmap? {
+        if (pageIndex < 0 || pageIndex >= pageCount) return null
+        return if (isPdf) {
+            renderPdfPage(pageIndex, targetWidthPx = StorageSettings.TARGET_MAX_WIDTH_PX)
+        } else {
+            val raw = renderImagePage(pageIndex, maxDimension = StorageSettings.TARGET_MAX_WIDTH_PX)
+            if (raw != null && raw.width > StorageSettings.TARGET_MAX_WIDTH_PX) {
+                val downscaled = ImageProcessingUtils.downscaleWidthIfLarger(
+                    raw,
+                    StorageSettings.TARGET_MAX_WIDTH_PX
+                )
+                if (downscaled !== raw) raw.recycle()
+                downscaled
+            } else {
+                raw
+            }
         }
     }
 
-    private fun renderImagePage(pageIndex: Int, downsampleForDisplay: Boolean): Bitmap? {
+    private fun renderPdfPage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
+        return synchronized(pdfLock) {
+            val renderer = pdfRenderer ?: return@synchronized null
+            try {
+                val page = renderer.openPage(pageIndex)
+                val safeW = targetWidthPx.coerceAtMost(StorageSettings.TARGET_MAX_WIDTH_PX).coerceAtLeast(1)
+                val ratio = safeW.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                val targetHeight = (page.height * ratio).roundToInt().coerceAtLeast(1)
+
+                val bitmap = Bitmap.createBitmap(safeW, targetHeight, Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+                bitmap
+            } catch (e: Exception) {
+                Log.e(TAG, "Error rendering PDF page $pageIndex", e)
+                null
+            }
+        }
+    }
+
+    private fun renderImagePage(pageIndex: Int, maxDimension: Int): Bitmap? {
         if (pageIndex !in _imagePages.indices) return null
         val pageInfo = _imagePages[pageIndex]
 
         return try {
-            // First check bounds
+            val localFile = pageInfo.uri.path?.let { File(it) }
+            val openStream = {
+                if (localFile != null && localFile.exists()) {
+                    FileInputStream(localFile)
+                } else {
+                    context.contentResolver.openInputStream(pageInfo.uri)
+                }
+            }
+
             val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            var stream: InputStream? = context.contentResolver.openInputStream(pageInfo.uri)
-            BitmapFactory.decodeStream(stream, null, boundsOptions)
-            stream?.close()
+            openStream()?.use { BitmapFactory.decodeStream(it, null, boundsOptions) }
 
             val srcWidth = boundsOptions.outWidth
             val srcHeight = boundsOptions.outHeight
@@ -268,31 +398,16 @@ class DocumentRenderer(private val context: Context) {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
 
-            if (downsampleForDisplay) {
-                // Downsample so display max dimension is around 2048px
-                var sampleSize = 1
-                val maxDim = max(srcWidth, srcHeight)
-                while (maxDim / (sampleSize * 2) >= 2048) {
-                    sampleSize *= 2
-                }
-                decodeOptions.inSampleSize = sampleSize
-            } else {
-                // For full resolution crop, cap longest side at 4000px
-                var sampleSize = 1
-                val maxDim = max(srcWidth, srcHeight)
-                while (maxDim / (sampleSize * 2) >= 4000) {
-                    sampleSize *= 2
-                }
-                decodeOptions.inSampleSize = sampleSize
+            var sampleSize = 1
+            val maxDim = max(srcWidth, srcHeight)
+            while (maxDim / (sampleSize * 2) >= maxDimension) {
+                sampleSize *= 2
             }
+            decodeOptions.inSampleSize = sampleSize
 
-            stream = context.contentResolver.openInputStream(pageInfo.uri)
-            var baseBitmap = BitmapFactory.decodeStream(stream, null, decodeOptions)
-            stream?.close()
+            var baseBitmap = openStream()?.use { BitmapFactory.decodeStream(it, null, decodeOptions) }
+                ?: return null
 
-            if (baseBitmap == null) return null
-
-            // 1. Apply total rotation (EXIF + manual)
             if (pageInfo.totalRotation != 0) {
                 val rotated = ImageProcessingUtils.rotateBitmap(baseBitmap, pageInfo.totalRotation)
                 if (rotated != baseBitmap) {
@@ -301,41 +416,9 @@ class DocumentRenderer(private val context: Context) {
                 }
             }
 
-            // 2. Perspective warp if applied
-            if (pageInfo.perspectiveQuad != null) {
-                val warped = ImageProcessingUtils.warpQuadToRect(baseBitmap, pageInfo.perspectiveQuad)
-                if (warped != baseBitmap) {
-                    baseBitmap.recycle()
-                    baseBitmap = warped
-                }
-            }
-
-            // 3. Auto-trim status and nav bars if enabled
-            if (pageInfo.isAutoTrimmed) {
-                val trimmed = ImageProcessingUtils.autoTrimScreenshot(baseBitmap)
-                if (trimmed != baseBitmap) {
-                    baseBitmap.recycle()
-                    baseBitmap = trimmed
-                }
-            }
-
-            // 4. Enhancement filters and brightness/contrast sliders
-            if (pageInfo.filter != EnhanceFilter.ORIGINAL || pageInfo.brightness != 0f || pageInfo.contrast != 0f) {
-                val enhanced = ImageProcessingUtils.applyEnhancements(
-                    baseBitmap,
-                    pageInfo.filter,
-                    pageInfo.brightness,
-                    pageInfo.contrast
-                )
-                if (enhanced != baseBitmap) {
-                    baseBitmap.recycle()
-                    baseBitmap = enhanced
-                }
-            }
-
             baseBitmap
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "Error rendering image page $pageIndex", e)
             null
         }
     }
@@ -350,24 +433,25 @@ class DocumentRenderer(private val context: Context) {
             if (!it.isRecycled) it.recycle()
         }
         pageCache.clear()
+        thumbnailCache.evictAll()
     }
 
-    /**
-     * Releases system resources, parcel file descriptors, and bitmap caches.
-     */
     fun close() {
         invalidateCache()
         _imagePages.clear()
+        pdfFilePath = null
 
-        try {
-            pdfRenderer?.close()
-        } catch (ignored: Exception) {}
-        pdfRenderer = null
+        synchronized(pdfLock) {
+            try {
+                pdfRenderer?.close()
+            } catch (ignored: Exception) {}
+            pdfRenderer = null
 
-        try {
-            parcelFileDescriptor?.close()
-        } catch (ignored: Exception) {}
-        parcelFileDescriptor = null
+            try {
+                parcelFileDescriptor?.close()
+            } catch (ignored: Exception) {}
+            parcelFileDescriptor = null
+        }
 
         pageCount = 0
         isPdf = false

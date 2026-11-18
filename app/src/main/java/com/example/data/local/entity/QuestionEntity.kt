@@ -25,6 +25,7 @@ import androidx.room.PrimaryKey
 data class QuestionEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
+    val subjectId: Long = 0,
     val topicId: Long,
     val questionImagePath: String? = null,
     val answerImagePath: String? = null,

@@ -14,8 +14,14 @@ interface TopicDao {
     @Query("SELECT * FROM topics WHERE subjectId = :subjectId ORDER BY id ASC")
     fun getTopicsForSubject(subjectId: Long): Flow<List<TopicEntity>>
 
+    @Query("SELECT * FROM topics WHERE subjectId = :subjectId ORDER BY id ASC")
+    suspend fun getTopicsForSubjectSync(subjectId: Long): List<TopicEntity>
+
     @Query("SELECT * FROM topics WHERE id = :id LIMIT 1")
     fun getTopicById(id: Long): Flow<TopicEntity?>
+
+    @Query("SELECT * FROM topics WHERE id = :id LIMIT 1")
+    suspend fun getTopicByIdSync(id: Long): TopicEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTopic(topic: TopicEntity): Long

@@ -29,6 +29,12 @@ interface NoteDao {
     @Query("DELETE FROM notes WHERE id = :id")
     suspend fun deleteNoteById(id: Long)
 
+    @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
+    suspend fun getNoteByIdSync(id: Long): NoteEntity?
+
+    @Query("SELECT * FROM notes")
+    suspend fun getAllNotesSync(): List<NoteEntity>
+
     @Query("SELECT COUNT(*) FROM notes WHERE subjectId = :subjectId")
     fun getNoteCountForSubject(subjectId: Long): Flow<Int>
 }

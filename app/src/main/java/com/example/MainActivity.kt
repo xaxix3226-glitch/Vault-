@@ -24,18 +24,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.ui.components.AddQuestionDialog
 import com.example.ui.navigation.StudyVaultScreen
 import com.example.ui.screens.DocumentViewerScreen
 import com.example.ui.screens.FavouritesScreen
 import com.example.ui.screens.MainHomeScreen
 import com.example.ui.screens.NotesScreen
+import com.example.ui.screens.PdfNoteViewerScreen
 import com.example.ui.screens.PracticeProblemsScreen
 import com.example.ui.screens.QuestionListScreen
 import com.example.ui.screens.QuestionViewerScreen
 import com.example.ui.screens.QuizFlowScreen
 import com.example.ui.screens.QuizResultsScreen
 import com.example.ui.screens.QuizSetupScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StorageSettingsScreen
 import com.example.ui.screens.SubjectHomeScreen
 import com.example.ui.theme.StudyVaultTheme
 import com.example.ui.viewmodel.StudyVaultViewModel
@@ -115,8 +117,6 @@ fun StudyVaultApp(
     val activeSubject by viewModel.selectedSubject.collectAsStateWithLifecycle()
     val subjectStudyMeta by viewModel.selectedSubjectStudyMeta.collectAsStateWithLifecycle()
 
-    var showQuickAddDialog by remember { mutableStateOf(false) }
-
     // Handle incoming shared PDF or Images from other apps
     LaunchedEffect(sharedUris, subjects) {
         if (!sharedUris.isNullOrEmpty()) {
@@ -141,7 +141,9 @@ fun StudyVaultApp(
             is StudyVaultScreen.SubjectHome -> currentScreen.subjectId
             is StudyVaultScreen.PracticeProblems -> currentScreen.subjectId
             is StudyVaultScreen.Notes -> currentScreen.subjectId
+            is StudyVaultScreen.PdfNoteViewer -> currentScreen.subjectId
             is StudyVaultScreen.TopicQuestions -> currentScreen.subjectId
+            is StudyVaultScreen.QuestionViewer -> currentScreen.subjectId
             is StudyVaultScreen.Favourites -> currentScreen.subjectId
             is StudyVaultScreen.QuizSetup -> currentScreen.subjectId
             is StudyVaultScreen.QuizFlow -> currentScreen.subjectId
@@ -183,7 +185,51 @@ fun StudyVaultApp(
                     },
                     onImportBackup = { sourceUri, onResult ->
                         viewModel.importBackup(sourceUri, onResult)
+                    },
+                    onOpenSettings = {
+                        viewModel.navigateTo(StudyVaultScreen.Settings)
                     }
+                )
+            }
+
+            is StudyVaultScreen.Settings -> {
+                val storageSummary by viewModel.storageSummary.collectAsStateWithLifecycle()
+                val compressionQuality by viewModel.compressionQuality.collectAsStateWithLifecycle()
+
+                SettingsScreen(
+                    storageSummary = storageSummary,
+                    compressionQuality = compressionQuality,
+                    onRefreshStorage = { viewModel.refreshStorageStats() },
+                    onBack = { viewModel.navigateBack() },
+                    onOpenStorageSettings = {
+                        viewModel.navigateTo(StudyVaultScreen.StorageSettings)
+                    },
+                    onExportBackup = { destinationUri, onResult ->
+                        viewModel.exportBackup(destinationUri, onResult)
+                    },
+                    onImportBackup = { sourceUri, onResult ->
+                        viewModel.importBackup(sourceUri, onResult)
+                    }
+                )
+            }
+
+            is StudyVaultScreen.StorageSettings -> {
+                val storageSummary by viewModel.storageSummary.collectAsStateWithLifecycle()
+                val compressionQuality by viewModel.compressionQuality.collectAsStateWithLifecycle()
+                val compressionUiState by viewModel.compressionUiState.collectAsStateWithLifecycle()
+
+                StorageSettingsScreen(
+                    storageSummary = storageSummary,
+                    selectedQuality = compressionQuality,
+                    compressionState = compressionUiState,
+                    onRefreshStats = { viewModel.refreshStorageStats() },
+                    onSelectQuality = { quality -> viewModel.setCompressionQuality(quality) },
+                    onCompressExisting = { viewModel.compressExistingQuestions() },
+                    onClearCache = { onCleared -> viewModel.clearAppCache(onCleared) },
+                    onRemoveStoredPdf = { documentId, onRemoved ->
+                        viewModel.removeStoredPdfFromStorageSettings(documentId, onRemoved)
+                    },
+                    onBack = { viewModel.navigateBack() }
                 )
             }
 
@@ -227,11 +273,11 @@ fun StudyVaultApp(
                             )
                         )
                     },
-                    onAddTopic = { name ->
-                        viewModel.addTopic(screen.subjectId, name)
+                    onAddTopic = { name, color ->
+                        viewModel.addTopic(screen.subjectId, name, color)
                     },
-                    onUpdateTopic = { id, name ->
-                        viewModel.updateTopic(id, screen.subjectId, name)
+                    onUpdateTopic = { id, name, color ->
+                        viewModel.updateTopic(id, screen.subjectId, name, color)
                     },
                     onDeleteTopic = { topic ->
                         viewModel.deleteTopic(topic.id)
@@ -251,10 +297,13 @@ fun StudyVaultApp(
                     allTopics = topics,
                     questions = questions,
                     onBack = { viewModel.navigateBack() },
-                    onQuestionClick = { index ->
+                    onQuestionClick = { questionId, index ->
                         viewModel.navigateTo(
                             StudyVaultScreen.QuestionViewer(
                                 title = screen.topicName,
+                                subjectId = screen.subjectId,
+                                topicId = screen.topicId,
+                                tappedQuestionId = questionId,
                                 questionIds = questions.map { it.id },
                                 initialIndex = index
                             )
@@ -267,9 +316,6 @@ fun StudyVaultApp(
                                 targetTopicId = screen.topicId
                             )
                         )
-                    },
-                    onQuickAddQuestion = { qUri, aUri, label ->
-                        viewModel.addQuestionFromUris(screen.topicId, qUri, aUri, label)
                     },
                     onReplaceQuestionCrop = { qId ->
                         viewModel.navigateTo(
@@ -305,19 +351,31 @@ fun StudyVaultApp(
             }
 
             is StudyVaultScreen.QuestionViewer -> {
-                val subjectId = activeSubject?.id ?: 0L
-                val topicQuestions by viewModel.getQuestionsForSubjectAll(subjectId)
-                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val dbQuestions by remember(screen.topicId, screen.questionIds, screen.subjectId) {
+                    when {
+                        screen.questionIds.isNotEmpty() -> viewModel.getQuestionsByIds(screen.questionIds)
+                        screen.topicId != null -> viewModel.getQuestionsForTopic(screen.topicId)
+                        else -> viewModel.getQuestionsForSubjectAll(screen.subjectId)
+                    }
+                }.collectAsStateWithLifecycle(initialValue = null)
 
-                val displayQuestions = remember(screen.questionIds, topicQuestions) {
-                    val idMap = topicQuestions.associateBy { it.id }
-                    screen.questionIds.mapNotNull { idMap[it] }
+                val displayQuestions = remember(screen.questionIds, dbQuestions) {
+                    val loaded = dbQuestions ?: return@remember emptyList()
+                    if (screen.questionIds.isNotEmpty()) {
+                        val idMap = loaded.associateBy { it.id }
+                        val ordered = screen.questionIds.mapNotNull { idMap[it] }
+                        if (ordered.isNotEmpty()) ordered else loaded
+                    } else {
+                        loaded
+                    }
                 }
 
                 QuestionViewerScreen(
                     title = screen.title,
                     questions = displayQuestions,
                     initialIndex = screen.initialIndex,
+                    tappedQuestionId = screen.tappedQuestionId,
+                    isLoading = dbQuestions == null,
                     onBack = { viewModel.navigateBack() },
                     onToggleFavourite = { question ->
                         viewModel.toggleQuestionFavourite(question.id, question.isFavourite)
@@ -325,7 +383,7 @@ fun StudyVaultApp(
                     onAttachAnswer = { questionId ->
                         viewModel.navigateTo(
                             StudyVaultScreen.ImportEngine(
-                                subjectId = subjectId,
+                                subjectId = screen.subjectId,
                                 replaceQuestionId = questionId,
                                 isReplacingAnswer = true
                             )
@@ -343,9 +401,12 @@ fun StudyVaultApp(
                     favouriteQuestions = favourites,
                     onBack = { viewModel.navigateBack() },
                     onQuestionClick = { index ->
+                        val tapped = favourites.getOrNull(index)
                         viewModel.navigateTo(
                             StudyVaultScreen.QuestionViewer(
                                 title = "Favourites: ${activeSubject?.name ?: ""}",
+                                subjectId = screen.subjectId,
+                                tappedQuestionId = tapped?.id,
                                 questionIds = favourites.map { it.id },
                                 initialIndex = index
                             )
@@ -385,17 +446,19 @@ fun StudyVaultApp(
             }
 
             is StudyVaultScreen.QuizFlow -> {
-                val subjectId = screen.subjectId
-                val allSubjectQuestions by viewModel.getQuestionsForSubjectAll(subjectId)
-                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val dbQuestions by remember(screen.questionIds) {
+                    viewModel.getQuestionsByIds(screen.questionIds)
+                }.collectAsStateWithLifecycle(initialValue = null)
 
-                val quizQuestions = remember(screen.questionIds, allSubjectQuestions) {
-                    val idMap = allSubjectQuestions.associateBy { it.id }
+                val quizQuestions = remember(screen.questionIds, dbQuestions) {
+                    val loaded = dbQuestions ?: return@remember emptyList()
+                    val idMap = loaded.associateBy { it.id }
                     screen.questionIds.mapNotNull { idMap[it] }
                 }
 
                 QuizFlowScreen(
                     questions = quizQuestions,
+                    isLoading = dbQuestions == null,
                     onExit = { viewModel.navigateBack() },
                     onQuizComplete = { score, total, missedQuestionIds ->
                         viewModel.saveQuizResult(
@@ -418,12 +481,12 @@ fun StudyVaultApp(
             }
 
             is StudyVaultScreen.QuizResults -> {
-                val subjectId = screen.subjectId
-                val allSubjectQuestions by viewModel.getQuestionsForSubjectAll(subjectId)
-                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val dbMissedQuestions by remember(screen.missedQuestionIds) {
+                    viewModel.getQuestionsByIds(screen.missedQuestionIds)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val missedQuestions = remember(screen.missedQuestionIds, allSubjectQuestions) {
-                    val idMap = allSubjectQuestions.associateBy { it.id }
+                val missedQuestions = remember(screen.missedQuestionIds, dbMissedQuestions) {
+                    val idMap = dbMissedQuestions.associateBy { it.id }
                     screen.missedQuestionIds.mapNotNull { idMap[it] }
                 }
 
@@ -432,9 +495,12 @@ fun StudyVaultApp(
                     total = screen.total,
                     missedQuestions = missedQuestions,
                     onReviewQuestion = { index ->
+                        val tapped = missedQuestions.getOrNull(index)
                         viewModel.navigateTo(
                             StudyVaultScreen.QuestionViewer(
                                 title = "Quiz Review",
+                                subjectId = screen.subjectId,
+                                tappedQuestionId = tapped?.id,
                                 questionIds = missedQuestions.map { it.id },
                                 initialIndex = index
                             )
@@ -461,19 +527,112 @@ fun StudyVaultApp(
             is StudyVaultScreen.Notes -> {
                 val notes by viewModel.getNotesForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
+                val documents by viewModel.getDocumentsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val folders by viewModel.getFoldersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val pdfImportState by viewModel.pdfImportUiState.collectAsStateWithLifecycle()
 
                 NotesScreen(
                     subject = activeSubject,
+                    documents = documents,
+                    folders = folders,
+                    allSubjects = subjects,
                     notes = notes,
+                    pdfImportState = pdfImportState,
                     onBack = { viewModel.navigateBack() },
-                    onAddNote = { title, body ->
-                        viewModel.addNote(screen.subjectId, title, body)
+                    onImportPdfs = { folderId, uris ->
+                        viewModel.importPdfDocuments(screen.subjectId, folderId, uris)
                     },
-                    onUpdateNote = { id, title, body ->
-                        viewModel.updateNote(id, screen.subjectId, title, body)
+                    onResolveDuplicatePdf = { addAnyway ->
+                        viewModel.resolveDuplicatePdf(addAnyway)
+                    },
+                    onClearImportErrors = {
+                        viewModel.clearPdfImportErrors()
+                    },
+                    onOpenDocument = { doc ->
+                        viewModel.markPdfDocumentOpened(doc.id, doc.lastPage)
+                        viewModel.navigateTo(
+                            StudyVaultScreen.PdfNoteViewer(
+                                subjectId = screen.subjectId,
+                                documentId = doc.id,
+                                filePath = doc.filePath,
+                                displayName = doc.displayName,
+                                initialPage = doc.lastPage
+                            )
+                        )
+                    },
+                    onRenameDocument = { documentId, newName ->
+                        viewModel.renameNoteDocument(documentId, newName)
+                    },
+                    onMoveDocumentToFolder = { documentId, folderId ->
+                        viewModel.moveNoteDocumentToFolder(documentId, folderId)
+                    },
+                    onMoveDocumentToSubject = { documentId, targetSubjectId ->
+                        viewModel.moveNoteDocumentToSubject(documentId, targetSubjectId)
+                    },
+                    onDeleteDocument = { documentId ->
+                        viewModel.deleteNoteDocument(documentId)
+                    },
+                    onCreateFolder = { name ->
+                        viewModel.createNoteFolder(screen.subjectId, name)
+                    },
+                    onRenameFolder = { folderId, newName ->
+                        viewModel.renameNoteFolder(folderId, newName)
+                    },
+                    onDeleteFolder = { folderId ->
+                        viewModel.deleteNoteFolder(folderId)
+                    },
+                    onAddNote = { title, body, attachments ->
+                        viewModel.addNote(screen.subjectId, title, body, attachments)
+                    },
+                    onUpdateNote = { id, title, body, attachments ->
+                        viewModel.updateNote(id, screen.subjectId, title, body, attachments)
                     },
                     onDeleteNote = { note ->
                         viewModel.deleteNote(note.id)
+                    },
+                    onOpenPdfAttachment = { noteId, attachment ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.PdfNoteViewer(
+                                subjectId = screen.subjectId,
+                                noteId = noteId,
+                                attachmentId = attachment.id,
+                                filePath = attachment.filePath,
+                                displayName = attachment.displayName
+                            )
+                        )
+                    }
+                )
+            }
+
+            is StudyVaultScreen.PdfNoteViewer -> {
+                PdfNoteViewerScreen(
+                    documentId = screen.documentId,
+                    noteId = screen.noteId,
+                    attachmentId = screen.attachmentId,
+                    filePath = screen.filePath,
+                    initialDisplayName = screen.displayName,
+                    initialPage = screen.initialPage,
+                    onPageChanged = { pageIdx ->
+                        if (screen.documentId > 0L) {
+                            viewModel.updatePdfDocumentLastPage(screen.documentId, pageIdx)
+                        }
+                    },
+                    onBack = { viewModel.navigateBack() },
+                    onRenameAttachment = { noteId, attachmentId, newName ->
+                        if (screen.documentId > 0L) {
+                            viewModel.renameNoteDocument(screen.documentId, newName)
+                        } else {
+                            viewModel.renamePdfAttachment(noteId, attachmentId, newName)
+                        }
+                    },
+                    onDeleteAttachment = { noteId, attachmentId ->
+                        if (screen.documentId > 0L) {
+                            viewModel.deleteNoteDocument(screen.documentId)
+                        } else {
+                            viewModel.deletePdfAttachment(noteId, attachmentId)
+                        }
                     }
                 )
             }
@@ -491,9 +650,16 @@ fun StudyVaultApp(
                     replaceQuestionId = screen.replaceQuestionId,
                     isReplacingAnswer = screen.isReplacingAnswer,
                     allSubjects = subjects,
+                    getTopicsForSubject = { sId -> viewModel.getTopicsForSubject(sId) },
                     onBack = { viewModel.navigateBack() },
-                    onSaveQuestion = { topicId, qCropPath, aCropPath, label ->
-                        viewModel.saveCroppedQuestion(topicId, qCropPath, aCropPath, label)
+                    onSaveQuestion = { savedSubjectId, topicId, qCropPath, aCropPath, label ->
+                        viewModel.saveCroppedQuestion(
+                            topicId = topicId,
+                            questionImagePath = qCropPath,
+                            answerImagePath = aCropPath,
+                            label = label,
+                            subjectId = savedSubjectId
+                        )
                     },
                     onReplaceCrop = { qId, cropPath, isAnswer ->
                         if (isAnswer) {
@@ -501,14 +667,11 @@ fun StudyVaultApp(
                         } else {
                             viewModel.replaceQuestionCrop(qId, cropPath)
                         }
-                        Toast.makeText(context, "Crop successfully replaced!", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Pages successfully replaced!", Toast.LENGTH_SHORT).show()
                         viewModel.navigateBack()
                     },
-                    onAddNewTopic = { name ->
-                        viewModel.addTopic(screen.subjectId, name)
-                    },
-                    onQuickAdd = {
-                        showQuickAddDialog = true
+                    onAddNewTopic = { targetSubjectId, name ->
+                        viewModel.addTopic(targetSubjectId, name)
                     },
                     onCheckDuplicate = { sId, hash ->
                         viewModel.isCropDuplicate(sId, hash)
@@ -519,20 +682,5 @@ fun StudyVaultApp(
                 )
             }
         }
-    }
-
-    if (showQuickAddDialog) {
-        val activeId = activeSubject?.id ?: 0L
-        val topics by viewModel.getTopicsForSubject(activeId).collectAsStateWithLifecycle(initialValue = emptyList())
-        AddQuestionDialog(
-            onDismiss = { showQuickAddDialog = false },
-            onConfirm = { qUri, aUri, label ->
-                val topicId = topics.firstOrNull()?.id
-                if (topicId != null) {
-                    viewModel.addQuestionFromUris(topicId, qUri, aUri, label)
-                }
-                showQuickAddDialog = false
-            }
-        )
     }
 }

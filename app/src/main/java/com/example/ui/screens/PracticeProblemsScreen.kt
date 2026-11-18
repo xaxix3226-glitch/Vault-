@@ -1,13 +1,17 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -68,8 +73,8 @@ fun PracticeProblemsScreen(
     topics: List<TopicEntity>,
     onBack: () -> Unit,
     onTopicClick: (TopicEntity) -> Unit,
-    onAddTopic: (name: String) -> Unit,
-    onUpdateTopic: (id: Long, name: String) -> Unit,
+    onAddTopic: (name: String, color: Long) -> Unit,
+    onUpdateTopic: (id: Long, name: String, color: Long) -> Unit,
     onDeleteTopic: (TopicEntity) -> Unit
 ) {
     BackHandler { onBack() }
@@ -79,6 +84,7 @@ fun PracticeProblemsScreen(
     var deletingTopic by remember { mutableStateOf<TopicEntity?>(null) }
 
     val subjectName = subject?.name ?: "Subject"
+    val usedTopicColors = remember(topics) { topics.map { it.color }.toSet() }
 
     Scaffold(
         containerColor = OffWhiteBackground,
@@ -135,7 +141,6 @@ fun PracticeProblemsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Section Header
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -169,7 +174,7 @@ fun PracticeProblemsScreen(
                     TopicCard(
                         topic = topic,
                         onClick = { onTopicClick(topic) },
-                        onRename = { editingTopic = topic },
+                        onEdit = { editingTopic = topic },
                         onDelete = { deletingTopic = topic }
                     )
                 }
@@ -180,9 +185,10 @@ fun PracticeProblemsScreen(
     if (showAddDialog) {
         AddEditTopicDialog(
             initialTopic = null,
+            existingTopicColors = usedTopicColors,
             onDismiss = { showAddDialog = false },
-            onConfirm = { name ->
-                onAddTopic(name)
+            onConfirm = { name, color ->
+                onAddTopic(name, color)
                 showAddDialog = false
             }
         )
@@ -191,9 +197,10 @@ fun PracticeProblemsScreen(
     editingTopic?.let { topic ->
         AddEditTopicDialog(
             initialTopic = topic,
+            existingTopicColors = usedTopicColors,
             onDismiss = { editingTopic = null },
-            onConfirm = { name ->
-                onUpdateTopic(topic.id, name)
+            onConfirm = { name, color ->
+                onUpdateTopic(topic.id, name, color)
                 editingTopic = null
             }
         )
@@ -215,10 +222,11 @@ fun PracticeProblemsScreen(
 private fun TopicCard(
     topic: TopicEntity,
     onClick: () -> Unit,
-    onRename: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val topicColor = Color(topic.color)
 
     Card(
         modifier = Modifier
@@ -236,90 +244,108 @@ private fun TopicCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .height(IntrinsicSize.Min),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(
-                modifier = Modifier.size(38.dp),
-                shape = RoundedCornerShape(10.dp),
-                color = DeepTeal.copy(alpha = 0.1f)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.Category,
-                        contentDescription = null,
-                        tint = DeepTeal,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.width(14.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = topic.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "Tap to view questions",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.testTag("topic_options_${topic.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Topic options",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Rename Topic") },
-                        leadingIcon = {
-                            Icon(Icons.Default.Edit, contentDescription = null, tint = DeepTeal)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onRename()
-                        },
-                        modifier = Modifier.testTag("menu_rename_topic_${topic.id}")
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete Topic", color = DangerRed) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        },
-                        modifier = Modifier.testTag("menu_delete_topic_${topic.id}")
-                    )
-                }
-            }
-
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.outlineVariant,
-                modifier = Modifier.size(20.dp)
+            // Left colour stripe
+            Box(
+                modifier = Modifier
+                    .width(6.dp)
+                    .fillMaxHeight()
+                    .background(topicColor)
+                    .testTag("topic_color_stripe_${topic.id}")
             )
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .border(1.5.dp, topicColor.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
+                    shape = RoundedCornerShape(10.dp),
+                    color = topicColor.copy(alpha = 0.14f)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(topicColor)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(14.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = topic.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Tap to view questions",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("topic_options_${topic.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Topic options",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Edit Topic & Colour") },
+                            leadingIcon = {
+                                Icon(Icons.Default.Edit, contentDescription = null, tint = DeepTeal)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onEdit()
+                            },
+                            modifier = Modifier.testTag("menu_rename_topic_${topic.id}")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete Topic", color = DangerRed) },
+                            leadingIcon = {
+                                Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            },
+                            modifier = Modifier.testTag("menu_delete_topic_${topic.id}")
+                        )
+                    }
+                }
+
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }

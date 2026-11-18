@@ -1,7 +1,9 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Warning
@@ -15,6 +17,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -24,14 +27,19 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.TopicEntity
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
+import com.example.ui.theme.firstUnusedColor
 
 @Composable
 fun AddEditTopicDialog(
     initialTopic: TopicEntity? = null,
+    existingTopicColors: Set<Long> = emptySet(),
     onDismiss: () -> Unit,
-    onConfirm: (name: String) -> Unit
+    onConfirm: (name: String, color: Long) -> Unit
 ) {
     var name by remember { mutableStateOf(initialTopic?.name ?: "") }
+    var selectedColor by remember {
+        mutableLongStateOf(initialTopic?.color ?: firstUnusedColor(existingTopicColors))
+    }
     var isError by remember { mutableStateOf(false) }
     val isEditing = initialTopic != null
 
@@ -39,7 +47,7 @@ fun AddEditTopicDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = if (isEditing) "Rename Topic" else "New Topic",
+                text = if (isEditing) "Edit Topic" else "New Topic",
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -65,6 +73,16 @@ fun AddEditTopicDialog(
                         .testTag("topic_name_input"),
                     shape = RoundedCornerShape(12.dp)
                 )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                ColorPicker(
+                    selectedColor = selectedColor,
+                    onColorSelected = { selectedColor = it },
+                    label = "Topic Color",
+                    usedColors = existingTopicColors,
+                    editableOwnColor = initialTopic?.color
+                )
             }
         },
         confirmButton = {
@@ -73,7 +91,7 @@ fun AddEditTopicDialog(
                     if (name.isBlank()) {
                         isError = true
                     } else {
-                        onConfirm(name.trim())
+                        onConfirm(name.trim(), selectedColor)
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
