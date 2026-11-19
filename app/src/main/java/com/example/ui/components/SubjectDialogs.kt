@@ -27,18 +27,21 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.SubjectEntity
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.firstUnusedColor
+import com.example.ui.theme.pickFurthestUnusedColor
 
 @Composable
 fun AddEditSubjectDialog(
     initialSubject: SubjectEntity? = null,
     existingColors: Set<Long> = emptySet(),
+    previousColor: Long? = null,
     onDismiss: () -> Unit,
     onConfirm: (name: String, color: Long) -> Unit
 ) {
     var name by remember { mutableStateOf(initialSubject?.name ?: "") }
     var selectedColor by remember {
-        mutableLongStateOf(initialSubject?.color ?: firstUnusedColor(existingColors))
+        mutableLongStateOf(
+            initialSubject?.color ?: pickFurthestUnusedColor(existingColors, previousColor)
+        )
     }
     var isError by remember { mutableStateOf(false) }
 

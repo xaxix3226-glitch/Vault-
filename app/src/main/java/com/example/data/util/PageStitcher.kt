@@ -12,11 +12,28 @@ import java.util.UUID
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+data class CropFragment(
+    val id: String = UUID.randomUUID().toString(),
+    val pageIndex: Int,
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f
+) {
+    val isFullPage: Boolean
+        get() = left <= 0.005f && top <= 0.005f && right >= 0.995f && bottom >= 0.995f
+}
+
+data class StitchOutcome(
+    val result: SavedCropResult? = null,
+    val errorReason: String? = null
+)
+
 /**
- * Stitches selected pages in exact tapped order into a single vertical strand:
+ * Stitches selected pages or rectangular question/memo box fragments in exact order into a single vertical strand:
  * - Renders/caps width at 1400px (never upscaling small images)
- * - Auto-trims blank white margins (top/bottom/left/right) on each page before stitching
- * - Auto-detects grayscale pages and optimizes them before lossy WebP compression
+ * - Slices normalized box crops accurately before auto-trimming blank white margins
+ * - Auto-detects grayscale content and encodes cleanly to lossy WebP
  * - Deduplicates identical WebP outputs via SHA-256 hash inside the vault directory
  */
 object PageStitcher {
@@ -27,11 +44,6 @@ object PageStitcher {
     private const val MAX_PIXEL_BUDGET = 14_000_000L
     private const val DEFAULT_GAP_PX = 4
 
-    /**
-     * Stitches pages from [renderer] in the exact order of [selectedPageIndices].
-     * Trims blank white margins per page first, never upscales small images,
-     * and applies optional user vertical trim ([topTrimFraction] .. [bottomTrimFraction]).
-     */
     fun stitchFromRenderer(
         renderer: DocumentRenderer,
         selectedPageIndices: List<Int>,
@@ -44,44 +56,109 @@ object PageStitcher {
     ): Bitmap? {
         val orderedIndices = selectedPageIndices.distinct().filter { it in 0 until renderer.pageCount }
         if (orderedIndices.isEmpty()) return null
+        val fragments = orderedIndices.map { CropFragment(pageIndex = it) }
+        return stitchFragmentsFromRenderer(
+            renderer = renderer,
+            fragments = fragments,
+            topTrimFraction = topTrimFraction,
+            bottomTrimFraction = bottomTrimFraction,
+            gapPx = gapPx,
+            maxWidthPx = maxWidthPx,
+            maxHeightPx = maxHeightPx,
+            autoTrimMargins = autoTrimMargins
+        )
+    }
 
-        val renderedPages = mutableListOf<Bitmap>()
+    /**
+     * Renders and stitches ordered [fragments] (which may be box crops or full pages,
+     * including multiple boxes from the same page or across PDFs/screenshots) into one vertical strand.
+     */
+    fun stitchFragmentsFromRenderer(
+        renderer: DocumentRenderer,
+        fragments: List<CropFragment>,
+        topTrimFraction: Float = 0f,
+        bottomTrimFraction: Float = 1f,
+        gapPx: Int = DEFAULT_GAP_PX,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+        autoTrimMargins: Boolean = true
+    ): Bitmap? {
+        val validFragments = fragments.filter { it.pageIndex in 0 until renderer.pageCount }
+        if (validFragments.isEmpty()) return null
+
+        val renderedPagesCache = mutableMapOf<Int, Bitmap>()
+        val processedSlices = mutableListOf<Bitmap>()
+
         return try {
-            for (idx in orderedIndices) {
-                val rawBmp = renderer.renderPageForStitching(idx) ?: continue
-                val trimmed = if (autoTrimMargins) {
-                    val cropped = ImageProcessingUtils.trimWhiteMargins(rawBmp)
-                    if (cropped !== rawBmp) rawBmp.recycle()
-                    cropped
+            for (fragment in validFragments) {
+                val basePage = renderedPagesCache[fragment.pageIndex] ?: run {
+                    val bmp = renderer.renderPageForStitching(fragment.pageIndex)
+                    if (bmp != null) {
+                        renderedPagesCache[fragment.pageIndex] = bmp
+                    }
+                    bmp
+                } ?: continue
+
+                val croppedSlice = if (fragment.isFullPage) {
+                    basePage
                 } else {
-                    rawBmp
+                    ImageProcessingUtils.cropNormalizedRect(
+                        source = basePage,
+                        left = fragment.left,
+                        top = fragment.top,
+                        right = fragment.right,
+                        bottom = fragment.bottom
+                    )
                 }
-                val capped = if (trimmed.width > maxWidthPx) {
+
+                val trimmed = if (autoTrimMargins) {
+                    val t = ImageProcessingUtils.trimWhiteMargins(croppedSlice)
+                    if (croppedSlice !== basePage && t !== croppedSlice && !croppedSlice.isRecycled) {
+                        croppedSlice.recycle()
+                    }
+                    t
+                } else {
+                    croppedSlice
+                }
+
+                val finalSlice = if (trimmed.width > maxWidthPx) {
                     val down = ImageProcessingUtils.downscaleWidthIfLarger(trimmed, maxWidthPx)
-                    if (down !== trimmed) trimmed.recycle()
+                    if (trimmed !== basePage && down !== trimmed && !trimmed.isRecycled) {
+                        trimmed.recycle()
+                    }
                     down
+                } else if (trimmed === basePage) {
+                    // Make a distinct reference so renderedPagesCache can be safely recycled independently
+                    trimmed.copy(Bitmap.Config.ARGB_8888, false) ?: trimmed
                 } else {
                     trimmed
                 }
-                renderedPages.add(capped)
+
+                processedSlices.add(finalSlice)
             }
 
-            if (renderedPages.isEmpty()) return null
+            if (processedSlices.isEmpty()) return null
 
             stitchBitmaps(
-                bitmaps = renderedPages,
+                bitmaps = processedSlices,
                 topTrimFraction = topTrimFraction,
                 bottomTrimFraction = bottomTrimFraction,
                 gapPx = gapPx,
                 maxWidthPx = maxWidthPx,
                 maxHeightPx = maxHeightPx,
-                autoTrimMargins = false // already trimmed above
+                autoTrimMargins = false
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to stitch pages", e)
+            Log.e(TAG, "Failed to stitch fragments", e)
             null
         } finally {
-            renderedPages.forEach { if (!it.isRecycled) it.recycle() }
+            val recycled = mutableSetOf<Bitmap>()
+            processedSlices.forEach { bmp ->
+                if (recycled.add(bmp) && !bmp.isRecycled) bmp.recycle()
+            }
+            renderedPagesCache.values.forEach { bmp ->
+                if (recycled.add(bmp) && !bmp.isRecycled) bmp.recycle()
+            }
         }
     }
 
@@ -114,7 +191,6 @@ object PageStitcher {
             }
 
             val rawMaxW = prepared.maxOf { it.width }.coerceAtLeast(1)
-            // Never upscale wider than rawMaxW, and cap at maxWidthPx (1400px)
             var targetWidth = min(rawMaxW, maxWidthPx).coerceAtLeast(1)
 
             fun calcFullHeight(w: Int): Int {
@@ -194,6 +270,22 @@ object PageStitcher {
         quality: Int = CompressionQuality.BALANCED.webpQuality,
         deduplicateExisting: Boolean = true
     ): SavedCropResult? {
+        return saveStrandToWebPOutcome(
+            targetDir = targetDir,
+            bitmap = bitmap,
+            prefix = prefix,
+            quality = quality,
+            deduplicateExisting = deduplicateExisting
+        ).result
+    }
+
+    fun saveStrandToWebPOutcome(
+        targetDir: File,
+        bitmap: Bitmap,
+        prefix: String,
+        quality: Int = CompressionQuality.BALANCED.webpQuality,
+        deduplicateExisting: Boolean = true
+    ): StitchOutcome {
         return try {
             if (!targetDir.exists()) targetDir.mkdirs()
 
@@ -215,6 +307,10 @@ object PageStitcher {
                 }
             }
 
+            if (bytes.isEmpty()) {
+                return StitchOutcome(errorReason = "Compressed image output was empty.")
+            }
+
             val hashHex = ImageProcessingUtils.computeSha256(bytes)
 
             if (deduplicateExisting) {
@@ -224,9 +320,11 @@ object PageStitcher {
                     sha256 = hashHex
                 )
                 if (existing != null) {
-                    return SavedCropResult(
-                        filePath = existing.absolutePath,
-                        sha256Hash = hashHex
+                    return StitchOutcome(
+                        result = SavedCropResult(
+                            filePath = existing.absolutePath,
+                            sha256Hash = hashHex
+                        )
                     )
                 }
             }
@@ -237,19 +335,18 @@ object PageStitcher {
                 out.write(bytes)
             }
 
-            SavedCropResult(
-                filePath = file.absolutePath,
-                sha256Hash = hashHex
+            StitchOutcome(
+                result = SavedCropResult(
+                    filePath = file.absolutePath,
+                    sha256Hash = hashHex
+                )
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed saving stitched strand to WebP", e)
-            null
+            StitchOutcome(errorReason = e.localizedMessage ?: e.javaClass.simpleName)
         }
     }
 
-    /**
-     * Stitches pages from [renderer] and saves them as a storage-optimized WebP inside [targetDir].
-     */
     fun stitchAndSaveToWebP(
         renderer: DocumentRenderer,
         selectedPageIndices: List<Int>,
@@ -260,15 +357,47 @@ object PageStitcher {
         quality: Int = CompressionQuality.BALANCED.webpQuality,
         deduplicateExisting: Boolean = true
     ): SavedCropResult? {
-        val stitched = stitchFromRenderer(
+        val fragments = selectedPageIndices.distinct().map { CropFragment(pageIndex = it) }
+        return stitchFragmentsAndSaveToWebP(
             renderer = renderer,
-            selectedPageIndices = selectedPageIndices,
+            fragments = fragments,
+            targetDir = targetDir,
+            prefix = prefix,
+            topTrimFraction = topTrimFraction,
+            bottomTrimFraction = bottomTrimFraction,
+            quality = quality,
+            deduplicateExisting = deduplicateExisting
+        ).result
+    }
+
+    fun stitchFragmentsAndSaveToWebP(
+        renderer: DocumentRenderer,
+        fragments: List<CropFragment>,
+        targetDir: File,
+        prefix: String,
+        topTrimFraction: Float = 0f,
+        bottomTrimFraction: Float = 1f,
+        quality: Int = CompressionQuality.BALANCED.webpQuality,
+        deduplicateExisting: Boolean = true
+    ): StitchOutcome {
+        if (fragments.isEmpty()) {
+            return StitchOutcome(errorReason = "No pages or cropped boxes were selected.")
+        }
+        if (renderer.pageCount <= 0) {
+            return StitchOutcome(errorReason = "Document is not open or has 0 pages.")
+        }
+
+        val stitched = stitchFragmentsFromRenderer(
+            renderer = renderer,
+            fragments = fragments,
             topTrimFraction = topTrimFraction,
             bottomTrimFraction = bottomTrimFraction
-        ) ?: return null
+        ) ?: return StitchOutcome(
+            errorReason = "Could not render selected page(s) from ${renderer.documentTitle}."
+        )
 
         return try {
-            saveStrandToWebP(
+            saveStrandToWebPOutcome(
                 targetDir = targetDir,
                 bitmap = stitched,
                 prefix = prefix,

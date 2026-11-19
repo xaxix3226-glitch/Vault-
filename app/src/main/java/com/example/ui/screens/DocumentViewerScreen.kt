@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -35,19 +34,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.RotateLeft
-import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -56,7 +50,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -94,40 +87,64 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.DataModule
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
+import com.example.data.util.CropFragment
 import com.example.data.util.DocumentLoadResult
-import com.example.data.DataModule
 import com.example.data.util.DocumentRenderer
 import com.example.data.util.ImageProcessingUtils
 import com.example.data.util.ImportCacheManager
 import com.example.data.util.PageStitcher
-import com.example.data.util.SavedCropResult
+import com.example.data.util.StorageSettings
+import com.example.data.util.TimerSettings
+import com.example.ui.components.BoxCropDialog
 import com.example.ui.components.DestinationSelectorDialog
+import com.example.ui.components.EditorDocTab
+import com.example.ui.components.EmptyTabDocumentPlaceholder
+import com.example.ui.components.ExtractionTrayBar
 import com.example.ui.components.ImportSourceSelectorDialog
+import com.example.ui.components.LoadedDocStatusStrip
+import com.example.ui.components.MarksWheelStepper
+import com.example.ui.components.PaperMemoTabBar
 import com.example.ui.components.VerticalTrimPreview
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
 import com.example.ui.theme.OffWhiteBackground
-import com.example.ui.theme.TealContainer
 import com.example.ui.theme.WarmAmber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
 
 private const val IMPORT_LOG_TAG = "ImportEngine"
 
-enum class PageSelectionStep {
-    QUESTION_PAGES,
-    ANSWER_PAGES,
-    REVIEW_AND_SAVE
-}
+private val fragmentListSaver = listSaver<List<CropFragment>, String>(
+    save = { list ->
+        list.map { "${it.id}|${it.pageIndex}|${it.left}|${it.top}|${it.right}|${it.bottom}" }
+    },
+    restore = { rawList ->
+        rawList.mapNotNull { encoded ->
+            val parts = encoded.split("|")
+            if (parts.size == 6) {
+                val pIdx = parts[1].toIntOrNull() ?: return@mapNotNull null
+                val l = parts[2].toFloatOrNull() ?: 0f
+                val t = parts[3].toFloatOrNull() ?: 0f
+                val r = parts[4].toFloatOrNull() ?: 1f
+                val b = parts[5].toFloatOrNull() ?: 1f
+                CropFragment(id = parts[0], pageIndex = pIdx, left = l, top = t, right = r, bottom = b)
+            } else null
+        }
+    }
+)
+
+private val stringListSaver = listSaver<List<String>, String>(
+    save = { it },
+    restore = { it }
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -142,7 +159,7 @@ fun DocumentViewerScreen(
     allSubjects: List<SubjectEntity> = emptyList(),
     getTopicsForSubject: ((Long) -> Flow<List<TopicEntity>>)? = null,
     onBack: () -> Unit,
-    onSaveQuestion: (subjectId: Long, topicId: Long, qCropPath: String, aCropPath: String?, label: String?) -> Unit,
+    onSaveQuestion: (subjectId: Long, topicId: Long, qCropPath: String, aCropPath: String?, label: String?, marks: Int?) -> Unit,
     onReplaceCrop: (questionId: Long, cropPath: String, isAnswer: Boolean) -> Unit,
     onAddNewTopic: (subjectId: Long, name: String) -> Unit,
     onCheckDuplicate: suspend (subjectId: Long, hash: String) -> Boolean = { _, _ -> false },
@@ -150,6 +167,9 @@ fun DocumentViewerScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    val replaceOnlyAnswer = replaceQuestionId != null && isReplacingAnswer
+    val replaceOnlyQuestion = replaceQuestionId != null && !isReplacingAnswer
 
     // Destination State (survives rotation & process death)
     var currentSubjectId by rememberSaveable { mutableLongStateOf(subjectId) }
@@ -179,55 +199,41 @@ fun DocumentViewerScreen(
         allSubjects.firstOrNull { it.id == currentSubjectId }?.name ?: "Subject"
     }
 
-    // 3-Step Flow State (survives rotation & process death)
-    var currentStepName by rememberSaveable {
-        mutableStateOf(
-            if (replaceQuestionId != null && isReplacingAnswer) {
-                PageSelectionStep.ANSWER_PAGES.name
-            } else {
-                PageSelectionStep.QUESTION_PAGES.name
-            }
-        )
+    // Active Editor State: PAPER / MEMO tab + optional REVIEW_AND_SAVE view
+    var activeTabName by rememberSaveable {
+        mutableStateOf(if (replaceOnlyAnswer) EditorDocTab.MEMO.name else EditorDocTab.PAPER.name)
     }
-    val currentStep = remember(currentStepName) {
-        runCatching { PageSelectionStep.valueOf(currentStepName) }
-            .getOrDefault(PageSelectionStep.QUESTION_PAGES)
+    val activeTab = remember(activeTabName) {
+        runCatching { EditorDocTab.valueOf(activeTabName) }.getOrDefault(EditorDocTab.PAPER)
     }
-
-    fun goToStep(step: PageSelectionStep) {
-        currentStepName = step.name
-    }
+    var inReviewStep by rememberSaveable { mutableStateOf(false) }
 
     // Cached Document Paths (survives rotation & process death)
-    val stringListSaver = listSaver<List<String>, String>(
-        save = { it },
-        restore = { it }
-    )
-    val intListSaver = listSaver<List<Int>, Int>(
-        save = { it },
-        restore = { it }
-    )
-
     var paperCachedPaths by rememberSaveable(stateSaver = stringListSaver) { mutableStateOf(emptyList()) }
     var paperIsPdf by rememberSaveable { mutableStateOf(false) }
     var memoCachedPaths by rememberSaveable(stateSaver = stringListSaver) { mutableStateOf(emptyList()) }
     var memoIsPdf by rememberSaveable { mutableStateOf(false) }
 
-    // Ordered tapped page indices (1, 2, 3...)
-    var selectedQuestionPages by rememberSaveable(stateSaver = intListSaver) { mutableStateOf(emptyList()) }
-    var selectedAnswerPages by rememberSaveable(stateSaver = intListSaver) { mutableStateOf(emptyList()) }
-    var answerSkipped by rememberSaveable { mutableStateOf(false) }
+    // Queued crop fragments for current question + answer
+    var questionFragments by rememberSaveable(stateSaver = fragmentListSaver) { mutableStateOf(emptyList()) }
+    var answerFragments by rememberSaveable(stateSaver = fragmentListSaver) { mutableStateOf(emptyList()) }
 
-    // Vertical Trim Fractions per strand
+    // Fine top/bottom vertical trim fractions in Review
     var qTrimTop by rememberSaveable { mutableFloatStateOf(0f) }
     var qTrimBottom by rememberSaveable { mutableFloatStateOf(1f) }
     var aTrimTop by rememberSaveable { mutableFloatStateOf(0f) }
     var aTrimBottom by rememberSaveable { mutableFloatStateOf(1f) }
 
-    // Label & Post-Save State
+    // Session Multi-Question Loop State
     var lastSavedLabel by rememberSaveable { mutableStateOf<String?>(null) }
     var labelInput by rememberSaveable { mutableStateOf("") }
-    var showPostSaveDialog by rememberSaveable { mutableStateOf(false) }
+    var lastSuggestedMarks by rememberSaveable {
+        mutableStateOf(TimerSettings.getPreferences(context).lastSuggestedMarks)
+    }
+    var selectedMarks by rememberSaveable { mutableStateOf<Int?>(null) }
+    var showMarksWheel by rememberSaveable { mutableStateOf(false) }
+    var savedSessionCount by rememberSaveable { mutableIntStateOf(0) }
+    var savedSessionNotice by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Document Renderers
     val paperRenderer = remember { DataModule.provideDocumentRenderer(context) }
@@ -253,17 +259,17 @@ fun DocumentViewerScreen(
     var passwordProtectedError by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    // Step 3 Preview Files
+    // Review Preview Files & Errors
     var qPreviewFile by remember { mutableStateOf<File?>(null) }
+    var qPreviewError by remember { mutableStateOf<String?>(null) }
     var aPreviewFile by remember { mutableStateOf<File?>(null) }
+    var aPreviewError by remember { mutableStateOf<String?>(null) }
 
-    // Full-screen long-press preview modal
-    var fullPreviewPageIndex by remember { mutableStateOf<Int?>(null) }
+    // Interactive Box Crop Dialog State
+    var cropDialogPageIndex by remember { mutableStateOf<Int?>(null) }
 
-    // Source selector dialog
-    var sourceSelectorIsForMemo by rememberSaveable {
-        mutableStateOf(replaceQuestionId != null && isReplacingAnswer)
-    }
+    // Source Selector Dialog
+    var sourceSelectorIsForMemo by rememberSaveable { mutableStateOf(replaceOnlyAnswer) }
     var showSourceSelector by rememberSaveable {
         mutableStateOf(
             initialDocUri == null &&
@@ -276,24 +282,21 @@ fun DocumentViewerScreen(
     var showDuplicateWarningDialog by remember { mutableStateOf(false) }
     var duplicatePendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
-    // Active renderer for grid display on Step 1 / Step 2
-    val usingSeparateMemo = memoCachedPaths.isNotEmpty()
-    val activeStepRenderer = when (currentStep) {
-        PageSelectionStep.QUESTION_PAGES -> paperRenderer
-        PageSelectionStep.ANSWER_PAGES -> if (usingSeparateMemo) memoRenderer else paperRenderer
-        PageSelectionStep.REVIEW_AND_SAVE -> paperRenderer
+    val hasSeparateMemo = memoCachedPaths.isNotEmpty()
+    val activeStepRenderer = when (activeTab) {
+        EditorDocTab.PAPER -> paperRenderer
+        EditorDocTab.MEMO -> if (hasSeparateMemo) memoRenderer else paperRenderer
     }
-    val activeStepDocVersion = when (currentStep) {
-        PageSelectionStep.QUESTION_PAGES -> paperDocVersion
-        PageSelectionStep.ANSWER_PAGES -> if (usingSeparateMemo) memoDocVersion else paperDocVersion
-        PageSelectionStep.REVIEW_AND_SAVE -> paperDocVersion
+    val activeStepDocVersion = when (activeTab) {
+        EditorDocTab.PAPER -> paperDocVersion
+        EditorDocTab.MEMO -> if (hasSeparateMemo) memoDocVersion else paperDocVersion
     }
 
     // Restore cached documents automatically after rotation or process death
     LaunchedEffect(paperCachedPaths) {
         if (paperCachedPaths.isNotEmpty() && paperRenderer.pageCount == 0) {
             isLoadingDocument = true
-            loadingMessage = "Restoring document..."
+            loadingMessage = "Restoring Question Paper..."
             val res = withContext(Dispatchers.IO) {
                 paperRenderer.openFromCachedPaths(paperCachedPaths, paperIsPdf)
             }
@@ -314,6 +317,8 @@ fun DocumentViewerScreen(
             }
             if (res is DocumentLoadResult.Success) {
                 memoDocVersion++
+            } else if (res is DocumentLoadResult.Error) {
+                errorMessage = res.message
             }
         }
     }
@@ -324,7 +329,7 @@ fun DocumentViewerScreen(
             return
         }
         isLoadingDocument = true
-        loadingMessage = "Copying file to cache & preparing pages..."
+        loadingMessage = if (forMemo) "Preparing Answer Memo..." else "Preparing Question Paper..."
         passwordProtectedError = false
         errorMessage = null
 
@@ -333,11 +338,11 @@ fun DocumentViewerScreen(
         scope.launch {
             try {
                 val loadOutcome = withContext(Dispatchers.IO) {
-                    val isPdf = isPdfHint ?: run {
+                    val inferredPdf = isPdfHint ?: run {
                         val firstUri = uris.first()
                         val mime = try {
                             context.contentResolver.getType(firstUri) ?: ""
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             ""
                         }
                         mime.contains("pdf", ignoreCase = true) ||
@@ -347,10 +352,10 @@ fun DocumentViewerScreen(
                     val cachedFiles = ImportCacheManager.copyUrisToCache(
                         context = context,
                         uris = uris,
-                        isPdfHint = isPdf
+                        isPdfHint = inferredPdf
                     )
 
-                    val actualIsPdf = isPdf ||
+                    val actualIsPdf = inferredPdf ||
                         (cachedFiles.size == 1 && cachedFiles.first().extension.equals("pdf", ignoreCase = true))
                     val result = if (actualIsPdf) {
                         targetRenderer.openCachedPdf(cachedFiles.first())
@@ -366,18 +371,21 @@ fun DocumentViewerScreen(
                         if (forMemo) {
                             memoCachedPaths = paths
                             memoIsPdf = actualIsPdf
-                            selectedAnswerPages = if (result.pageCount == 1) listOf(0) else emptyList()
+                            answerFragments = emptyList()
                             aTrimTop = 0f
                             aTrimBottom = 1f
                             memoDocVersion++
+                            activeTabName = EditorDocTab.MEMO.name
                         } else {
                             paperCachedPaths = paths
                             paperIsPdf = actualIsPdf
-                            selectedQuestionPages = if (result.pageCount == 1) listOf(0) else emptyList()
+                            questionFragments = emptyList()
                             qTrimTop = 0f
                             qTrimBottom = 1f
                             paperDocVersion++
+                            activeTabName = EditorDocTab.PAPER.name
                         }
+                        inReviewStep = false
                         errorMessage = null
                         isLoadingDocument = false
                     }
@@ -399,63 +407,64 @@ fun DocumentViewerScreen(
         }
     }
 
-    // Initial load when launched from external Share intent
+    // Handle external Share intents
     LaunchedEffect(initialDocUri, initialDocUris) {
         if (paperCachedPaths.isEmpty() && memoCachedPaths.isEmpty()) {
-            val targetMemo = replaceQuestionId != null && isReplacingAnswer
             if (!initialDocUris.isNullOrEmpty()) {
-                loadUris(initialDocUris, isPdfHint = null, forMemo = targetMemo)
+                loadUris(initialDocUris, isPdfHint = null, forMemo = replaceOnlyAnswer)
             } else if (initialDocUri != null) {
-                loadUris(listOf(initialDocUri), isPdfHint = null, forMemo = targetMemo)
+                loadUris(listOf(initialDocUri), isPdfHint = null, forMemo = replaceOnlyAnswer)
             }
         }
     }
 
-    // Prepare Step 3 stitched previews whenever entering REVIEW_AND_SAVE
+    // Prepare Review stitched previews whenever entering REVIEW step
     LaunchedEffect(
-        currentStep,
-        selectedQuestionPages,
-        selectedAnswerPages,
-        answerSkipped,
+        inReviewStep,
+        questionFragments,
+        answerFragments,
         paperDocVersion,
         memoDocVersion
     ) {
-        if (currentStep == PageSelectionStep.REVIEW_AND_SAVE) {
+        if (inReviewStep) {
             if (labelInput.isBlank() && replaceQuestionId == null) {
-                labelInput = ImageProcessingUtils.suggestNextLabel(lastSavedLabel)
+                labelInput = ImageProcessingUtils.suggestNextLabel(lastSavedLabel, savedSessionCount)
             }
 
             isStitchingPreview = true
+            qPreviewError = null
+            aPreviewError = null
             val cacheDir = ImportCacheManager.getCacheDir(context)
             withContext(Dispatchers.IO) {
-                val replaceOnlyAnswer = replaceQuestionId != null && isReplacingAnswer
-                if (!replaceOnlyAnswer && selectedQuestionPages.isNotEmpty() && paperRenderer.pageCount > 0) {
-                    val qRes = PageStitcher.stitchAndSaveToWebP(
+                if (!replaceOnlyAnswer && questionFragments.isNotEmpty()) {
+                    val qOut = PageStitcher.stitchFragmentsAndSaveToWebP(
                         renderer = paperRenderer,
-                        selectedPageIndices = selectedQuestionPages,
+                        fragments = questionFragments,
                         targetDir = cacheDir,
                         prefix = "preview_q",
                         topTrimFraction = 0f,
                         bottomTrimFraction = 1f,
                         deduplicateExisting = false
                     )
-                    qPreviewFile = qRes?.filePath?.let { File(it) }
+                    qPreviewFile = qOut.result?.filePath?.let { File(it) }
+                    qPreviewError = qOut.errorReason
                 } else {
                     qPreviewFile = null
                 }
 
-                val answerRenderer = if (memoCachedPaths.isNotEmpty()) memoRenderer else paperRenderer
-                if (!answerSkipped && selectedAnswerPages.isNotEmpty() && answerRenderer.pageCount > 0) {
-                    val aRes = PageStitcher.stitchAndSaveToWebP(
+                val answerRenderer = if (hasSeparateMemo) memoRenderer else paperRenderer
+                if (!replaceOnlyQuestion && answerFragments.isNotEmpty()) {
+                    val aOut = PageStitcher.stitchFragmentsAndSaveToWebP(
                         renderer = answerRenderer,
-                        selectedPageIndices = selectedAnswerPages,
+                        fragments = answerFragments,
                         targetDir = cacheDir,
                         prefix = "preview_a",
                         topTrimFraction = 0f,
                         bottomTrimFraction = 1f,
                         deduplicateExisting = false
                     )
-                    aPreviewFile = aRes?.filePath?.let { File(it) }
+                    aPreviewFile = aOut.result?.filePath?.let { File(it) }
+                    aPreviewError = aOut.errorReason
                 } else {
                     aPreviewFile = null
                 }
@@ -464,56 +473,62 @@ fun DocumentViewerScreen(
         }
     }
 
-    fun togglePageInOrder(pageIndex: Int, forAnswer: Boolean) {
-        if (forAnswer) {
-            selectedAnswerPages = if (selectedAnswerPages.contains(pageIndex)) {
-                selectedAnswerPages.filterNot { it == pageIndex }
-            } else {
-                selectedAnswerPages + pageIndex
-            }
-        } else {
-            selectedQuestionPages = if (selectedQuestionPages.contains(pageIndex)) {
-                selectedQuestionPages.filterNot { it == pageIndex }
-            } else {
-                selectedQuestionPages + pageIndex
-            }
-        }
-    }
-
-    fun finalizeSave(qPath: String, aPath: String?, savedLabel: String) {
-        onSaveQuestion(currentSubjectId, currentTopicId, qPath, aPath, savedLabel)
+    fun finalizeSave(qPath: String, aPath: String?, savedLabel: String, savedMarks: Int?) {
+        onSaveQuestion(currentSubjectId, currentTopicId, qPath, aPath, savedLabel, savedMarks)
         onSaveDestination(currentSubjectId, currentTopicId)
         lastSavedLabel = savedLabel
-        Toast.makeText(context, "Saved ($savedLabel)", Toast.LENGTH_SHORT).show()
-        showPostSaveDialog = true
+        if (savedMarks != null) {
+            lastSuggestedMarks = savedMarks
+            TimerSettings.setLastSuggestedMarks(context, savedMarks)
+        }
+        savedSessionCount += 1
+        savedSessionNotice = "Saved \"$savedLabel\"! Crop the next question or tap Done."
+        Toast.makeText(context, "Saved $savedLabel", Toast.LENGTH_SHORT).show()
+
+        // Reset only current crop fragments — keep Paper and Memo documents loaded for Q2..Q5!
+        questionFragments = emptyList()
+        answerFragments = emptyList()
+        qTrimTop = 0f
+        qTrimBottom = 1f
+        aTrimTop = 0f
+        aTrimBottom = 1f
+        labelInput = ""
+        selectedMarks = null
+        showMarksWheel = false
+        qPreviewFile = null
+        aPreviewFile = null
+        qPreviewError = null
+        aPreviewError = null
+        inReviewStep = false
+        activeTabName = EditorDocTab.PAPER.name
     }
 
     fun saveStitchedQuestion() {
         val vaultDir = File(context.filesDir, "question_vault")
+        val quality = StorageSettings.getQuality(context).webpQuality
 
         if (replaceQuestionId != null) {
             val targetRenderer = if (isReplacingAnswer) {
-                if (memoCachedPaths.isNotEmpty()) memoRenderer else paperRenderer
+                if (hasSeparateMemo) memoRenderer else paperRenderer
             } else {
                 paperRenderer
             }
-            val targetPages = if (isReplacingAnswer) selectedAnswerPages else selectedQuestionPages
+            val targetFragments = if (isReplacingAnswer) answerFragments else questionFragments
             val topTrim = if (isReplacingAnswer) aTrimTop else qTrimTop
             val bottomTrim = if (isReplacingAnswer) aTrimBottom else qTrimBottom
 
-            if (targetPages.isEmpty()) {
-                Toast.makeText(context, "Select at least one page", Toast.LENGTH_SHORT).show()
+            if (targetFragments.isEmpty()) {
+                Toast.makeText(context, "Crop or add at least one page", Toast.LENGTH_SHORT).show()
                 return
             }
 
             isSavingPages = true
             scope.launch {
                 try {
-                    val quality = com.example.data.util.StorageSettings.getQuality(context).webpQuality
-                    val saved = withContext(Dispatchers.IO) {
-                        PageStitcher.stitchAndSaveToWebP(
+                    val outcome = withContext(Dispatchers.IO) {
+                        PageStitcher.stitchFragmentsAndSaveToWebP(
                             renderer = targetRenderer,
-                            selectedPageIndices = targetPages,
+                            fragments = targetFragments,
                             targetDir = vaultDir,
                             prefix = if (isReplacingAnswer) "a_replaced" else "q_replaced",
                             topTrimFraction = topTrim,
@@ -523,10 +538,10 @@ fun DocumentViewerScreen(
                         )
                     }
                     isSavingPages = false
-                    if (saved != null) {
-                        onReplaceCrop(replaceQuestionId, saved.filePath, isReplacingAnswer)
+                    if (outcome.result != null) {
+                        onReplaceCrop(replaceQuestionId, outcome.result.filePath, isReplacingAnswer)
                     } else {
-                        errorMessage = "Could not stitch and save replacement strand."
+                        errorMessage = outcome.errorReason ?: "Could not stitch and save replacement crop."
                     }
                 } catch (e: Exception) {
                     Log.e(IMPORT_LOG_TAG, "Replacement save failed", e)
@@ -537,25 +552,24 @@ fun DocumentViewerScreen(
             return
         }
 
-        if (selectedQuestionPages.isEmpty()) {
-            Toast.makeText(context, "Select at least one question page", Toast.LENGTH_SHORT).show()
+        if (questionFragments.isEmpty()) {
+            Toast.makeText(context, "Crop at least one question region", Toast.LENGTH_SHORT).show()
             return
         }
 
         val finalLabel = labelInput.trim().ifBlank {
-            ImageProcessingUtils.suggestNextLabel(lastSavedLabel)
+            ImageProcessingUtils.suggestNextLabel(lastSavedLabel, savedSessionCount)
         }
-        val answerRenderer = if (memoCachedPaths.isNotEmpty()) memoRenderer else paperRenderer
-        val includeAnswer = !answerSkipped && selectedAnswerPages.isNotEmpty() && answerRenderer.pageCount > 0
-        val quality = com.example.data.util.StorageSettings.getQuality(context).webpQuality
+        val answerRenderer = if (hasSeparateMemo) memoRenderer else paperRenderer
+        val includeAnswer = answerFragments.isNotEmpty() && answerRenderer.pageCount > 0
 
         isSavingPages = true
         scope.launch {
             try {
-                val (qSaved, aSaved) = withContext(Dispatchers.IO) {
-                    val qRes: SavedCropResult? = PageStitcher.stitchAndSaveToWebP(
+                val (qOutcome, aOutcome) = withContext(Dispatchers.IO) {
+                    val qOut = PageStitcher.stitchFragmentsAndSaveToWebP(
                         renderer = paperRenderer,
-                        selectedPageIndices = selectedQuestionPages,
+                        fragments = questionFragments,
                         targetDir = vaultDir,
                         prefix = "q_strand",
                         topTrimFraction = qTrimTop,
@@ -563,10 +577,10 @@ fun DocumentViewerScreen(
                         quality = quality,
                         deduplicateExisting = true
                     )
-                    val aRes: SavedCropResult? = if (includeAnswer) {
-                        PageStitcher.stitchAndSaveToWebP(
+                    val aOut = if (includeAnswer) {
+                        PageStitcher.stitchFragmentsAndSaveToWebP(
                             renderer = answerRenderer,
-                            selectedPageIndices = selectedAnswerPages,
+                            fragments = answerFragments,
                             targetDir = vaultDir,
                             prefix = "a_strand",
                             topTrimFraction = aTrimTop,
@@ -574,28 +588,32 @@ fun DocumentViewerScreen(
                             quality = quality,
                             deduplicateExisting = true
                         )
-                    } else {
-                        null
-                    }
-                    Pair(qRes, aRes)
+                    } else null
+                    Pair(qOut, aOut)
                 }
 
                 isSavingPages = false
 
-                if (qSaved != null) {
-                    val isDuplicate = withContext(Dispatchers.IO) {
-                        onCheckDuplicate(currentSubjectId, qSaved.sha256Hash)
+                if (qOutcome.result == null) {
+                    errorMessage = qOutcome.errorReason ?: "Could not stitch and save question strand."
+                    return@launch
+                }
+                if (includeAnswer && aOutcome?.result == null) {
+                    errorMessage = aOutcome?.errorReason ?: "Could not stitch and save answer memo strand."
+                    return@launch
+                }
+
+                val isDuplicate = withContext(Dispatchers.IO) {
+                    onCheckDuplicate(currentSubjectId, qOutcome.result.sha256Hash)
+                }
+                val marksToSave = selectedMarks
+                if (isDuplicate) {
+                    duplicatePendingAction = {
+                        finalizeSave(qOutcome.result.filePath, aOutcome?.result?.filePath, finalLabel, marksToSave)
                     }
-                    if (isDuplicate) {
-                        duplicatePendingAction = {
-                            finalizeSave(qSaved.filePath, aSaved?.filePath, finalLabel)
-                        }
-                        showDuplicateWarningDialog = true
-                    } else {
-                        finalizeSave(qSaved.filePath, aSaved?.filePath, finalLabel)
-                    }
+                    showDuplicateWarningDialog = true
                 } else {
-                    errorMessage = "Could not stitch and save question strand."
+                    finalizeSave(qOutcome.result.filePath, aOutcome?.result?.filePath, finalLabel, marksToSave)
                 }
             } catch (e: Exception) {
                 Log.e(IMPORT_LOG_TAG, "Save stitched question failed", e)
@@ -605,31 +623,11 @@ fun DocumentViewerScreen(
         }
     }
 
-    fun handleBackNavigation() {
-        when (currentStep) {
-            PageSelectionStep.QUESTION_PAGES -> onBack()
-            PageSelectionStep.ANSWER_PAGES -> {
-                if (replaceQuestionId != null && isReplacingAnswer) {
-                    onBack()
-                } else {
-                    goToStep(PageSelectionStep.QUESTION_PAGES)
-                }
-            }
-            PageSelectionStep.REVIEW_AND_SAVE -> {
-                if (replaceQuestionId != null && !isReplacingAnswer) {
-                    goToStep(PageSelectionStep.QUESTION_PAGES)
-                } else {
-                    goToStep(PageSelectionStep.ANSWER_PAGES)
-                }
-            }
-        }
-    }
-
     BackHandler {
-        if (fullPreviewPageIndex != null) {
-            fullPreviewPageIndex = null
-        } else {
-            handleBackNavigation()
+        when {
+            cropDialogPageIndex != null -> cropDialogPageIndex = null
+            inReviewStep -> inReviewStep = false
+            else -> onBack()
         }
     }
 
@@ -671,67 +669,42 @@ fun DocumentViewerScreen(
                             }
                         }
 
-                        val stepSubtitle = when (currentStep) {
-                            PageSelectionStep.QUESTION_PAGES ->
-                                if (replaceQuestionId != null) "Select Question pages" else "Step 1 of 3 • Question pages"
-                            PageSelectionStep.ANSWER_PAGES ->
-                                if (replaceQuestionId != null) "Select Answer pages (memo)" else "Step 2 of 3 • Answer pages (memo)"
-                            PageSelectionStep.REVIEW_AND_SAVE ->
-                                if (replaceQuestionId != null) "Review & Save" else "Step 3 of 3 • Review and Save"
-                        }
                         Text(
-                            text = stepSubtitle,
+                            text = when {
+                                inReviewStep -> "Review & Save Cropped Question"
+                                replaceOnlyAnswer -> "Crop Replacement Answer Memo"
+                                replaceOnlyQuestion -> "Crop Replacement Question"
+                                savedSessionCount > 0 -> "Past Paper Studio • $savedSessionCount saved"
+                                else -> "Past Paper Studio • Crop Questions & Memos"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
                 navigationIcon = {
                     IconButton(
-                        onClick = { handleBackNavigation() },
+                        onClick = {
+                            if (inReviewStep) inReviewStep = false else onBack()
+                        },
                         modifier = Modifier.testTag("doc_viewer_back_button")
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
-                    if (currentStep == PageSelectionStep.QUESTION_PAGES) {
+                    if (!inReviewStep && savedSessionCount > 0) {
                         TextButton(
-                            onClick = {
-                                sourceSelectorIsForMemo = false
-                                showSourceSelector = true
-                            },
+                            onClick = onBack,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .testTag("switch_paper_file_button")
+                                .testTag("finish_import_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.SwapHoriz,
-                                contentDescription = "Switch file",
-                                tint = DeepTeal,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Default.Check, contentDescription = null, tint = DeepTeal, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("File", color = DeepTeal, fontWeight = FontWeight.SemiBold)
-                        }
-                    } else if (currentStep == PageSelectionStep.ANSWER_PAGES) {
-                        TextButton(
-                            onClick = {
-                                sourceSelectorIsForMemo = true
-                                showSourceSelector = true
-                            },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("pick_memo_file_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SwapHoriz,
-                                contentDescription = "Pick memo file",
-                                tint = WarmAmber,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Memo File", color = WarmAmber, fontWeight = FontWeight.SemiBold)
+                            Text("Done ($savedSessionCount)", color = DeepTeal, fontWeight = FontWeight.Bold)
                         }
                     }
                 },
@@ -741,217 +714,71 @@ fun DocumentViewerScreen(
         },
         bottomBar = {
             if (!isLoadingDocument && errorMessage == null) {
-                when (currentStep) {
-                    PageSelectionStep.QUESTION_PAGES -> {
-                        if (paperRenderer.pageCount > 0) {
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                color = MaterialTheme.colorScheme.surface,
-                                shadowElevation = 8.dp,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .navigationBarsPadding()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (selectedQuestionPages.isEmpty()) {
-                                                "Tap pages to select"
-                                            } else {
-                                                "${selectedQuestionPages.size} selected (${selectedQuestionPages.joinToString(", ") { (it + 1).toString() }})"
-                                            },
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (selectedQuestionPages.isEmpty()) {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            } else {
-                                                DeepTeal
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "Tap & hold any page to preview full screen",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-
-                                    Spacer(modifier = Modifier.width(12.dp))
-
-                                    Button(
-                                        onClick = {
-                                            if (replaceQuestionId != null) {
-                                                goToStep(PageSelectionStep.REVIEW_AND_SAVE)
-                                            } else {
-                                                goToStep(PageSelectionStep.ANSWER_PAGES)
-                                            }
-                                        },
-                                        enabled = selectedQuestionPages.isNotEmpty(),
-                                        colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .height(48.dp)
-                                            .testTag("step1_next_button")
-                                    ) {
-                                        Text("Next", fontWeight = FontWeight.Bold)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    PageSelectionStep.ANSWER_PAGES -> {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = MaterialTheme.colorScheme.surface,
-                            shadowElevation = 8.dp,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                if (inReviewStep) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 8.dp,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(
+                            OutlinedButton(
+                                onClick = { inReviewStep = false },
+                                enabled = !isSavingPages,
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .navigationBarsPadding()
-                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .height(50.dp)
+                                    .testTag("step3_back_button")
                             ) {
+                                Text("Back")
+                            }
+
+                            Button(
+                                onClick = { saveStitchedQuestion() },
+                                enabled = !isSavingPages && !isStitchingPreview &&
+                                    (if (replaceOnlyAnswer) aPreviewFile != null else qPreviewFile != null),
+                                colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .testTag("persistent_save_button")
+                            ) {
+                                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (selectedAnswerPages.isEmpty()) {
-                                        "Select memo pages in order, or tap Skip to attach later"
-                                    } else {
-                                        "${selectedAnswerPages.size} memo page(s) selected: ${selectedAnswerPages.joinToString(", ") { (it + 1).toString() }}"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (selectedAnswerPages.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else WarmAmber,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    text = if (isSavingPages) "Saving..." else if (replaceQuestionId != null) "Save Replacement" else "Save Question",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
                                 )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedButton(
-                                        onClick = { handleBackNavigation() },
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .height(48.dp)
-                                            .testTag("step2_back_button")
-                                    ) {
-                                        Text("Back")
-                                    }
-
-                                    if (replaceQuestionId == null) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                answerSkipped = true
-                                                selectedAnswerPages = emptyList()
-                                                aTrimTop = 0f
-                                                aTrimBottom = 1f
-                                                goToStep(PageSelectionStep.REVIEW_AND_SAVE)
-                                            },
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(48.dp)
-                                                .testTag("step2_skip_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.SkipNext,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Skip")
-                                        }
-                                    }
-
-                                    Button(
-                                        onClick = {
-                                            answerSkipped = false
-                                            goToStep(PageSelectionStep.REVIEW_AND_SAVE)
-                                        },
-                                        enabled = selectedAnswerPages.isNotEmpty(),
-                                        colors = ButtonDefaults.buttonColors(containerColor = WarmAmber),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(48.dp)
-                                            .testTag("step2_next_button")
-                                    ) {
-                                        Text("Next", fontWeight = FontWeight.Bold, color = Color.White)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
-
-                    PageSelectionStep.REVIEW_AND_SAVE -> {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = MaterialTheme.colorScheme.surface,
-                            shadowElevation = 8.dp,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .navigationBarsPadding()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedButton(
-                                    onClick = { handleBackNavigation() },
-                                    enabled = !isSavingPages,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .height(50.dp)
-                                        .testTag("step3_back_button")
-                                ) {
-                                    Text("Back")
-                                }
-
-                                Button(
-                                    onClick = { saveStitchedQuestion() },
-                                    enabled = !isSavingPages && !isStitchingPreview,
-                                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(50.dp)
-                                        .testTag("persistent_save_button")
-                                ) {
-                                    Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = if (isSavingPages) "Saving..." else "Save",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
+                } else {
+                    ExtractionTrayBar(
+                        questionFragments = questionFragments,
+                        answerFragments = answerFragments,
+                        isReplaceAnswerOnly = replaceOnlyAnswer,
+                        isReplaceQuestionOnly = replaceOnlyQuestion,
+                        savedSessionCount = savedSessionCount,
+                        onRemoveQuestionFragment = { id ->
+                            questionFragments = questionFragments.filterNot { it.id == id }
+                        },
+                        onRemoveAnswerFragment = { id ->
+                            answerFragments = answerFragments.filterNot { it.id == id }
+                        },
+                        onReviewAndSave = {
+                            savedSessionNotice = null
+                            inReviewStep = true
                         }
-                    }
+                    )
                 }
             }
         }
@@ -978,7 +805,7 @@ fun DocumentViewerScreen(
                         CircularProgressIndicator(color = DeepTeal)
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
-                            text = if (isSavingPages) "Stitching & saving strand(s)..." else loadingMessage,
+                            text = if (isSavingPages) "Trimming & saving WebP..." else loadingMessage,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center
@@ -997,15 +824,10 @@ fun DocumentViewerScreen(
                         modifier = Modifier.padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.ErrorOutline,
-                            contentDescription = null,
-                            tint = DangerRed,
-                            modifier = Modifier.size(40.dp)
-                        )
+                        Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = DangerRed, modifier = Modifier.size(40.dp))
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Could Not Import File",
+                            text = "Could Not Process File",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = DangerRed
@@ -1019,381 +841,413 @@ fun DocumentViewerScreen(
                         )
                         Spacer(modifier = Modifier.height(18.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedButton(onClick = onBack) {
-                                Text("Back")
+                            OutlinedButton(onClick = { errorMessage = null }) {
+                                Text("Dismiss")
                             }
                             Button(
                                 onClick = {
                                     errorMessage = null
-                                    sourceSelectorIsForMemo = (currentStep == PageSelectionStep.ANSWER_PAGES)
+                                    sourceSelectorIsForMemo = (activeTab == EditorDocTab.MEMO)
                                     showSourceSelector = true
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = DeepTeal)
                             ) {
-                                Text("Choose Another File")
+                                Text("Choose File")
                             }
                         }
                     }
                 }
-            } else {
-                when (currentStep) {
-                    PageSelectionStep.QUESTION_PAGES, PageSelectionStep.ANSWER_PAGES -> {
-                        val isAnswerStep = currentStep == PageSelectionStep.ANSWER_PAGES
-                        val selectedList = if (isAnswerStep) selectedAnswerPages else selectedQuestionPages
-                        val badgeColor = if (isAnswerStep) WarmAmber else DeepTeal
+            } else if (!inReviewStep) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (replaceQuestionId == null) {
+                        PaperMemoTabBar(
+                            activeTab = activeTab,
+                            paperPageCount = paperRenderer.pageCount,
+                            memoPageCount = memoRenderer.pageCount,
+                            memoUsingPaper = !hasSeparateMemo && paperRenderer.pageCount > 0,
+                            qFragmentCount = questionFragments.size,
+                            aFragmentCount = answerFragments.size,
+                            onSelectTab = { tab ->
+                                activeTabName = tab.name
+                            }
+                        )
+                    }
 
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            // Document info / Memo source switcher strip
-                            Surface(
-                                color = if (isAnswerStep) WarmAmber.copy(alpha = 0.1f) else TealContainer.copy(alpha = 0.45f),
-                                modifier = Modifier.fillMaxWidth()
+                    // Non-blocking multi-question save confirmation banner
+                    savedSessionNotice?.let { notice ->
+                        Surface(
+                            color = DeepTeal.copy(alpha = 0.12f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Description,
-                                            contentDescription = null,
-                                            tint = badgeColor,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = if (isAnswerStep) {
-                                                if (usingSeparateMemo) {
-                                                    "Memo: ${memoRenderer.documentTitle} (${memoRenderer.pageCount}p)"
-                                                } else {
-                                                    "Using same document (${paperRenderer.pageCount}p)"
-                                                }
-                                            } else {
-                                                "${paperRenderer.documentTitle} • ${paperRenderer.pageCount} pages"
-                                            },
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-
-                                    if (isAnswerStep) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            if (usingSeparateMemo && paperRenderer.pageCount > 0) {
-                                                TextButton(
-                                                    onClick = {
-                                                        memoCachedPaths = emptyList()
-                                                        memoRenderer.close()
-                                                        selectedAnswerPages = emptyList()
-                                                        memoDocVersion++
-                                                    },
-                                                    modifier = Modifier.testTag("reuse_paper_doc_button")
-                                                ) {
-                                                    Text("Use Paper", color = DeepTeal)
-                                                }
-                                            }
-                                            FilledTonalButton(
-                                                onClick = {
-                                                    sourceSelectorIsForMemo = true
-                                                    showSourceSelector = true
-                                                },
-                                                colors = ButtonDefaults.filledTonalButtonColors(
-                                                    containerColor = WarmAmber.copy(alpha = 0.2f),
-                                                    contentColor = MaterialTheme.colorScheme.onSurface
-                                                ),
-                                                shape = RoundedCornerShape(8.dp),
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                                modifier = Modifier.testTag("different_memo_button")
-                                            ) {
-                                                Text(
-                                                    text = if (usingSeparateMemo) "Change Memo" else "Different File",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = DeepTeal, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = notice,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = DeepTeal
+                                    )
+                                }
+                                TextButton(onClick = { savedSessionNotice = null }) {
+                                    Text("Hide", style = MaterialTheme.typography.labelSmall, color = DeepTeal)
                                 }
                             }
+                        }
+                    }
 
-                            if (activeStepRenderer.pageCount > 0) {
-                                LazyVerticalGrid(
-                                    columns = GridCells.Adaptive(minSize = 150.dp),
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .testTag("page_selection_grid"),
-                                    contentPadding = PaddingValues(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    items(
-                                        count = activeStepRenderer.pageCount,
-                                        key = { idx -> "${activeStepDocVersion}_$idx" }
-                                    ) { pageIndex ->
-                                        val selectionOrder = selectedList.indexOf(pageIndex)
-                                        PageThumbnailTile(
-                                            renderer = activeStepRenderer,
-                                            docVersion = activeStepDocVersion,
-                                            pageIndex = pageIndex,
-                                            selectionNumber = if (selectionOrder >= 0) selectionOrder + 1 else null,
-                                            accentColor = badgeColor,
-                                            onTap = { togglePageInOrder(pageIndex, forAnswer = isAnswerStep) },
-                                            onLongPress = { fullPreviewPageIndex = pageIndex }
-                                        )
-                                    }
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(24.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        Text(
-                                            text = "Pick a PDF or Images to select pages",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            textAlign = TextAlign.Center
-                                        )
-                                        Spacer(modifier = Modifier.height(12.dp))
-                                        Button(
-                                            onClick = {
-                                                sourceSelectorIsForMemo = isAnswerStep
-                                                showSourceSelector = true
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = badgeColor)
-                                        ) {
-                                            Text("Import File")
+                    if (activeStepRenderer.pageCount > 0) {
+                        LoadedDocStatusStrip(
+                            activeTab = activeTab,
+                            docTitle = activeStepRenderer.documentTitle,
+                            pageCount = activeStepRenderer.pageCount,
+                            hasSeparateMemo = hasSeparateMemo,
+                            hasPaperLoaded = paperRenderer.pageCount > 0,
+                            onPickFile = {
+                                sourceSelectorIsForMemo = (activeTab == EditorDocTab.MEMO)
+                                showSourceSelector = true
+                            },
+                            onUseSamePaperForMemo = {
+                                memoCachedPaths = emptyList()
+                                memoRenderer.close()
+                                answerFragments = emptyList()
+                                memoDocVersion++
+                            }
+                        )
+
+                        val isMemoActive = activeTab == EditorDocTab.MEMO
+                        val activeFragments = if (isMemoActive) answerFragments else questionFragments
+                        val badgeColor = if (isMemoActive) WarmAmber else DeepTeal
+
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = 152.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("page_selection_grid"),
+                            contentPadding = PaddingValues(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(
+                                count = activeStepRenderer.pageCount,
+                                key = { idx -> "${activeTab.name}_${activeStepDocVersion}_$idx" }
+                            ) { pageIndex ->
+                                val countOnPage = activeFragments.count { it.pageIndex == pageIndex }
+                                PageThumbnailTile(
+                                    renderer = activeStepRenderer,
+                                    docVersion = activeStepDocVersion,
+                                    pageIndex = pageIndex,
+                                    cropCountOnPage = countOnPage,
+                                    accentColor = badgeColor,
+                                    onOpenCropper = { cropDialogPageIndex = pageIndex },
+                                    onQuickAddFullPage = {
+                                        val frag = CropFragment(pageIndex = pageIndex)
+                                        if (isMemoActive) {
+                                            answerFragments = answerFragments + frag
+                                        } else {
+                                            questionFragments = questionFragments + frag
                                         }
+                                        Toast.makeText(
+                                            context,
+                                            "Added full P.${pageIndex + 1} to ${if (isMemoActive) "Memo" else "Question"}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        EmptyTabDocumentPlaceholder(
+                            activeTab = activeTab,
+                            hasPaperLoaded = paperRenderer.pageCount > 0,
+                            onPickFile = {
+                                sourceSelectorIsForMemo = (activeTab == EditorDocTab.MEMO)
+                                showSourceSelector = true
+                            },
+                            onReusePaper = {
+                                memoCachedPaths = emptyList()
+                                memoRenderer.close()
+                                memoDocVersion++
+                            }
+                        )
+                    }
+                }
+            } else {
+                // Review & Save Step
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .testTag("review_save_scroll")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "$currentSubjectName > $currentTopicName",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = DeepTeal
+                        )
+
+                        if (replaceQuestionId == null) {
+                            OutlinedTextField(
+                                value = labelInput,
+                                onValueChange = { labelInput = it },
+                                label = { Text("Question Label (e.g. Q5 or 1.2)") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("review_label_input")
+                            )
+
+                            // Optional Marks field using wheel/stepper (1..150, no keyboard) + last-value suggestion
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = OffWhiteBackground,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("review_marks_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column {
+                                            Text(
+                                                text = "Marks (Optional)",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = selectedMarks?.let {
+                                                    "$it ${if (it == 1) "mark" else "marks"}"
+                                                } ?: "Not set",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (selectedMarks != null) DeepTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontWeight = if (selectedMarks != null) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        }
+
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            val suggested = lastSuggestedMarks
+                                            if (selectedMarks == null && suggested != null) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        selectedMarks = suggested
+                                                        showMarksWheel = true
+                                                    },
+                                                    shape = RoundedCornerShape(50),
+                                                    modifier = Modifier.testTag("use_suggested_marks_button")
+                                                ) {
+                                                    Text("Use $suggested", fontWeight = FontWeight.Bold, color = DeepTeal)
+                                                }
+                                            }
+                                            if (selectedMarks != null || showMarksWheel) {
+                                                TextButton(
+                                                    onClick = {
+                                                        selectedMarks = null
+                                                        showMarksWheel = false
+                                                    },
+                                                    modifier = Modifier.testTag("clear_review_marks_button")
+                                                ) {
+                                                    Text("Clear", color = DangerRed)
+                                                }
+                                            } else {
+                                                Button(
+                                                    onClick = {
+                                                        val initial = lastSuggestedMarks ?: TimerSettings.DEFAULT_PICKER_MARKS
+                                                        selectedMarks = initial
+                                                        showMarksWheel = true
+                                                    },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                                                    shape = RoundedCornerShape(50),
+                                                    modifier = Modifier.testTag("set_review_marks_button")
+                                                ) {
+                                                    Text("Set Marks")
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (showMarksWheel || selectedMarks != null) {
+                                        val wheelVal = selectedMarks ?: lastSuggestedMarks ?: TimerSettings.DEFAULT_PICKER_MARKS
+                                        MarksWheelStepper(
+                                            marks = wheelVal,
+                                            onMarksChange = { selectedMarks = it },
+                                            compact = true
+                                        )
                                     }
                                 }
                             }
                         }
                     }
 
-                    PageSelectionStep.REVIEW_AND_SAVE -> {
-                        Column(
+                    if (isStitchingPreview) {
+                        Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .testTag("review_save_scroll")
+                                .fillMaxWidth()
+                                .padding(48.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            // Top Summary & Label Card
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.surface)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator(color = DeepTeal)
+                                Spacer(modifier = Modifier.height(12.dp))
                                 Text(
-                                    text = "$currentSubjectName > $currentTopicName",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = DeepTeal
+                                    text = "Cropping & trimming blank space...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
                                 )
-
-                                if (replaceQuestionId == null) {
-                                    OutlinedTextField(
-                                        value = labelInput,
-                                        onValueChange = { labelInput = it },
-                                        label = { Text("Question Label") },
-                                        placeholder = { Text("e.g. Q2.1 June 2023") },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("review_label_input")
-                                    )
-                                }
                             }
+                        }
+                    } else {
+                        if (!replaceOnlyAnswer) {
+                            val qFile = qPreviewFile
+                            if (qFile != null && qFile.exists()) {
+                                VerticalTrimPreview(
+                                    previewFile = qFile,
+                                    title = "Question (${questionFragments.size} crop${if (questionFragments.size == 1) "" else "s"})",
+                                    accentColor = DeepTeal,
+                                    topTrimFraction = qTrimTop,
+                                    bottomTrimFraction = qTrimBottom,
+                                    onTrimChange = { t, b ->
+                                        qTrimTop = t
+                                        qTrimBottom = b
+                                    },
+                                    onResetTrim = {
+                                        qTrimTop = 0f
+                                        qTrimBottom = 1f
+                                    },
+                                    tagSuffix = "question"
+                                )
+                            } else if (qPreviewError != null) {
+                                ReviewErrorBanner(
+                                    title = "Question Preview Failed",
+                                    message = qPreviewError ?: "Could not render question.",
+                                    onEdit = { inReviewStep = false; activeTabName = EditorDocTab.PAPER.name }
+                                )
+                            }
+                        }
 
-                            if (isStitchingPreview) {
-                                Box(
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        if (!replaceOnlyQuestion) {
+                            val aFile = aPreviewFile
+                            if (aFile != null && aFile.exists()) {
+                                VerticalTrimPreview(
+                                    previewFile = aFile,
+                                    title = "Answer Memo (${answerFragments.size} crop${if (answerFragments.size == 1) "" else "s"})",
+                                    accentColor = WarmAmber,
+                                    topTrimFraction = aTrimTop,
+                                    bottomTrimFraction = aTrimBottom,
+                                    onTrimChange = { t, b ->
+                                        aTrimTop = t
+                                        aTrimBottom = b
+                                    },
+                                    onResetTrim = {
+                                        aTrimTop = 0f
+                                        aTrimBottom = 1f
+                                    },
+                                    tagSuffix = "answer"
+                                )
+                            } else if (aPreviewError != null) {
+                                ReviewErrorBanner(
+                                    title = "Answer Memo Preview Failed",
+                                    message = aPreviewError ?: "Could not render memo.",
+                                    onEdit = { inReviewStep = false; activeTabName = EditorDocTab.MEMO.name }
+                                )
+                            } else if (replaceQuestionId == null) {
+                                Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(48.dp),
-                                    contentAlignment = Alignment.Center
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                                 ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        CircularProgressIndicator(color = DeepTeal)
-                                        Spacer(modifier = Modifier.height(12.dp))
-                                        Text(
-                                            text = "Stitching selected pages...",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            } else {
-                                // Question Strand Preview (full width, optional vertical Trim)
-                                val qFile = qPreviewFile
-                                if (qFile != null && qFile.exists()) {
-                                    VerticalTrimPreview(
-                                        previewFile = qFile,
-                                        title = "Question (${selectedQuestionPages.size} page${if (selectedQuestionPages.size == 1) "" else "s"})",
-                                        accentColor = DeepTeal,
-                                        topTrimFraction = qTrimTop,
-                                        bottomTrimFraction = qTrimBottom,
-                                        onTrimChange = { t, b ->
-                                            qTrimTop = t
-                                            qTrimBottom = b
-                                        },
-                                        onResetTrim = {
-                                            qTrimTop = 0f
-                                            qTrimBottom = 1f
-                                        },
-                                        tagSuffix = "question"
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.height(12.dp))
-
-                                // Answer Strand Preview (full width, optional vertical Trim) or Skipped notice
-                                val aFile = aPreviewFile
-                                if (aFile != null && aFile.exists()) {
-                                    VerticalTrimPreview(
-                                        previewFile = aFile,
-                                        title = "Answer (${selectedAnswerPages.size} page${if (selectedAnswerPages.size == 1) "" else "s"})",
-                                        accentColor = WarmAmber,
-                                        topTrimFraction = aTrimTop,
-                                        bottomTrimFraction = aTrimBottom,
-                                        onTrimChange = { t, b ->
-                                            aTrimTop = t
-                                            aTrimBottom = b
-                                        },
-                                        onResetTrim = {
-                                            aTrimTop = 0f
-                                            aTrimBottom = 1f
-                                        },
-                                        tagSuffix = "answer"
-                                    )
-                                } else if (replaceQuestionId == null) {
-                                    Card(
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                            .padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "No Answer Memo Selected",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = "You can save without a memo and attach it later.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                inReviewStep = false
+                                                activeTabName = EditorDocTab.MEMO.name
+                                            },
+                                            modifier = Modifier.testTag("select_answer_from_review_button")
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "Answer Skipped",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                                Text(
-                                                    text = "You can save without an answer and attach it later.",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            TextButton(
-                                                onClick = { goToStep(PageSelectionStep.ANSWER_PAGES) },
-                                                modifier = Modifier.testTag("select_answer_from_review_button")
-                                            ) {
-                                                Text("Select Answer", color = WarmAmber, fontWeight = FontWeight.Bold)
-                                            }
+                                            Text("Add Memo", color = WarmAmber, fontWeight = FontWeight.Bold)
                                         }
                                     }
                                 }
-
-                                Spacer(modifier = Modifier.height(24.dp))
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(24.dp))
                     }
                 }
             }
         }
     }
 
-    // Tap-and-hold Full-Screen Single Page Preview Modal
-    val previewIdx = fullPreviewPageIndex
-    if (previewIdx != null && previewIdx in 0 until activeStepRenderer.pageCount) {
-        val isAnswerStep = currentStep == PageSelectionStep.ANSWER_PAGES
-        val selectedList = if (isAnswerStep) selectedAnswerPages else selectedQuestionPages
-        val orderNum = selectedList.indexOf(previewIdx).let { if (it >= 0) it + 1 else null }
-        val accent = if (isAnswerStep) WarmAmber else DeepTeal
-
-        FullScreenPagePreviewDialog(
+    // Interactive Box Crop Dialog for tapped page
+    val activeCropPage = cropDialogPageIndex
+    if (activeCropPage != null && activeCropPage in 0 until activeStepRenderer.pageCount) {
+        val isMemoTab = activeTab == EditorDocTab.MEMO
+        BoxCropDialog(
             renderer = activeStepRenderer,
-            pageIndex = previewIdx,
+            pageIndex = activeCropPage,
             docVersion = activeStepDocVersion,
-            selectionNumber = orderNum,
-            accentColor = accent,
-            onToggleSelect = { togglePageInOrder(previewIdx, forAnswer = isAnswerStep) },
+            slotLabel = if (isMemoTab) "Memo" else "Paper",
+            accentColor = if (isMemoTab) WarmAmber else DeepTeal,
             onRotatePage = { clockwise ->
-                activeStepRenderer.rotateImagePage(previewIdx, clockwise)
-                if (isAnswerStep && usingSeparateMemo) memoDocVersion++ else paperDocVersion++
+                activeStepRenderer.rotateImagePage(activeCropPage, clockwise)
+                if (isMemoTab && hasSeparateMemo) memoDocVersion++ else paperDocVersion++
             },
-            onDismiss = { fullPreviewPageIndex = null }
-        )
-    }
-
-    // Post-Save Choice: "Add another question" vs "Finish"
-    if (showPostSaveDialog) {
-        AlertDialog(
-            onDismissRequest = { /* Keep explicit choice */ },
-            icon = { Icon(Icons.Default.CheckCircle, contentDescription = null, tint = DeepTeal) },
-            title = { Text("Question Saved") },
-            text = {
-                Text("Saved \"${lastSavedLabel ?: "Question"}\" to $currentTopicName. Would you like to add another question from this document?")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showPostSaveDialog = false
-                        selectedQuestionPages = emptyList()
-                        selectedAnswerPages = emptyList()
-                        answerSkipped = false
-                        qTrimTop = 0f
-                        qTrimBottom = 1f
-                        aTrimTop = 0f
-                        aTrimBottom = 1f
-                        labelInput = ""
-                        qPreviewFile = null
-                        aPreviewFile = null
-                        goToStep(PageSelectionStep.QUESTION_PAGES)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
-                    modifier = Modifier.testTag("add_another_question_button")
-                ) {
-                    Icon(Icons.Default.AddCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Add another question")
+            onAddFragment = { fragment ->
+                if (isMemoTab) {
+                    answerFragments = answerFragments + fragment
+                } else {
+                    questionFragments = questionFragments + fragment
                 }
+                cropDialogPageIndex = null
             },
-            dismissButton = {
-                OutlinedButton(
-                    onClick = {
-                        showPostSaveDialog = false
-                        onBack()
-                    },
-                    modifier = Modifier.testTag("finish_import_button")
-                ) {
-                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Finish")
-                }
-            },
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.testTag("post_save_dialog")
+            onDismiss = { cropDialogPageIndex = null }
         )
     }
 
@@ -1412,6 +1266,7 @@ fun DocumentViewerScreen(
                 Button(
                     onClick = {
                         passwordProtectedError = false
+                        sourceSelectorIsForMemo = (activeTab == EditorDocTab.MEMO)
                         showSourceSelector = true
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DeepTeal)
@@ -1434,7 +1289,7 @@ fun DocumentViewerScreen(
             icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = WarmAmber) },
             title = { Text("Duplicate Question Detected") },
             text = {
-                Text("An identical strand already exists in this subject. Save anyway?")
+                Text("An identical cropped question already exists in this subject. Save anyway?")
             },
             confirmButton = {
                 Button(
@@ -1483,14 +1338,15 @@ fun DocumentViewerScreen(
 
     if (showSourceSelector) {
         ImportSourceSelectorDialog(
-            slotTitle = if (sourceSelectorIsForMemo) "Answer Pages (Memo)" else "Question Pages",
+            slotTitle = if (sourceSelectorIsForMemo) "Answer Memo" else "Question Paper",
             onDismiss = {
                 showSourceSelector = false
                 if (!sourceSelectorIsForMemo &&
                     paperRenderer.pageCount == 0 &&
                     paperCachedPaths.isEmpty() &&
                     !isLoadingDocument &&
-                    errorMessage == null
+                    errorMessage == null &&
+                    !replaceOnlyAnswer
                 ) {
                     onBack()
                 }
@@ -1507,27 +1363,62 @@ fun DocumentViewerScreen(
     }
 }
 
+@Composable
+private fun ReviewErrorBanner(
+    title: String,
+    message: String,
+    onEdit: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = DangerRed.copy(alpha = 0.08f)),
+        border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.4f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = DangerRed)
+                Text(text = message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextButton(onClick = onEdit) {
+                Text("Fix", color = DangerRed, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PageThumbnailTile(
     renderer: DocumentRenderer,
     docVersion: Int,
     pageIndex: Int,
-    selectionNumber: Int?,
+    cropCountOnPage: Int,
     accentColor: Color,
-    onTap: () -> Unit,
-    onLongPress: () -> Unit
+    onOpenCropper: () -> Unit,
+    onQuickAddFullPage: () -> Unit
 ) {
     var thumbnail by remember(docVersion, pageIndex) { mutableStateOf<Bitmap?>(null) }
+    var loadFinished by remember(docVersion, pageIndex) { mutableStateOf(false) }
 
     LaunchedEffect(docVersion, pageIndex) {
+        loadFinished = false
         val bmp = withContext(Dispatchers.IO) {
             renderer.renderThumbnail(pageIndex, targetWidthPx = 360)
         }
         thumbnail = bmp
+        loadFinished = true
     }
 
-    val isSelected = selectionNumber != null
+    val hasCrops = cropCountOnPage > 0
 
     Card(
         modifier = Modifier
@@ -1535,18 +1426,18 @@ private fun PageThumbnailTile(
             .aspectRatio(0.72f)
             .clip(RoundedCornerShape(12.dp))
             .border(
-                width = if (isSelected) 3.dp else 1.dp,
-                color = if (isSelected) accentColor else MaterialTheme.colorScheme.outlineVariant,
+                width = if (hasCrops) 3.dp else 1.dp,
+                color = if (hasCrops) accentColor else MaterialTheme.colorScheme.outlineVariant,
                 shape = RoundedCornerShape(12.dp)
             )
             .combinedClickable(
-                onClick = onTap,
-                onLongClick = onLongPress
+                onClick = onOpenCropper,
+                onLongClick = onOpenCropper
             )
             .testTag("page_thumb_$pageIndex"),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = Color.White),
-        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 4.dp else 1.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = if (hasCrops) 4.dp else 1.dp)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             val bmp = thumbnail
@@ -1557,7 +1448,7 @@ private fun PageThumbnailTile(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit
                 )
-            } else {
+            } else if (!loadFinished) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -1568,12 +1459,34 @@ private fun PageThumbnailTile(
                         strokeWidth = 2.dp
                     )
                 }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BrokenImage,
+                        contentDescription = "Could not render page ${pageIndex + 1}",
+                        tint = DangerRed.copy(alpha = 0.7f),
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Page unavailable",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
 
             // Bottom-left page number pill
             Surface(
                 shape = RoundedCornerShape(6.dp),
-                color = Color.Black.copy(alpha = 0.6f),
+                color = Color.Black.copy(alpha = 0.65f),
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(6.dp)
@@ -1587,177 +1500,64 @@ private fun PageThumbnailTile(
                 )
             }
 
-            // Top-right selection order badge (1, 2, 3...)
-            if (selectionNumber != null) {
-                Surface(
-                    shape = CircleShape,
-                    color = accentColor,
-                    shadowElevation = 3.dp,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(28.dp)
-                        .testTag("selection_badge_$pageIndex")
+            // Bottom-right subtle crop hint pill
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = accentColor.copy(alpha = 0.88f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Crop,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = "Crop",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // Top-right: Quick Full-Page "+" button or active crop count badge
+            Surface(
+                shape = CircleShape,
+                color = if (hasCrops) accentColor else Color.Black.copy(alpha = 0.48f),
+                border = BorderStroke(1.5.dp, Color.White),
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .clickable { onQuickAddFullPage() }
+                    .testTag("quick_add_page_$pageIndex")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (hasCrops) {
                         Text(
-                            text = selectionNumber.toString(),
+                            text = cropCountOnPage.toString(),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Quick add full page ${pageIndex + 1}",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
-                }
-            } else {
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.25f),
-                    border = BorderStroke(1.5.dp, Color.White),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(24.dp)
-                ) {}
-            }
-        }
-    }
-}
-
-@Composable
-private fun FullScreenPagePreviewDialog(
-    renderer: DocumentRenderer,
-    pageIndex: Int,
-    docVersion: Int,
-    selectionNumber: Int?,
-    accentColor: Color,
-    onToggleSelect: () -> Unit,
-    onRotatePage: (clockwise: Boolean) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var fullBitmap by remember(docVersion, pageIndex) { mutableStateOf<Bitmap?>(null) }
-
-    LaunchedEffect(docVersion, pageIndex) {
-        fullBitmap = withContext(Dispatchers.IO) {
-            renderer.renderPage(pageIndex, scale = 2.0f)
-        }
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-                .testTag("full_page_preview_dialog")
-        ) {
-            val bmp = fullBitmap
-            if (bmp != null && !bmp.isRecycled) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = "Full preview of page ${pageIndex + 1}",
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(vertical = 64.dp),
-                    contentScale = ContentScale.Fit
-                )
-            } else {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-            }
-
-            // Top bar with Page number & Close
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                    .align(Alignment.TopCenter),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.65f)
-                ) {
-                    Text(
-                        text = "Page ${pageIndex + 1} of ${renderer.pageCount}",
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                    )
-                }
-
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.65f)
-                ) {
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("close_page_preview_button")
-                    ) {
-                        Icon(Icons.Default.Close, contentDescription = "Close preview", tint = Color.White)
-                    }
-                }
-            }
-
-            // Bottom action bar: optional rotate for images + Select/Deselect
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 16.dp)
-                    .align(Alignment.BottomCenter),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (!renderer.isPdf) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.65f)) {
-                            IconButton(
-                                onClick = { onRotatePage(false) },
-                                modifier = Modifier.minimumInteractiveComponentSize()
-                            ) {
-                                Icon(Icons.Default.RotateLeft, contentDescription = "Rotate left", tint = Color.White)
-                            }
-                        }
-                        Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.65f)) {
-                            IconButton(
-                                onClick = { onRotatePage(true) },
-                                modifier = Modifier.minimumInteractiveComponentSize()
-                            ) {
-                                Icon(Icons.Default.RotateRight, contentDescription = "Rotate right", tint = Color.White)
-                            }
-                        }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(1.dp))
-                }
-
-                Button(
-                    onClick = onToggleSelect,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (selectionNumber != null) accentColor else Color.White,
-                        contentColor = if (selectionNumber != null) Color.White else Color.Black
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("preview_toggle_select_button")
-                ) {
-                    Text(
-                        text = if (selectionNumber != null) "Selected (#$selectionNumber) • Tap to Deselect" else "Select Page ${pageIndex + 1}",
-                        fontWeight = FontWeight.Bold
-                    )
                 }
             }
         }

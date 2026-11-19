@@ -379,13 +379,49 @@ object ImageProcessingUtils {
     }
 
     /**
-     * Auto-trims blank white margins at top, bottom, left, and right of a page bitmap.
-     * Leaves completely blank/transparent bitmaps untouched to avoid collapsing empty pages.
+     * Crops a bitmap using normalized coordinates (0f..1f) from interactive box selection.
+     */
+    fun cropNormalizedRect(
+        source: Bitmap,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float
+    ): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= 1 || h <= 1) return source
+
+        val safeLeft = left.coerceIn(0f, 0.98f)
+        val safeTop = top.coerceIn(0f, 0.98f)
+        val safeRight = right.coerceIn(safeLeft + 0.02f, 1f)
+        val safeBottom = bottom.coerceIn(safeTop + 0.02f, 1f)
+
+        if (safeLeft <= 0.002f && safeTop <= 0.002f && safeRight >= 0.998f && safeBottom >= 0.998f) {
+            return source
+        }
+
+        return try {
+            val pxLeft = (safeLeft * w).roundToInt().coerceIn(0, w - 2)
+            val pxTop = (safeTop * h).roundToInt().coerceIn(0, h - 2)
+            val pxRight = (safeRight * w).roundToInt().coerceIn(pxLeft + 1, w)
+            val pxBottom = (safeBottom * h).roundToInt().coerceIn(pxTop + 1, h)
+            val cropW = (pxRight - pxLeft).coerceAtLeast(1)
+            val cropH = (pxBottom - pxTop).coerceAtLeast(1)
+            Bitmap.createBitmap(source, pxLeft, pxTop, cropW, cropH)
+        } catch (_: Exception) {
+            source
+        }
+    }
+
+    /**
+     * Auto-trims blank white/near-white margins at top, bottom, left, and right of a bitmap.
+     * Scans every pixel so thin lines/fraction bars at edges are never clipped.
      */
     fun trimWhiteMargins(
         source: Bitmap,
-        whiteThreshold: Int = 240,
-        paddingPx: Int = 8
+        whiteThreshold: Int = 242,
+        paddingPx: Int = 10
     ): Bitmap {
         val w = source.width
         val h = source.height
@@ -400,8 +436,6 @@ object ImageProcessingUtils {
             var maxX = -1
             var maxY = -1
 
-            // Fast scan using stride of 2 on large pages, refining bounds around edges
-            val step = if (w * h > 500_000) 2 else 1
             var y = 0
             while (y < h) {
                 val rowOffset = y * w
@@ -420,21 +454,19 @@ object ImageProcessingUtils {
                             if (y > maxY) maxY = y
                         }
                     }
-                    x += step
+                    x++
                 }
-                y += step
+                y++
             }
 
             if (maxX < minX || maxY < minY) {
                 return source
             }
 
-            // Expand slightly back for step accuracy + generous readable padding
-            val pad = paddingPx + step
-            val left = (minX - pad).coerceIn(0, w - 1)
-            val top = (minY - pad).coerceIn(0, h - 1)
-            val right = (maxX + pad).coerceIn(left + 1, w)
-            val bottom = (maxY + pad).coerceIn(top + 1, h)
+            val left = (minX - paddingPx).coerceIn(0, w - 1)
+            val top = (minY - paddingPx).coerceIn(0, h - 1)
+            val right = (maxX + paddingPx + 1).coerceIn(left + 1, w)
+            val bottom = (maxY + paddingPx + 1).coerceIn(top + 1, h)
 
             val cropW = right - left
             val cropH = bottom - top
@@ -499,7 +531,7 @@ object ImageProcessingUtils {
     }
 
     /**
-     * Converts a bitmap cleanly to pure luminance grayscale (R=G=B) so WebP drops chroma planes.
+     * Converts a bitmap cleanly to pure luminance grayscale (R=G=B) in ARGB_8888 so WebP drops chroma planes safely.
      */
     fun toGrayscaleBitmap(source: Bitmap): Bitmap {
         val w = source.width
@@ -515,9 +547,10 @@ object ImageProcessingUtils {
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
                 val lum = ((r * 299 + g * 587 + b * 114) / 1000).coerceIn(0, 255)
-                pixels[i] = (a shl 24) or (lum shl 16) or (lum shl 8) or lum
+                val outAlpha = if (a > 0) a else 255
+                pixels[i] = (outAlpha shl 24) or (lum shl 16) or (lum shl 8) or lum
             }
-            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.RGB_565)
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
         } catch (_: Exception) {
             source
         }
@@ -545,25 +578,42 @@ object ImageProcessingUtils {
         quality: Int = CompressionQuality.BALANCED.webpQuality,
         optimizeGrayscale: Boolean = true
     ): ByteArray {
-        val grayscaleCopy = if (optimizeGrayscale && isEffectivelyGrayscale(bitmap)) {
-            toGrayscaleBitmap(bitmap)
+        val safeArgbSource = if (bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
+        } else {
+            bitmap
+        }
+        val grayscaleCopy = if (optimizeGrayscale && isEffectivelyGrayscale(safeArgbSource)) {
+            toGrayscaleBitmap(safeArgbSource)
         } else {
             null
         }
-        val target = grayscaleCopy ?: bitmap
+        val target = grayscaleCopy ?: safeArgbSource
+        val clampedQuality = quality.coerceIn(1, 100)
         return try {
             val byteStream = ByteArrayOutputStream()
-            val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val primaryFormat = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                 Bitmap.CompressFormat.WEBP_LOSSY
             } else {
                 @Suppress("DEPRECATION")
                 Bitmap.CompressFormat.WEBP
             }
-            target.compress(format, quality.coerceIn(1, 100), byteStream)
+            val ok = target.compress(primaryFormat, clampedQuality, byteStream)
+            if (!ok || byteStream.size() == 0) {
+                byteStream.reset()
+                @Suppress("DEPRECATION")
+                val fallbackOk = target.compress(Bitmap.CompressFormat.WEBP, clampedQuality, byteStream)
+                if (!fallbackOk || byteStream.size() == 0) {
+                    throw IllegalStateException("WebP encoder produced empty output for ${target.width}x${target.height} bitmap.")
+                }
+            }
             byteStream.toByteArray()
         } finally {
-            if (grayscaleCopy != null && grayscaleCopy !== bitmap && !grayscaleCopy.isRecycled) {
+            if (grayscaleCopy != null && grayscaleCopy !== safeArgbSource && !grayscaleCopy.isRecycled) {
                 grayscaleCopy.recycle()
+            }
+            if (safeArgbSource !== bitmap && !safeArgbSource.isRecycled) {
+                safeArgbSource.recycle()
             }
         }
     }

@@ -28,8 +28,6 @@ import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.HelpOutline
-import androidx.compose.material.icons.filled.Quiz
-import androidx.compose.material.icons.filled.Scoreboard
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -76,7 +74,6 @@ fun SubjectHomeScreen(
     onBack: () -> Unit,
     onNavigateToPractice: () -> Unit,
     onNavigateToNotes: () -> Unit,
-    onNavigateToQuiz: () -> Unit,
     onNavigateToFavourites: () -> Unit,
     onNavigateToImportPaper: () -> Unit
 ) {
@@ -105,16 +102,6 @@ fun SubjectHomeScreen(
             bgTint = Color(0xFF2563EB).copy(alpha = 0.12f),
             isComingSoon = false,
             onClick = onNavigateToNotes
-        ),
-        SubjectGridItem(
-            id = "quiz",
-            title = "Quiz",
-            subtitle = "Timed self-assessment",
-            icon = Icons.Default.Quiz,
-            iconTint = Color(0xFF7C3AED),
-            bgTint = Color(0xFF7C3AED).copy(alpha = 0.12f),
-            isComingSoon = false,
-            onClick = onNavigateToQuiz
         ),
         SubjectGridItem(
             id = "favourites",
@@ -210,15 +197,6 @@ private fun SubjectBanner(
     subjectColor: Color,
     studyMeta: SubjectStudyMeta
 ) {
-    val lastQuizText = if (studyMeta.lastQuizResult != null) {
-        val pct = if (studyMeta.lastQuizResult.total > 0) {
-            ((studyMeta.lastQuizResult.score.toFloat() / studyMeta.lastQuizResult.total) * 100).toInt()
-        } else 0
-        "Last quiz: ${studyMeta.lastQuizResult.score}/${studyMeta.lastQuizResult.total} ($pct%)"
-    } else {
-        "No quiz taken yet"
-    }
-
     val questionsCountText = "${studyMeta.questionCount} ${if (studyMeta.questionCount == 1) "question" else "questions"}"
 
     Surface(
@@ -249,7 +227,7 @@ private fun SubjectBanner(
             )
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Stats Indicator Line: Questions count & Last quiz score
+            // Stats Indicator Line: Questions count
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
@@ -265,31 +243,9 @@ private fun SubjectBanner(
                         tint = subjectColor,
                         modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = questionsCountText,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "•",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    Icon(
-                        imageVector = Icons.Default.Scoreboard,
-                        contentDescription = null,
-                        tint = WarmAmber,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = lastQuizText,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface

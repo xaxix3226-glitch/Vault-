@@ -30,5 +30,6 @@ data class QuestionEntity(
     val questionImagePath: String? = null,
     val answerImagePath: String? = null,
     val isFavourite: Boolean = false,
-    val label: String? = null
+    val label: String? = null,
+    val marks: Int? = null
 )

@@ -25,7 +25,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -66,12 +65,6 @@ fun FullScreenZoomViewer(
 
     LaunchedEffect(imageFile.absolutePath, imageFile.lastModified()) {
         tiles = decodeStrandTiles(imageFile, maxTileDimension = 2048)
-    }
-
-    DisposableEffect(imageFile.absolutePath) {
-        onDispose {
-            tiles?.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
-        }
     }
 
     Dialog(
@@ -124,6 +117,15 @@ fun FullScreenZoomViewer(
                 CircularProgressIndicator(
                     color = Color.White,
                     modifier = Modifier.align(Alignment.Center)
+                )
+            } else if (loadedTiles.isEmpty()) {
+                Text(
+                    text = "Could not render image (${imageFile.name})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp)
                 )
             } else {
                 Column(

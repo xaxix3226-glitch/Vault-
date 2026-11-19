@@ -27,18 +27,21 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.TopicEntity
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.firstUnusedColor
+import com.example.ui.theme.pickFurthestUnusedColor
 
 @Composable
 fun AddEditTopicDialog(
     initialTopic: TopicEntity? = null,
     existingTopicColors: Set<Long> = emptySet(),
+    previousTopicColor: Long? = null,
     onDismiss: () -> Unit,
     onConfirm: (name: String, color: Long) -> Unit
 ) {
     var name by remember { mutableStateOf(initialTopic?.name ?: "") }
     var selectedColor by remember {
-        mutableLongStateOf(initialTopic?.color ?: firstUnusedColor(existingTopicColors))
+        mutableLongStateOf(
+            initialTopic?.color ?: pickFurthestUnusedColor(existingTopicColors, previousTopicColor)
+        )
     }
     var isError by remember { mutableStateOf(false) }
     val isEditing = initialTopic != null

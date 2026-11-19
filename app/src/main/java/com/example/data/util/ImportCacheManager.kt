@@ -58,7 +58,7 @@ object ImportCacheManager {
                         if (target.length() <= 0L) {
                             throw IOException("Copied file is empty.")
                         }
-                        return target
+                        return ensurePdfExtensionIfHeaderMatches(cacheDir, target)
                     }
                 }
             }
@@ -112,11 +112,32 @@ object ImportCacheManager {
                 throw IOException("Selected file is empty or unreadable.")
             }
 
-            Log.d(TAG, "Copied $sourceUri to cache: ${targetFile.absolutePath} (${targetFile.length()} bytes)")
-            return targetFile
+            val finalFile = ensurePdfExtensionIfHeaderMatches(cacheDir, targetFile)
+            Log.d(TAG, "Copied $sourceUri to cache: ${finalFile.absolutePath} (${finalFile.length()} bytes)")
+            return finalFile
         } catch (e: Exception) {
             Log.e(TAG, "Failed to copy URI to cache: $sourceUri", e)
             throw if (e is IOException) e else IOException("Failed to read selected file: ${e.localizedMessage ?: e.javaClass.simpleName}", e)
+        }
+    }
+
+    private fun ensurePdfExtensionIfHeaderMatches(cacheDir: File, file: File): File {
+        if (!file.extension.equals("pdf", ignoreCase = true) && startsWithPdfHeader(file)) {
+            val pdfFile = File(cacheDir, "doc_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.pdf")
+            if (file.renameTo(pdfFile)) {
+                return pdfFile
+            }
+        }
+        return file
+    }
+
+    private fun startsWithPdfHeader(file: File): Boolean {
+        return try {
+            val header = ByteArray(5)
+            val read = FileInputStream(file).use { it.read(header) }
+            read >= 4 && String(header, 0, 4, Charsets.US_ASCII) == "%PDF"
+        } catch (_: Exception) {
+            false
         }
     }
 

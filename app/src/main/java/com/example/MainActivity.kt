@@ -33,9 +33,6 @@ import com.example.ui.screens.PdfNoteViewerScreen
 import com.example.ui.screens.PracticeProblemsScreen
 import com.example.ui.screens.QuestionListScreen
 import com.example.ui.screens.QuestionViewerScreen
-import com.example.ui.screens.QuizFlowScreen
-import com.example.ui.screens.QuizResultsScreen
-import com.example.ui.screens.QuizSetupScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StorageSettingsScreen
 import com.example.ui.screens.SubjectHomeScreen
@@ -145,9 +142,6 @@ fun StudyVaultApp(
             is StudyVaultScreen.TopicQuestions -> currentScreen.subjectId
             is StudyVaultScreen.QuestionViewer -> currentScreen.subjectId
             is StudyVaultScreen.Favourites -> currentScreen.subjectId
-            is StudyVaultScreen.QuizSetup -> currentScreen.subjectId
-            is StudyVaultScreen.QuizFlow -> currentScreen.subjectId
-            is StudyVaultScreen.QuizResults -> currentScreen.subjectId
             is StudyVaultScreen.ImportEngine -> currentScreen.subjectId
             else -> null
         }
@@ -195,10 +189,16 @@ fun StudyVaultApp(
             is StudyVaultScreen.Settings -> {
                 val storageSummary by viewModel.storageSummary.collectAsStateWithLifecycle()
                 val compressionQuality by viewModel.compressionQuality.collectAsStateWithLifecycle()
+                val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
 
                 SettingsScreen(
                     storageSummary = storageSummary,
                     compressionQuality = compressionQuality,
+                    timerPreferences = timerPrefs,
+                    onStepMinutesPerMark = { delta -> viewModel.stepMinutesPerMark(delta) },
+                    onSetTimerSound = { enabled -> viewModel.setTimerSoundEnabled(enabled) },
+                    onSetTimerVibration = { enabled -> viewModel.setTimerVibrationEnabled(enabled) },
+                    onSetShowTimerOnQuestions = { show -> viewModel.setShowTimerOnQuestions(show) },
                     onRefreshStorage = { viewModel.refreshStorageStats() },
                     onBack = { viewModel.navigateBack() },
                     onOpenStorageSettings = {
@@ -244,9 +244,6 @@ fun StudyVaultApp(
                     onNavigateToNotes = {
                         viewModel.navigateTo(StudyVaultScreen.Notes(screen.subjectId))
                     },
-                    onNavigateToQuiz = {
-                        viewModel.navigateTo(StudyVaultScreen.QuizSetup(screen.subjectId))
-                    },
                     onNavigateToFavourites = {
                         viewModel.navigateTo(StudyVaultScreen.Favourites(screen.subjectId))
                     },
@@ -290,12 +287,14 @@ fun StudyVaultApp(
                     .collectAsStateWithLifecycle(initialValue = emptyList())
                 val topics by viewModel.getTopicsForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
+                val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
 
                 QuestionListScreen(
                     topicName = screen.topicName,
                     currentTopicId = screen.topicId,
                     allTopics = topics,
                     questions = questions,
+                    suggestedMarks = timerPrefs.lastSuggestedMarks,
                     onBack = { viewModel.navigateBack() },
                     onQuestionClick = { questionId, index ->
                         viewModel.navigateTo(
@@ -341,6 +340,9 @@ fun StudyVaultApp(
                     onUpdateLabel = { id, label ->
                         viewModel.updateQuestionLabel(id, label)
                     },
+                    onUpdateMarks = { id, marks ->
+                        viewModel.updateQuestionMarks(id, marks)
+                    },
                     onMoveTopic = { id, targetTopicId ->
                         viewModel.moveQuestionToTopic(id, targetTopicId)
                     },
@@ -359,6 +361,8 @@ fun StudyVaultApp(
                     }
                 }.collectAsStateWithLifecycle(initialValue = null)
 
+                val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
+
                 val displayQuestions = remember(screen.questionIds, dbQuestions) {
                     val loaded = dbQuestions ?: return@remember emptyList()
                     if (screen.questionIds.isNotEmpty()) {
@@ -376,6 +380,8 @@ fun StudyVaultApp(
                     initialIndex = screen.initialIndex,
                     tappedQuestionId = screen.tappedQuestionId,
                     isLoading = dbQuestions == null,
+                    timerPreferences = timerPrefs,
+                    onPersistMarksSuggestion = { m -> viewModel.saveLastSuggestedMarks(m) },
                     onBack = { viewModel.navigateBack() },
                     onToggleFavourite = { question ->
                         viewModel.toggleQuestionFavourite(question.id, question.isFavourite)
@@ -414,112 +420,6 @@ fun StudyVaultApp(
                     },
                     onToggleFavourite = { questionId ->
                         viewModel.toggleQuestionFavourite(questionId, true)
-                    }
-                )
-            }
-
-            is StudyVaultScreen.QuizSetup -> {
-                val topics by viewModel.getTopicsForSubject(screen.subjectId)
-                    .collectAsStateWithLifecycle(initialValue = emptyList())
-
-                QuizSetupScreen(
-                    subjectName = activeSubject?.name ?: "Subject",
-                    topics = topics,
-                    onBack = { viewModel.navigateBack() },
-                    onStartQuiz = { selectedTopicIds, questionLimit, shuffle ->
-                        viewModel.generateQuizQuestions(
-                            selectedTopicIds = selectedTopicIds,
-                            questionLimit = questionLimit,
-                            shuffle = shuffle
-                        ) { questionIds ->
-                            if (questionIds.isNotEmpty()) {
-                                viewModel.navigateTo(
-                                    StudyVaultScreen.QuizFlow(
-                                        subjectId = screen.subjectId,
-                                        questionIds = questionIds
-                                    )
-                                )
-                            }
-                        }
-                    }
-                )
-            }
-
-            is StudyVaultScreen.QuizFlow -> {
-                val dbQuestions by remember(screen.questionIds) {
-                    viewModel.getQuestionsByIds(screen.questionIds)
-                }.collectAsStateWithLifecycle(initialValue = null)
-
-                val quizQuestions = remember(screen.questionIds, dbQuestions) {
-                    val loaded = dbQuestions ?: return@remember emptyList()
-                    val idMap = loaded.associateBy { it.id }
-                    screen.questionIds.mapNotNull { idMap[it] }
-                }
-
-                QuizFlowScreen(
-                    questions = quizQuestions,
-                    isLoading = dbQuestions == null,
-                    onExit = { viewModel.navigateBack() },
-                    onQuizComplete = { score, total, missedQuestionIds ->
-                        viewModel.saveQuizResult(
-                            subjectId = screen.subjectId,
-                            score = score,
-                            total = total,
-                            missedQuestionIds = missedQuestionIds
-                        ) {
-                            viewModel.navigateTo(
-                                StudyVaultScreen.QuizResults(
-                                    subjectId = screen.subjectId,
-                                    score = score,
-                                    total = total,
-                                    missedQuestionIds = missedQuestionIds
-                                )
-                            )
-                        }
-                    }
-                )
-            }
-
-            is StudyVaultScreen.QuizResults -> {
-                val dbMissedQuestions by remember(screen.missedQuestionIds) {
-                    viewModel.getQuestionsByIds(screen.missedQuestionIds)
-                }.collectAsStateWithLifecycle(initialValue = emptyList())
-
-                val missedQuestions = remember(screen.missedQuestionIds, dbMissedQuestions) {
-                    val idMap = dbMissedQuestions.associateBy { it.id }
-                    screen.missedQuestionIds.mapNotNull { idMap[it] }
-                }
-
-                QuizResultsScreen(
-                    score = screen.score,
-                    total = screen.total,
-                    missedQuestions = missedQuestions,
-                    onReviewQuestion = { index ->
-                        val tapped = missedQuestions.getOrNull(index)
-                        viewModel.navigateTo(
-                            StudyVaultScreen.QuestionViewer(
-                                title = "Quiz Review",
-                                subjectId = screen.subjectId,
-                                tappedQuestionId = tapped?.id,
-                                questionIds = missedQuestions.map { it.id },
-                                initialIndex = index
-                            )
-                        )
-                    },
-                    onRetryMissed = {
-                        viewModel.navigateTo(
-                            StudyVaultScreen.QuizFlow(
-                                subjectId = screen.subjectId,
-                                questionIds = screen.missedQuestionIds
-                            )
-                        )
-                    },
-                    onBackToSubject = {
-                        while (viewModel.backstack.value.lastOrNull() !is StudyVaultScreen.SubjectHome &&
-                            viewModel.backstack.value.size > 1
-                        ) {
-                            viewModel.navigateBack()
-                        }
                     }
                 )
             }
@@ -652,13 +552,14 @@ fun StudyVaultApp(
                     allSubjects = subjects,
                     getTopicsForSubject = { sId -> viewModel.getTopicsForSubject(sId) },
                     onBack = { viewModel.navigateBack() },
-                    onSaveQuestion = { savedSubjectId, topicId, qCropPath, aCropPath, label ->
+                    onSaveQuestion = { savedSubjectId, topicId, qCropPath, aCropPath, label, marks ->
                         viewModel.saveCroppedQuestion(
                             topicId = topicId,
                             questionImagePath = qCropPath,
                             answerImagePath = aCropPath,
                             label = label,
-                            subjectId = savedSubjectId
+                            subjectId = savedSubjectId,
+                            marks = marks
                         )
                     },
                     onReplaceCrop = { qId, cropPath, isAnswer ->

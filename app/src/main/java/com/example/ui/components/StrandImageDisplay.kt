@@ -6,17 +6,20 @@ import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
 import android.os.Build
 import android.util.Log
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +36,6 @@ import com.example.ui.theme.DeepTeal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.max
 
 data class StrandTile(
     val bitmap: Bitmap,
@@ -43,7 +45,8 @@ data class StrandTile(
 
 /**
  * Loads a potentially very tall strand image file safely by slicing it into crisp
- * BitmapRegionDecoder tiles <= 2048px high, avoiding GPU MAX_TEXTURE_SIZE crashes and blur.
+ * BitmapRegionDecoder tiles <= 2048px high, with automatic BitmapFactory fallback so
+ * WebP/PNG/JPEG strands never fail to render on any Android device.
  */
 suspend fun decodeStrandTiles(file: File, maxTileDimension: Int = 2048): List<StrandTile> =
     withContext(Dispatchers.IO) {
@@ -75,40 +78,88 @@ suspend fun decodeStrandTiles(file: File, maxTileDimension: Int = 2048): List<St
                 )
             }
 
-            val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                BitmapRegionDecoder.newInstance(file.absolutePath)
-            } else {
-                @Suppress("DEPRECATION")
-                BitmapRegionDecoder.newInstance(file.absolutePath, false)
+            // Try BitmapRegionDecoder first for memory-efficient tall strands
+            val regionTiles = try {
+                val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    BitmapRegionDecoder.newInstance(file.absolutePath)
+                } else {
+                    @Suppress("DEPRECATION")
+                    BitmapRegionDecoder.newInstance(file.absolutePath, false)
+                }
+                val list = mutableListOf<StrandTile>()
+                try {
+                    val sliceHeightSrc = maxTileDimension * sampleSize
+                    var top = 0
+                    while (top < height) {
+                        val bottom = minOf(top + sliceHeightSrc, height)
+                        val rect = Rect(0, top, width, bottom)
+                        val opts = BitmapFactory.Options().apply {
+                            inSampleSize = sampleSize
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        val tileBmp = decoder.decodeRegion(rect, opts)
+                        if (tileBmp != null) {
+                            list.add(
+                                StrandTile(
+                                    bitmap = tileBmp,
+                                    imageBitmap = tileBmp.asImageBitmap(),
+                                    aspectRatio = tileBmp.width.toFloat() / tileBmp.height.coerceAtLeast(1).toFloat()
+                                )
+                            )
+                        }
+                        top = bottom
+                    }
+                } finally {
+                    decoder.recycle()
+                }
+                list
+            } catch (e: Exception) {
+                Log.w("StrandImageDisplay", "BitmapRegionDecoder fallback for ${file.name}: ${e.message}")
+                emptyList()
             }
 
-            val tiles = mutableListOf<StrandTile>()
-            try {
-                val sliceHeightSrc = maxTileDimension * sampleSize
-                var top = 0
-                while (top < height) {
-                    val bottom = minOf(top + sliceHeightSrc, height)
-                    val rect = Rect(0, top, width, bottom)
-                    val opts = BitmapFactory.Options().apply {
-                        inSampleSize = sampleSize
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                    val tileBmp = decoder.decodeRegion(rect, opts)
-                    if (tileBmp != null) {
-                        tiles.add(
-                            StrandTile(
-                                bitmap = tileBmp,
-                                imageBitmap = tileBmp.asImageBitmap(),
-                                aspectRatio = tileBmp.width.toFloat() / tileBmp.height.coerceAtLeast(1).toFloat()
-                            )
-                        )
-                    }
-                    top = bottom
-                }
-            } finally {
-                decoder.recycle()
+            if (regionTiles.isNotEmpty()) {
+                return@withContext regionTiles
             }
-            tiles
+
+            // Fallback: decode full bitmap safely with inSampleSize and slice into <=2048px vertical tiles
+            var fullSample = sampleSize
+            while ((height / fullSample) > maxTileDimension * 3 || (width / fullSample) > maxTileDimension) {
+                fullSample *= 2
+            }
+            val fullOpts = BitmapFactory.Options().apply {
+                inSampleSize = fullSample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val fullBmp = BitmapFactory.decodeFile(file.absolutePath, fullOpts) ?: return@withContext emptyList()
+            if (fullBmp.height <= maxTileDimension) {
+                return@withContext listOf(
+                    StrandTile(
+                        bitmap = fullBmp,
+                        imageBitmap = fullBmp.asImageBitmap(),
+                        aspectRatio = fullBmp.width.toFloat() / fullBmp.height.coerceAtLeast(1).toFloat()
+                    )
+                )
+            }
+
+            val fallbackTiles = mutableListOf<StrandTile>()
+            var topY = 0
+            while (topY < fullBmp.height) {
+                val sliceH = minOf(maxTileDimension, fullBmp.height - topY)
+                val sliceBmp = Bitmap.createBitmap(fullBmp, 0, topY, fullBmp.width, sliceH)
+                fallbackTiles.add(
+                    StrandTile(
+                        bitmap = sliceBmp,
+                        imageBitmap = sliceBmp.asImageBitmap(),
+                        aspectRatio = sliceBmp.width.toFloat() / sliceBmp.height.coerceAtLeast(1).toFloat()
+                    )
+                )
+                topY += sliceH
+            }
+            if (fallbackTiles.isNotEmpty()) {
+                fullBmp.recycle()
+            }
+            fallbackTiles
         } catch (e: Exception) {
             Log.e("StrandImageDisplay", "Failed decoding strand tiles for ${file.name}", e)
             emptyList()
@@ -119,12 +170,14 @@ suspend fun decodeStrandTiles(file: File, maxTileDimension: Int = 2048): List<St
  * Renders a question or answer strand edge-to-edge at full screen width,
  * with zero fixed-height boxes and zero padding, suitable for continuous vertical scrolling.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun StrandImageDisplay(
     imageFile: File,
     contentDescription: String,
     modifier: Modifier = Modifier,
-    onClick: (() -> Unit)? = null
+    onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null
 ) {
     var tiles by remember(imageFile.absolutePath, imageFile.lastModified()) {
         mutableStateOf<List<StrandTile>?>(null)
@@ -132,12 +185,6 @@ fun StrandImageDisplay(
 
     LaunchedEffect(imageFile.absolutePath, imageFile.lastModified()) {
         tiles = decodeStrandTiles(imageFile)
-    }
-
-    DisposableEffect(imageFile.absolutePath) {
-        onDispose {
-            tiles?.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
-        }
     }
 
     val loadedTiles = tiles
@@ -152,8 +199,11 @@ fun StrandImageDisplay(
             CircularProgressIndicator(color = DeepTeal)
         }
     } else if (loadedTiles.isNotEmpty()) {
-        val clickModifier = if (onClick != null) {
-            Modifier.clickable { onClick() }
+        val clickModifier = if (onClick != null || onLongClick != null) {
+            Modifier.combinedClickable(
+                onClick = { onClick?.invoke() },
+                onLongClick = onLongClick
+            )
         } else {
             Modifier
         }
@@ -173,6 +223,20 @@ fun StrandImageDisplay(
                     contentScale = ContentScale.FillWidth
                 )
             }
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .background(Color(0xFFF8FAFC))
+                .padding(20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Could not render image (${imageFile.name})",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

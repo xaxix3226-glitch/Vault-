@@ -186,6 +186,7 @@ fun PracticeProblemsScreen(
         AddEditTopicDialog(
             initialTopic = null,
             existingTopicColors = usedTopicColors,
+            previousTopicColor = topics.maxByOrNull { it.id }?.color,
             onDismiss = { showAddDialog = false },
             onConfirm = { name, color ->
                 onAddTopic(name, color)

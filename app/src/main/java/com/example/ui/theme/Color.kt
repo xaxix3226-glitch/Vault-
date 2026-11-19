@@ -144,3 +144,49 @@ val SubjectColorPalette: List<Long> = listOf(
 fun firstUnusedColor(usedColors: Set<Long>): Long {
     return SubjectColorPalette.firstOrNull { it !in usedColors } ?: SubjectColorPalette.first()
 }
+
+/**
+ * Picks the color from [SubjectColorPalette] that is perceptually furthest (in CIELAB)
+ * from [previousColor] and from all other [usedColors], preferring unused colors first.
+ */
+fun pickFurthestUnusedColor(
+    usedColors: Collection<Long>,
+    previousColor: Long? = usedColors.lastOrNull()
+): Long {
+    val usedSet = usedColors.toSet()
+    val candidates = SubjectColorPalette.filter { it !in usedSet }.ifEmpty { SubjectColorPalette }
+    if (usedSet.isEmpty() && previousColor == null) {
+        return candidates.first()
+    }
+
+    val referenceColors = if (usedSet.isNotEmpty()) usedSet.toList() else listOfNotNull(previousColor)
+    val refLabs = referenceColors.map { argb ->
+        DoubleArray(3).also { androidx.core.graphics.ColorUtils.colorToLAB(argb.toInt(), it) }
+    }
+    val prevLab = previousColor?.let { argb ->
+        DoubleArray(3).also { androidx.core.graphics.ColorUtils.colorToLAB(argb.toInt(), it) }
+    }
+
+    fun labDist(a: DoubleArray, b: DoubleArray): Double {
+        val dl = a[0] - b[0]
+        val da = a[1] - b[1]
+        val db = a[2] - b[2]
+        return kotlin.math.sqrt(dl * dl + da * da + db * db)
+    }
+
+    val candLab = DoubleArray(3)
+    var bestColor = candidates.first()
+    var bestScore = -1.0
+
+    for (candidate in candidates) {
+        androidx.core.graphics.ColorUtils.colorToLAB(candidate.toInt(), candLab)
+        val minDistToUsed = refLabs.minOf { ref -> labDist(candLab, ref) }
+        val distToPrev = if (prevLab != null) labDist(candLab, prevLab) else minDistToUsed
+        val score = minDistToUsed * 0.65 + distToPrev * 0.35
+        if (score > bestScore) {
+            bestScore = score
+            bestColor = candidate
+        }
+    }
+    return bestColor
+}

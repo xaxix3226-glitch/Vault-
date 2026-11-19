@@ -16,7 +16,8 @@ data class QuestionWithTopicInfo(
     val questionImagePath: String?,
     val answerImagePath: String?,
     val isFavourite: Boolean,
-    val label: String?
+    val label: String?,
+    val marks: Int? = null
 )
 
 @Dao
@@ -45,7 +46,7 @@ interface QuestionDao {
     @Query("""
         SELECT questions.id, questions.topicId, topics.name AS topicName,
                questions.questionImagePath, questions.answerImagePath,
-               questions.isFavourite, questions.label
+               questions.isFavourite, questions.label, questions.marks
         FROM questions
         INNER JOIN topics ON questions.topicId = topics.id
         WHERE topics.subjectId = :subjectId AND questions.isFavourite = 1
@@ -84,6 +85,9 @@ interface QuestionDao {
 
     @Query("UPDATE questions SET label = :label WHERE id = :id")
     suspend fun updateQuestionLabel(id: Long, label: String?)
+
+    @Query("UPDATE questions SET marks = :marks WHERE id = :id")
+    suspend fun updateQuestionMarks(id: Long, marks: Int?)
 
     @Query("UPDATE questions SET questionImagePath = :imagePath WHERE id = :id")
     suspend fun updateQuestionImagePath(id: Long, imagePath: String)

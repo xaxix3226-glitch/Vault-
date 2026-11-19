@@ -52,14 +52,9 @@ class DocumentRenderer(private val context: Context) {
             _imagePages.mapNotNull { it.uri.path }
         }
 
-    // Bounded thumbnail cache for smooth grid scrolling without OOM
-    private val thumbnailCache = object : LruCache<Int, Bitmap>(40) {
-        override fun entryRemoved(evicted: Boolean, key: Int, oldValue: Bitmap?, newValue: Bitmap?) {
-            if (evicted && oldValue != null && !oldValue.isRecycled) {
-                oldValue.recycle()
-            }
-        }
-    }
+    // Bounded thumbnail cache for smooth grid scrolling without OOM.
+    // Let GC reclaim evicted bitmaps rather than calling recycle() while Compose may draw them.
+    private val thumbnailCache = LruCache<Int, Bitmap>(28)
 
     // Cache up to 3 full/high-res rendered bitmaps
     private val pageCache = mutableMapOf<Int, Bitmap>()
@@ -241,7 +236,7 @@ class DocumentRenderer(private val context: Context) {
                     val targetW = (page.width * scale).roundToInt().coerceAtLeast(1)
                     val targetH = (page.height * scale).roundToInt().coerceAtLeast(1)
 
-                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
+                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                     bmp.eraseColor(Color.WHITE)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     page.close()
@@ -312,8 +307,7 @@ class DocumentRenderer(private val context: Context) {
         if (pageCache.size >= 3) {
             val oldestKey = pageCache.keys.firstOrNull { it != pageIndex }
             if (oldestKey != null) {
-                val evicted = pageCache.remove(oldestKey)
-                evicted?.recycle()
+                pageCache.remove(oldestKey)
             }
         }
 
@@ -424,14 +418,10 @@ class DocumentRenderer(private val context: Context) {
     }
 
     private fun evictPageFromCache(pageIndex: Int) {
-        val evicted = pageCache.remove(pageIndex)
-        evicted?.recycle()
+        pageCache.remove(pageIndex)
     }
 
     fun invalidateCache() {
-        pageCache.values.forEach {
-            if (!it.isRecycled) it.recycle()
-        }
         pageCache.clear()
         thumbnailCache.evictAll()
     }

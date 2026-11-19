@@ -8,7 +8,7 @@ enum class CompressionQuality(
     val description: String
 ) {
     HIGH("High", 90, "Sharpest detail (90% lossy WebP)"),
-    BALANCED("Balanced", 80, "Best mix of clarity and size (80% lossy WebP)"),
+    BALANCED("Balanced", 85, "Crisp text with small storage footprint (85% lossy WebP)"),
     SMALL("Small", 65, "Smallest footprint for large vaults (65% lossy WebP)")
 }
 

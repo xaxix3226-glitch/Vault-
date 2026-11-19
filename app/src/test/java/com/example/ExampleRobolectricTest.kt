@@ -322,7 +322,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `self-check import 3-page PDF select pages 1+2 question and page 3 memo save reopen and run quiz`() = runBlocking {
+    fun `self-check import 3-page PDF select pages 1+2 question and page 3 memo save with marks and reopen`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = com.example.data.repository.StudyVaultRepository(database)
 
@@ -445,12 +445,13 @@ class ExampleRobolectricTest {
         cachedPaper.forEach { it.delete() }
         cachedMemo.forEach { it.delete() }
 
-        // 5. Save question in single DB transaction with subjectId + topicId
+        // 5. Save question in single DB transaction with subjectId + topicId + marks
         val qId = repo.insertQuestion(
             topicId = topicId,
             questionImagePath = qPath,
             answerImagePath = aPath,
             label = "Q1 Paper 1",
+            marks = 32,
             subjectId = subjectId
         )
 
@@ -463,6 +464,7 @@ class ExampleRobolectricTest {
         assertEquals(qId, reopened.id)
         assertEquals(subjectId, reopened.subjectId)
         assertEquals(topicId, reopened.topicId)
+        assertEquals(32, reopened.marks)
         assertEquals(true, java.io.File(reopened.questionImagePath!!).exists())
         assertEquals(true, java.io.File(reopened.answerImagePath!!).exists())
 
@@ -474,14 +476,10 @@ class ExampleRobolectricTest {
         qTiles.forEach { it.bitmap.recycle() }
         aTiles.forEach { it.bitmap.recycle() }
 
-        // 7. Run a quiz with it and record quiz result
-        val quizPool = repo.getQuestionsForTopicsSync(listOf(topicId))
-        assertEquals(listOf(qId), quizPool.map { it.id })
-        repo.saveQuizResult(subjectId, score = 1, total = quizPool.size)
-        val latestQuiz = repo.getLatestQuizResultForSubject(subjectId).first()
-        assertNotNull(latestQuiz)
-        assertEquals(1, latestQuiz?.score)
-        assertEquals(1, latestQuiz?.total)
+        // 7. Update marks and verify persistence
+        repo.updateQuestionMarks(qId, 24)
+        val updated = database.questionDao().getQuestionByIdSync(qId)
+        assertEquals(24, updated?.marks)
     }
 
     @Test
@@ -542,7 +540,7 @@ class ExampleRobolectricTest {
         rawDb.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6)
+            .addMigrations(AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7)
             .allowMainThreadQueries()
             .build()
 
@@ -1042,7 +1040,7 @@ class ExampleRobolectricTest {
         rawDb.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AppDatabase.MIGRATION_5_6)
+            .addMigrations(AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7)
             .allowMainThreadQueries()
             .build()
 
@@ -1058,5 +1056,383 @@ class ExampleRobolectricTest {
             migratedDb.close()
             dbFile.delete()
         }
+    }
+
+    @Test
+    fun `test monochrome grayscale uses ARGB_8888 and compressToWebPBytes produces valid non-empty WebP`() {
+        val w = 400
+        val h = 300
+        val pixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if (x in 60..340 && y in 50..250 && (x + y) % 5 == 0) {
+                android.graphics.Color.BLACK
+            } else {
+                android.graphics.Color.WHITE
+            }
+        }
+        val bwBmp = android.graphics.Bitmap.createBitmap(pixels, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val grayBmp = com.example.data.util.ImageProcessingUtils.toGrayscaleBitmap(bwBmp)
+        assertEquals(android.graphics.Bitmap.Config.ARGB_8888, grayBmp.config)
+
+        val encoded = com.example.data.util.ImageProcessingUtils.compressToWebPBytes(
+            bitmap = bwBmp,
+            quality = 80,
+            optimizeGrayscale = true
+        )
+        assertEquals(true, encoded.size > 32)
+        val decoded = android.graphics.BitmapFactory.decodeByteArray(encoded, 0, encoded.size)
+        assertNotNull(decoded)
+        assertEquals(w, decoded!!.width)
+        assertEquals(h, decoded.height)
+
+        decoded.recycle()
+        bwBmp.recycle()
+        if (grayBmp !== bwBmp) grayBmp.recycle()
+    }
+
+    @Test
+    fun `test CropFragment box crop slices region, auto-trims margins, and stitches multi-fragment WebP`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val srcDir = java.io.File(context.cacheDir, "box_crop_test_${System.nanoTime()}").apply { mkdirs() }
+        val vaultDir = java.io.File(context.cacheDir, "box_vault_${System.nanoTime()}").apply { mkdirs() }
+
+        // Build two simulated 800x1000 pages where Q5 lives ONLY in top/bottom halves with whitespace around it
+        val p1File = java.io.File(srcDir, "page1.png")
+        val p1 = android.graphics.Bitmap.createBitmap(800, 1000, android.graphics.Bitmap.Config.ARGB_8888)
+        val c1 = android.graphics.Canvas(p1).apply {
+            drawColor(android.graphics.Color.WHITE)
+            val paint = android.graphics.Paint().apply { color = android.graphics.Color.BLACK }
+            // Unrelated top header (0..300) + Q5 bottom block (600..900)
+            drawRect(80f, 50f, 700f, 180f, paint)
+            drawRect(120f, 650f, 680f, 820f, paint)
+        }
+        java.io.FileOutputStream(p1File).use { p1.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        p1.recycle()
+
+        val p2File = java.io.File(srcDir, "page2.png")
+        val p2 = android.graphics.Bitmap.createBitmap(800, 1000, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(p2).apply {
+            drawColor(android.graphics.Color.WHITE)
+            val paint = android.graphics.Paint().apply { color = android.graphics.Color.DKGRAY }
+            // Continuation of Q5 in top region (80..250) + empty bottom space
+            drawRect(140f, 110f, 640f, 220f, paint)
+        }
+        java.io.FileOutputStream(p2File).use { p2.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        p2.recycle()
+
+        val renderer = com.example.data.util.DocumentRenderer(context)
+        val openRes = renderer.openCachedImages(listOf(p1File, p2File), "Exam Paper")
+        assertEquals(true, openRes is com.example.data.util.DocumentLoadResult.Success)
+        assertEquals(2, renderer.pageCount)
+
+        // Box crop lower Q5 part on P1 (top=0.58..0.92) + top continuation on P2 (top=0.05..0.30)
+        val fragments = listOf(
+            com.example.data.util.CropFragment(pageIndex = 0, left = 0.05f, top = 0.58f, right = 0.95f, bottom = 0.92f),
+            com.example.data.util.CropFragment(pageIndex = 1, left = 0.05f, top = 0.05f, right = 0.95f, bottom = 0.30f)
+        )
+        val outcome = com.example.data.util.PageStitcher.stitchFragmentsAndSaveToWebP(
+            renderer = renderer,
+            fragments = fragments,
+            targetDir = vaultDir,
+            prefix = "q5_box"
+        )
+        assertEquals(null, outcome.errorReason)
+        assertNotNull(outcome.result)
+
+        val outFile = java.io.File(outcome.result!!.filePath)
+        assertEquals(true, outFile.exists() && outFile.length() > 0L)
+        val outBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(outFile.absolutePath, outBounds)
+        // Auto-trimmed compact box should be substantially narrower/shorter than 2 full 1000px pages
+        assertEquals(true, outBounds.outHeight < 500)
+
+        renderer.close()
+        srcDir.deleteRecursively()
+        vaultDir.deleteRecursively()
+        Unit
+    }
+
+    @Test
+    fun `test ImportCacheManager sniffs PDF header for extensionless source files`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val noExtFile = java.io.File(context.filesDir, "downloaded_blob_123")
+        noExtFile.writeText("%PDF-1.5\n%sample content")
+
+        val cached = com.example.data.util.ImportCacheManager.copyUriToCache(
+            context = context,
+            sourceUri = android.net.Uri.fromFile(noExtFile),
+            isPdfHint = false
+        )
+        assertEquals(true, cached.exists())
+        assertEquals("pdf", cached.extension)
+        noExtFile.delete()
+        cached.delete()
+    }
+
+    @Test
+    fun `test pickFurthestUnusedColor selects perceptually distant hue rather than adjacent teal`() {
+        val first = com.example.ui.theme.SubjectColorPalette.first() // Deep Teal
+        val second = com.example.ui.theme.pickFurthestUnusedColor(
+            usedColors = listOf(first),
+            previousColor = first
+        )
+        // Must NOT pick adjacent teal (index 1); should pick a far-away hue in CIELAB space
+        assertEquals(false, com.example.ui.theme.SubjectColorPalette[1] == second)
+        assertEquals(false, first == second)
+
+        val lab1 = DoubleArray(3)
+        val lab2 = DoubleArray(3)
+        androidx.core.graphics.ColorUtils.colorToLAB(first.toInt(), lab1)
+        androidx.core.graphics.ColorUtils.colorToLAB(second.toInt(), lab2)
+        val dist = kotlin.math.sqrt(
+            (lab1[0] - lab2[0]) * (lab1[0] - lab2[0]) +
+                (lab1[1] - lab2[1]) * (lab1[1] - lab2[1]) +
+                (lab1[2] - lab2[2]) * (lab1[2] - lab2[2])
+        )
+        assertEquals(true, dist > 60.0)
+
+        // Third color must also be unused and distinct from both first and second
+        val third = com.example.ui.theme.pickFurthestUnusedColor(
+            usedColors = listOf(first, second),
+            previousColor = second
+        )
+        assertEquals(false, first == third)
+        assertEquals(false, second == third)
+    }
+
+    @Test
+    fun `test decodeStrandTiles slices tall image safely without returning blank`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val imgFile = java.io.File(context.cacheDir, "tall_memo_test_${System.nanoTime()}.png")
+        val tall = android.graphics.Bitmap.createBitmap(600, 2600, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(tall).apply {
+            drawColor(android.graphics.Color.WHITE)
+            val paint = android.graphics.Paint().apply { color = android.graphics.Color.BLACK }
+            drawRect(40f, 100f, 560f, 400f, paint)
+            drawRect(40f, 2100f, 560f, 2450f, paint)
+        }
+        java.io.FileOutputStream(imgFile).use {
+            tall.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }
+        tall.recycle()
+
+        val tiles = com.example.ui.components.decodeStrandTiles(imgFile, maxTileDimension = 1200)
+        assertEquals(true, tiles.isNotEmpty())
+        assertEquals(true, tiles.all { it.bitmap.width > 0 && it.bitmap.height > 0 && !it.bitmap.isRecycled })
+        val totalDecodedHeight = tiles.sumOf { it.bitmap.height }
+        assertEquals(2600, totalDecodedHeight)
+
+        imgFile.delete()
+        Unit
+    }
+
+    @Test
+    fun `test MIGRATION_6_7 adds nullable marks to questions and preserves quiz_results and existing questions`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = java.io.File(context.cacheDir, "migration_v6_test_${System.nanoTime()}.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `subjects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)"
+        )
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `topics` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL DEFAULT 4279203438, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_topics_subjectId` ON `topics` (`subjectId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `notes` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `title` TEXT NOT NULL, `body` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `attachmentsJson` TEXT NOT NULL DEFAULT '[]', FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_notes_subjectId` ON `notes` (`subjectId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `note_folders` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_folders_subjectId` ON `note_folders` (`subjectId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `note_documents` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `folderId` INTEGER, `displayName` TEXT NOT NULL, `filePath` TEXT NOT NULL, `coverPath` TEXT, `pageCount` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `sha256Hash` TEXT NOT NULL DEFAULT '', `addedAt` INTEGER NOT NULL, `lastOpenedAt` INTEGER NOT NULL DEFAULT 0, `lastPage` INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`folderId`) REFERENCES `note_folders`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_subjectId` ON `note_documents` (`subjectId`)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_folderId` ON `note_documents` (`folderId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `questions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `topicId` INTEGER NOT NULL, `questionImagePath` TEXT, `answerImagePath` TEXT, `isFavourite` INTEGER NOT NULL, `label` TEXT, `subjectId` INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(`topicId`) REFERENCES `topics`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_questions_topicId` ON `questions` (`topicId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `quiz_results` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `score` INTEGER NOT NULL, `total` INTEGER NOT NULL, `takenAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_quiz_results_subjectId` ON `quiz_results` (`subjectId`)")
+
+        rawDb.execSQL("INSERT INTO subjects (id, name, color, createdAt) VALUES (1, 'Chemistry', 4279203438, 100)")
+        rawDb.execSQL("INSERT INTO topics (id, subjectId, name, color) VALUES (10, 1, 'Equilibrium', 4279203438)")
+        rawDb.execSQL("INSERT INTO questions (id, topicId, questionImagePath, answerImagePath, isFavourite, label, subjectId) VALUES (55, 10, '/q.webp', '/a.webp', 1, 'Q5', 1)")
+        rawDb.execSQL("INSERT INTO quiz_results (id, subjectId, score, total, takenAt) VALUES (7, 1, 9, 10, 5000)")
+        rawDb.version = 6
+        rawDb.close()
+
+        val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(AppDatabase.MIGRATION_6_7)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val q = migratedDb.questionDao().getQuestionByIdSync(55L)
+            assertNotNull(q)
+            assertEquals("Q5", q?.label)
+            assertEquals(null, q?.marks)
+
+            // quiz_results table remains intact even though Quiz UI is removed
+            val savedQuiz = migratedDb.quizResultDao().getLatestQuizResultForSubject(1L).first()
+            assertNotNull(savedQuiz)
+            assertEquals(9, savedQuiz?.score)
+            assertEquals(10, savedQuiz?.total)
+
+            // Updating marks on migrated row succeeds
+            migratedDb.questionDao().updateQuestionMarks(55L, 32)
+            val updated = migratedDb.questionDao().getQuestionByIdSync(55L)
+            assertEquals(32, updated?.marks)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun `test QuestionDao updateQuestionMarks and favourite projection include marks`() = runBlocking {
+        val repo = com.example.data.repository.StudyVaultRepository(database)
+        val sId = repo.insertSubject("Geography", 0xFF0F766E)
+        val tId = repo.insertTopic(sId, "Atmosphere")
+        val qId = repo.insertQuestion(
+            topicId = tId,
+            questionImagePath = "/q.webp",
+            answerImagePath = "/a.webp",
+            label = "Q1",
+            isFavourite = true,
+            marks = 18,
+            subjectId = sId
+        )
+
+        val favsInitial = repo.getFavouriteQuestionsForSubject(sId).first()
+        assertEquals(1, favsInitial.size)
+        assertEquals(18, favsInitial[0].marks)
+
+        repo.updateQuestionMarks(qId, 32)
+        val favsUpdated = repo.getFavouriteQuestionsForSubject(sId).first()
+        assertEquals(32, favsUpdated[0].marks)
+
+        repo.updateQuestionMarks(qId, null)
+        val favsCleared = repo.getFavouriteQuestionsForSubject(sId).first()
+        assertEquals(null, favsCleared[0].marks)
+    }
+
+    @Test
+    fun `test TimerSettings calculation, clamping, thresholds, and persisted wall-clock countdown`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 32 marks * 1.2 min/mark = 38.4 min = 38:24
+        val totalMs = com.example.data.util.TimerSettings.calculateTotalDurationMs(marks = 32, minutesPerMarkTenths = 12)
+        assertEquals((38 * 60 + 24) * 1000L, totalMs)
+        assertEquals("38:24", com.example.data.util.TimerSettings.formatCountdownMs(totalMs))
+
+        // Clamping minutes per mark between 0.5 (5 tenths) and 3.0 (30 tenths)
+        val low = com.example.data.util.TimerSettings.setMinutesPerMarkTenths(context, 1)
+        assertEquals(5, low.minutesPerMarkTenths)
+        assertEquals("0.5", low.formattedMinutesPerMark())
+
+        val high = com.example.data.util.TimerSettings.setMinutesPerMarkTenths(context, 99)
+        assertEquals(30, high.minutesPerMarkTenths)
+        assertEquals("3.0", high.formattedMinutesPerMark())
+
+        // Reset default 1.2
+        val def = com.example.data.util.TimerSettings.setMinutesPerMarkTenths(context, 12)
+        assertEquals(12, def.minutesPerMarkTenths)
+
+        // Color thresholds: >=25% Teal, <25%..10% Amber, <10% Red
+        assertEquals(
+            com.example.data.util.TimerColorBand.TEAL,
+            com.example.data.util.TimerSettings.timerColorBand(remainingMs = 2500L, totalDurationMs = 10_000L)
+        )
+        assertEquals(
+            com.example.data.util.TimerColorBand.AMBER,
+            com.example.data.util.TimerSettings.timerColorBand(remainingMs = 2499L, totalDurationMs = 10_000L)
+        )
+        assertEquals(
+            com.example.data.util.TimerColorBand.AMBER,
+            com.example.data.util.TimerSettings.timerColorBand(remainingMs = 1000L, totalDurationMs = 10_000L)
+        )
+        assertEquals(
+            com.example.data.util.TimerColorBand.RED,
+            com.example.data.util.TimerSettings.timerColorBand(remainingMs = 999L, totalDurationMs = 10_000L)
+        )
+        assertEquals(
+            com.example.data.util.TimerColorBand.RED,
+            com.example.data.util.TimerSettings.timerColorBand(remainingMs = 0L, totalDurationMs = 10_000L)
+        )
+
+        // Persisted running timer uses wall-clock endEpochMs (survives screen lock / restart)
+        val baseNow = 1_700_000_000_000L
+        com.example.data.util.TimerSettings.savePersistedTimer(
+            context,
+            com.example.data.util.PersistedQuestionTimer(
+                questionId = 42L,
+                marks = 15,
+                totalDurationMs = 60_000L,
+                endEpochMs = baseNow + 60_000L,
+                status = com.example.data.util.QuestionTimerStatus.RUNNING
+            )
+        )
+        val reloaded = com.example.data.util.TimerSettings.getPersistedTimer(context)
+        assertEquals(42L, reloaded.questionId)
+        assertEquals(15, reloaded.marks)
+        assertEquals(
+            45_000L,
+            com.example.data.util.TimerSettings.computeRemainingMs(reloaded, nowMs = baseNow + 15_000L)
+        )
+        assertEquals(
+            0L,
+            com.example.data.util.TimerSettings.computeRemainingMs(reloaded, nowMs = baseNow + 70_000L)
+        )
+        com.example.data.util.TimerSettings.clearPersistedTimer(context)
+    }
+
+    @Test
+    fun `test BackupManager zip export and import preserves QuestionEntity marks`() = runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = com.example.data.local.AppDatabase.getInstance(context)
+        db.clearAllTables()
+
+        val subjId = db.subjectDao().insertSubject(SubjectEntity(name = "Physics", color = 0xFF2563EB))
+        val topicId = db.topicDao().insertTopic(TopicEntity(subjectId = subjId, name = "Mechanics"))
+        db.questionDao().insertQuestion(
+            QuestionEntity(
+                subjectId = subjId,
+                topicId = topicId,
+                questionImagePath = null,
+                answerImagePath = null,
+                isFavourite = true,
+                label = "Q4 Momentum",
+                marks = 32
+            )
+        )
+
+        val backupZip = java.io.File(context.cacheDir, "test_marks_backup_${System.nanoTime()}.zip")
+        val exportResult = com.example.data.util.BackupManager.exportBackup(context, android.net.Uri.fromFile(backupZip))
+        assertEquals(true, exportResult.isSuccess)
+
+        db.clearAllTables()
+
+        val importResult = com.example.data.util.BackupManager.importBackup(context, android.net.Uri.fromFile(backupZip))
+        assertEquals(true, importResult.isSuccess)
+
+        val restoredDb = com.example.data.local.AppDatabase.getInstance(context)
+        val restoredSubjects = restoredDb.subjectDao().getAllSubjectsSync()
+        assertEquals(1, restoredSubjects.size)
+        val restoredQuestions = restoredDb.questionDao().getQuestionsForSubject(restoredSubjects[0].id).first()
+        assertEquals(1, restoredQuestions.size)
+        assertEquals("Q4 Momentum", restoredQuestions[0].label)
+        assertEquals(32, restoredQuestions[0].marks)
+
+        backupZip.delete()
+        Unit
     }
 }

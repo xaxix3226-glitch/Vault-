@@ -9,7 +9,6 @@ import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.QuestionEntity
-import com.example.data.local.entity.QuizResultEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
 import com.example.data.util.CompressionQuality
@@ -21,9 +20,11 @@ import com.example.data.util.RecompressionReport
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSummary
 import com.example.ui.theme.firstUnusedColor
+import com.example.ui.theme.pickFurthestUnusedColor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 data class StudyVaultStats(
     val totalSubjects: Int = 0,
@@ -33,8 +34,7 @@ data class StudyVaultStats(
 )
 
 data class SubjectStudyMeta(
-    val questionCount: Int = 0,
-    val lastQuizResult: QuizResultEntity? = null
+    val questionCount: Int = 0
 )
 
 class StudyVaultRepository(private val database: AppDatabase) {
@@ -44,7 +44,6 @@ class StudyVaultRepository(private val database: AppDatabase) {
     private val noteFolderDao = database.noteFolderDao()
     private val noteDocumentDao = database.noteDocumentDao()
     private val questionDao = database.questionDao()
-    private val quizResultDao = database.quizResultDao()
     private val statsDao = database.statsDao()
 
     // ---------------- Live Stats ----------------
@@ -132,8 +131,10 @@ class StudyVaultRepository(private val database: AppDatabase) {
 
     suspend fun insertTopic(subjectId: Long, name: String, color: Long? = null): Long {
         val resolvedColor = color ?: run {
-            val used = topicDao.getTopicsForSubjectSync(subjectId).map { it.color }.toSet()
-            firstUnusedColor(used)
+            val existingTopics = topicDao.getTopicsForSubjectSync(subjectId)
+            val used = existingTopics.map { it.color }
+            val previous = existingTopics.maxByOrNull { it.id }?.color
+            pickFurthestUnusedColor(used, previous)
         }
         val topic = TopicEntity(subjectId = subjectId, name = name.trim(), color = resolvedColor)
         return topicDao.insertTopic(topic)
@@ -376,12 +377,10 @@ class StudyVaultRepository(private val database: AppDatabase) {
     fun getQuestionCountForSubject(subjectId: Long): Flow<Int> =
         questionDao.getQuestionCountForSubject(subjectId)
 
-    fun getSubjectStudyMeta(subjectId: Long): Flow<SubjectStudyMeta> = combine(
-        questionDao.getQuestionCountForSubject(subjectId),
-        quizResultDao.getLatestQuizResultForSubject(subjectId)
-    ) { count, lastQuiz ->
-        SubjectStudyMeta(questionCount = count, lastQuizResult = lastQuiz)
-    }
+    fun getSubjectStudyMeta(subjectId: Long): Flow<SubjectStudyMeta> =
+        questionDao.getQuestionCountForSubject(subjectId).map { count ->
+            SubjectStudyMeta(questionCount = count)
+        }
 
     suspend fun insertQuestion(
         topicId: Long,
@@ -389,7 +388,8 @@ class StudyVaultRepository(private val database: AppDatabase) {
         answerImagePath: String?,
         label: String?,
         isFavourite: Boolean = false,
-        subjectId: Long? = null
+        subjectId: Long? = null,
+        marks: Int? = null
     ): Long = database.withTransaction {
         val resolvedSubjectId = subjectId ?: (topicDao.getTopicByIdSync(topicId)?.subjectId ?: 0L)
         val question = QuestionEntity(
@@ -398,13 +398,18 @@ class StudyVaultRepository(private val database: AppDatabase) {
             questionImagePath = questionImagePath,
             answerImagePath = answerImagePath,
             isFavourite = isFavourite,
-            label = label?.trim()?.ifBlank { null }
+            label = label?.trim()?.ifBlank { null },
+            marks = marks?.coerceIn(1, 150)
         )
         questionDao.insertQuestion(question)
     }
 
     suspend fun updateQuestionLabel(id: Long, label: String?) {
         questionDao.updateQuestionLabel(id, label?.trim()?.ifBlank { null })
+    }
+
+    suspend fun updateQuestionMarks(id: Long, marks: Int?) {
+        questionDao.updateQuestionMarks(id, marks?.coerceIn(1, 150))
     }
 
     suspend fun replaceQuestionCrop(questionId: Long, newImagePath: String) {
@@ -451,18 +456,4 @@ class StudyVaultRepository(private val database: AppDatabase) {
         }
         return false
     }
-
-    // ---------------- Quiz Results ----------------
-    suspend fun saveQuizResult(subjectId: Long, score: Int, total: Int): Long {
-        val result = QuizResultEntity(
-            subjectId = subjectId,
-            score = score,
-            total = total,
-            takenAt = System.currentTimeMillis()
-        )
-        return quizResultDao.insertQuizResult(result)
-    }
-
-    fun getLatestQuizResultForSubject(subjectId: Long): Flow<QuizResultEntity?> =
-        quizResultDao.getLatestQuizResultForSubject(subjectId)
 }

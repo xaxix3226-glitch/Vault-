@@ -28,6 +28,8 @@ import com.example.data.util.RecompressionReport
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSettings
 import com.example.data.util.StorageSummary
+import com.example.data.util.TimerPreferences
+import com.example.data.util.TimerSettings
 import com.example.ui.navigation.StudyVaultScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -159,6 +161,33 @@ class StudyVaultViewModel(
     fun setCompressionQuality(quality: CompressionQuality) {
         StorageSettings.setQuality(app, quality)
         _compressionQuality.value = quality
+    }
+
+    // ---------------- Timer Settings & Question Marks Memory ----------------
+    private val _timerPreferences = MutableStateFlow(TimerSettings.getPreferences(app))
+    val timerPreferences: StateFlow<TimerPreferences> = _timerPreferences.asStateFlow()
+
+    fun stepMinutesPerMark(deltaTenths: Int) {
+        val next = _timerPreferences.value.minutesPerMarkTenths + deltaTenths
+        _timerPreferences.value = TimerSettings.setMinutesPerMarkTenths(app, next)
+    }
+
+    fun setTimerSoundEnabled(enabled: Boolean) {
+        _timerPreferences.value = TimerSettings.setSoundEnabled(app, enabled)
+    }
+
+    fun setTimerVibrationEnabled(enabled: Boolean) {
+        _timerPreferences.value = TimerSettings.setVibrationEnabled(app, enabled)
+    }
+
+    fun setShowTimerOnQuestions(show: Boolean) {
+        _timerPreferences.value = TimerSettings.setShowTimerOnQuestions(app, show)
+    }
+
+    fun saveLastSuggestedMarks(marks: Int?) {
+        if (marks != null) {
+            _timerPreferences.value = TimerSettings.setLastSuggestedMarks(app, marks)
+        }
     }
 
     fun compressExistingQuestions() {
@@ -535,6 +564,15 @@ class StudyVaultViewModel(
         }
     }
 
+    fun updateQuestionMarks(id: Long, marks: Int?) {
+        viewModelScope.launch {
+            repository.updateQuestionMarks(id, marks)
+            if (marks != null) {
+                _timerPreferences.value = TimerSettings.setLastSuggestedMarks(app, marks)
+            }
+        }
+    }
+
     fun moveQuestionToTopic(id: Long, newTopicId: Long) {
         viewModelScope.launch {
             repository.moveQuestionToTopic(id, newTopicId)
@@ -559,6 +597,7 @@ class StudyVaultViewModel(
         answerImagePath: String?,
         label: String?,
         subjectId: Long? = null,
+        marks: Int? = null,
         onSaved: (Long) -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -568,8 +607,12 @@ class StudyVaultViewModel(
                 answerImagePath = answerImagePath,
                 label = label,
                 isFavourite = false,
-                subjectId = subjectId
+                subjectId = subjectId,
+                marks = marks
             )
+            if (marks != null) {
+                _timerPreferences.value = TimerSettings.setLastSuggestedMarks(app, marks)
+            }
             onSaved(qId)
         }
     }
@@ -620,39 +663,6 @@ class StudyVaultViewModel(
                 com.example.data.util.BackupManager.importBackup(app, sourceUri)
             }
             onResult(result)
-        }
-    }
-
-    // ---------------- Quiz Flow & Results ----------------
-    fun generateQuizQuestions(
-        selectedTopicIds: List<Long>,
-        questionLimit: Int?,
-        shuffle: Boolean,
-        onGenerated: (List<Long>) -> Unit
-    ) {
-        viewModelScope.launch {
-            val questions = repository.getQuestionsForTopicsSync(selectedTopicIds)
-            var prepared = questions
-            if (shuffle) {
-                prepared = prepared.shuffled()
-            }
-            if (questionLimit != null && questionLimit > 0) {
-                prepared = prepared.take(questionLimit)
-            }
-            onGenerated(prepared.map { it.id })
-        }
-    }
-
-    fun saveQuizResult(
-        subjectId: Long,
-        score: Int,
-        total: Int,
-        missedQuestionIds: List<Long>,
-        onSaved: () -> Unit = {}
-    ) {
-        viewModelScope.launch {
-            repository.saveQuizResult(subjectId, score, total)
-            onSaved()
         }
     }
 

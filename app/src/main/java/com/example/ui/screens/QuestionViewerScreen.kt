@@ -31,8 +31,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,11 +60,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.QuestionEntity
+import com.example.data.util.PersistedQuestionTimer
+import com.example.data.util.QuestionTimerStatus
+import com.example.data.util.TimerPreferences
+import com.example.data.util.TimerSettings
+import com.example.ui.components.FloatingExamTimer
 import com.example.ui.components.FullScreenZoomViewer
 import com.example.ui.components.StrandImageDisplay
 import com.example.ui.theme.DangerRed
@@ -78,6 +87,8 @@ fun QuestionViewerScreen(
     initialIndex: Int = 0,
     tappedQuestionId: Long? = null,
     isLoading: Boolean = false,
+    timerPreferences: TimerPreferences = TimerPreferences(),
+    onPersistMarksSuggestion: (Int) -> Unit = {},
     onBack: () -> Unit,
     onToggleFavourite: (QuestionEntity) -> Unit,
     onAttachAnswer: (questionId: Long) -> Unit = {}
@@ -135,6 +146,8 @@ fun QuestionViewerScreen(
         return
     }
 
+    val context = LocalContext.current
+
     val resolvedInitialIndex = remember(tappedQuestionId, initialIndex, questions) {
         if (tappedQuestionId != null) {
             val found = questions.indexOfFirst { it.id == tappedQuestionId }
@@ -156,6 +169,55 @@ fun QuestionViewerScreen(
     // Full-screen zoom viewer state (null when closed -> resets zoom automatically)
     var zoomTarget by remember { mutableStateOf<Pair<File, String>?>(null) }
 
+    // Wall-clock persisted floating timer state
+    var persistedTimer by remember { mutableStateOf(TimerSettings.getPersistedTimer(context)) }
+    // Null -> no dialog; Int >= 0 -> pending switch to index; Int == -1 -> switching onto new question upon entry
+    var pendingStopTimerTargetIndex by remember { mutableStateOf<Int?>(null) }
+
+    fun updatePersistedTimer(next: PersistedQuestionTimer) {
+        persistedTimer = next
+        TimerSettings.savePersistedTimer(context, next)
+    }
+
+    fun resetTimerForQuestion(targetQuestion: QuestionEntity) {
+        val defaultMarks = targetQuestion.marks
+            ?: timerPreferences.lastSuggestedMarks
+            ?: TimerSettings.DEFAULT_PICKER_MARKS
+        TimerSettings.clearPersistedTimer(context, targetQuestion.id, defaultMarks)
+        persistedTimer = TimerSettings.getPersistedTimer(context)
+    }
+
+    // Reconcile persisted timer on entry / question change
+    LaunchedEffect(currentQuestion.id) {
+        val saved = TimerSettings.getPersistedTimer(context)
+        persistedTimer = saved
+        if (saved.questionId != -1L && saved.questionId != currentQuestion.id) {
+            val isAnotherRunning = saved.status == QuestionTimerStatus.RUNNING &&
+                TimerSettings.computeRemainingMs(saved) > 0L
+            if (isAnotherRunning) {
+                pendingStopTimerTargetIndex = -1
+            } else {
+                resetTimerForQuestion(currentQuestion)
+            }
+        } else if (saved.questionId == -1L) {
+            resetTimerForQuestion(currentQuestion)
+        }
+    }
+
+    fun requestSwitchToIndex(targetIndex: Int) {
+        if (targetIndex !in questions.indices) return
+        val saved = TimerSettings.getPersistedTimer(context)
+        val isRunningForCurrent = saved.questionId == currentQuestion.id &&
+            saved.status == QuestionTimerStatus.RUNNING &&
+            TimerSettings.computeRemainingMs(saved) > 0L
+        if (isRunningForCurrent) {
+            pendingStopTimerTargetIndex = targetIndex
+        } else {
+            resetTimerForQuestion(questions[targetIndex])
+            currentIndex = targetIndex
+        }
+    }
+
     Scaffold(
         containerColor = Color.White,
         topBar = {
@@ -168,8 +230,11 @@ fun QuestionViewerScreen(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
+                        val marksSuffix = currentQuestion.marks?.let {
+                            " • $it ${if (it == 1) "mark" else "marks"}"
+                        } ?: ""
                         Text(
-                            text = "${safeIndex + 1} of ${questions.size}",
+                            text = "${safeIndex + 1} of ${questions.size}$marksSuffix",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -221,7 +286,7 @@ fun QuestionViewerScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            if (safeIndex > 0) currentIndex = safeIndex - 1
+                            if (safeIndex > 0) requestSwitchToIndex(safeIndex - 1)
                         },
                         enabled = safeIndex > 0,
                         shape = RoundedCornerShape(12.dp),
@@ -261,7 +326,7 @@ fun QuestionViewerScreen(
 
                     Button(
                         onClick = {
-                            if (safeIndex < questions.size - 1) currentIndex = safeIndex + 1
+                            if (safeIndex < questions.size - 1) requestSwitchToIndex(safeIndex + 1)
                         },
                         enabled = safeIndex < questions.size - 1,
                         colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
@@ -283,149 +348,215 @@ fun QuestionViewerScreen(
             }
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .background(Color.White)
-                .verticalScroll(rememberScrollState())
-                .testTag("viewer_scroll_container")
         ) {
-            // 1. Edge-to-edge full-width Question strand
-            val qFile = currentQuestion.questionImagePath?.let { File(it) }
-            if (qFile != null && qFile.exists()) {
-                StrandImageDisplay(
-                    imageFile = qFile,
-                    contentDescription = currentQuestion.label ?: "Question",
-                    onClick = { zoomTarget = Pair(qFile, currentQuestion.label ?: "Question") },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("question_image_strand")
-                )
-            } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .testTag("viewer_scroll_container")
+            ) {
+                // 1. Edge-to-edge full-width Question strand
+                val qFile = currentQuestion.questionImagePath?.let { File(it) }
+                if (qFile != null && qFile.exists()) {
+                    StrandImageDisplay(
+                        imageFile = qFile,
+                        contentDescription = currentQuestion.label ?: "Question",
+                        onClick = { zoomTarget = Pair(qFile, currentQuestion.label ?: "Question") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("question_image_strand")
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(OffWhiteBackground)
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = currentQuestion.label ?: "Question #${safeIndex + 1}",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "(No question image attached)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                // 2. "Show Answers" / "Hide Answers" button directly below the question strand
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(OffWhiteBackground)
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = currentQuestion.label ?: "Question #${safeIndex + 1}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            textAlign = TextAlign.Center
+                    Button(
+                        onClick = { showAnswer = !showAnswer },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (showAnswer) MaterialTheme.colorScheme.surfaceVariant else WarmAmber,
+                            contentColor = if (showAnswer) MaterialTheme.colorScheme.onSurfaceVariant else Color.White
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("toggle_answer_button")
+                    ) {
+                        Icon(
+                            imageVector = if (showAnswer) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "(No question image attached)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = if (showAnswer) "Hide Answers" else "Show Answers",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
-            }
 
-            // 2. "Show Answers" / "Hide Answers" button directly below the question strand
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(OffWhiteBackground)
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                Button(
-                    onClick = { showAnswer = !showAnswer },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (showAnswer) MaterialTheme.colorScheme.surfaceVariant else WarmAmber,
-                        contentColor = if (showAnswer) MaterialTheme.colorScheme.onSurfaceVariant else Color.White
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("toggle_answer_button")
+                // 3. Edge-to-edge Answer strand directly below in the same scroll
+                AnimatedVisibility(
+                    visible = showAnswer,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
                 ) {
-                    Icon(
-                        imageVector = if (showAnswer) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (showAnswer) "Hide Answers" else "Show Answers",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            // 3. Edge-to-edge Answer strand directly below in the same scroll
-            AnimatedVisibility(
-                visible = showAnswer,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color.White)
-                        .testTag("answer_strand_container")
-                ) {
-                    HorizontalDivider(thickness = 2.dp, color = WarmAmber.copy(alpha = 0.6f))
-                    val aFile = currentQuestion.answerImagePath?.let { File(it) }
-                    if (aFile != null && aFile.exists()) {
-                        StrandImageDisplay(
-                            imageFile = aFile,
-                            contentDescription = "Answer & Solution",
-                            onClick = { zoomTarget = Pair(aFile, "Answer • ${currentQuestion.label ?: ""}") },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("answer_image_strand")
-                        )
-                    } else {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(OffWhiteBackground)
-                                .padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Lightbulb,
-                                contentDescription = null,
-                                tint = WarmAmber,
-                                modifier = Modifier.size(36.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.White)
+                            .testTag("answer_strand_container")
+                    ) {
+                        HorizontalDivider(thickness = 2.dp, color = WarmAmber.copy(alpha = 0.6f))
+                        val aFile = currentQuestion.answerImagePath?.let { File(it) }
+                        if (aFile != null && aFile.exists()) {
+                            StrandImageDisplay(
+                                imageFile = aFile,
+                                contentDescription = "Answer & Solution",
+                                onClick = { zoomTarget = Pair(aFile, "Answer • ${currentQuestion.label ?: ""}") },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("answer_image_strand")
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "No answer yet",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "This question was saved without an answer memo. Select answer pages now to attach it.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                            Spacer(modifier = Modifier.height(14.dp))
-                            Button(
-                                onClick = { onAttachAnswer(currentQuestion.id) },
-                                colors = ButtonDefaults.buttonColors(containerColor = WarmAmber),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.testTag("attach_answer_button")
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(OffWhiteBackground)
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Icon(Icons.Default.Add, contentDescription = null)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Attach Answer")
+                                Icon(
+                                    imageVector = Icons.Default.Lightbulb,
+                                    contentDescription = null,
+                                    tint = WarmAmber,
+                                    modifier = Modifier.size(36.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "No answer yet",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "This question was saved without an answer memo. Select answer pages now to attach it.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Button(
+                                    onClick = { onAttachAnswer(currentQuestion.id) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = WarmAmber),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.testTag("attach_answer_button")
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Attach Answer")
+                                }
                             }
                         }
                     }
                 }
             }
+
+            // Floating Exam Timer overlaid above the scrolling question image
+            if (timerPreferences.showTimerOnQuestions) {
+                FloatingExamTimer(
+                    questionId = currentQuestion.id,
+                    questionMarks = currentQuestion.marks,
+                    timerPrefs = timerPreferences,
+                    persistedState = persistedTimer,
+                    onPersistedStateChange = { updated -> updatePersistedTimer(updated) },
+                    onPersistMarksSuggestion = onPersistMarksSuggestion
+                )
+            }
         }
+    }
+
+    // Confirmation dialog when switching away while a timer is running
+    val switchTarget = pendingStopTimerTargetIndex
+    if (switchTarget != null) {
+        AlertDialog(
+            onDismissRequest = {
+                pendingStopTimerTargetIndex = null
+                if (switchTarget == -1) onBack()
+            },
+            icon = { Icon(Icons.Default.Schedule, contentDescription = null, tint = DeepTeal) },
+            title = { Text("Stop the timer for this question?") },
+            text = {
+                Text(
+                    text = "A countdown timer is currently running. Switching questions will stop it and reset the timer.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingStopTimerTargetIndex = null
+                        if (switchTarget >= 0 && switchTarget in questions.indices) {
+                            resetTimerForQuestion(questions[switchTarget])
+                            currentIndex = switchTarget
+                        } else {
+                            resetTimerForQuestion(currentQuestion)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                    modifier = Modifier.testTag("confirm_stop_timer_button")
+                ) {
+                    Text("Stop Timer")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        pendingStopTimerTargetIndex = null
+                        if (switchTarget == -1) onBack()
+                    },
+                    modifier = Modifier.testTag("keep_running_timer_button")
+                ) {
+                    Text("Keep Running")
+                }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
     }
 
     // Full-screen zoom viewer (black background, pinch, double-tap, pan, swipe-down/close)

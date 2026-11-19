@@ -233,8 +233,11 @@ fun FavouritesScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
+                                    val marksText = questionInfo.marks?.let {
+                                        " • $it ${if (it == 1) "mark" else "marks"}"
+                                    } ?: ""
                                     Text(
-                                        text = "In ${questionInfo.topicName}",
+                                        text = "In ${questionInfo.topicName}$marksText",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

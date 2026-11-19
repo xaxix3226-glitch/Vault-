@@ -19,17 +19,6 @@ sealed interface StudyVaultScreen {
         val initialIndex: Int = 0
     ) : StudyVaultScreen
     data class Favourites(val subjectId: Long) : StudyVaultScreen
-    data class QuizSetup(val subjectId: Long) : StudyVaultScreen
-    data class QuizFlow(
-        val subjectId: Long,
-        val questionIds: List<Long>
-    ) : StudyVaultScreen
-    data class QuizResults(
-        val subjectId: Long,
-        val score: Int,
-        val total: Int,
-        val missedQuestionIds: List<Long>
-    ) : StudyVaultScreen
     data class Notes(val subjectId: Long) : StudyVaultScreen
     data class PdfNoteViewer(
         val subjectId: Long,
@@ -81,22 +70,6 @@ sealed interface StudyVaultScreen {
                 is Favourites -> {
                     put("type", "Favourites")
                     put("subjectId", subjectId)
-                }
-                is QuizSetup -> {
-                    put("type", "QuizSetup")
-                    put("subjectId", subjectId)
-                }
-                is QuizFlow -> {
-                    put("type", "QuizFlow")
-                    put("subjectId", subjectId)
-                    put("questionIds", JSONArray(questionIds))
-                }
-                is QuizResults -> {
-                    put("type", "QuizResults")
-                    put("subjectId", subjectId)
-                    put("score", score)
-                    put("total", total)
-                    put("missedQuestionIds", JSONArray(missedQuestionIds))
                 }
                 is Notes -> {
                     put("type", "Notes")
@@ -175,31 +148,6 @@ sealed interface StudyVaultScreen {
                     )
                 }
                 "Favourites" -> Favourites(obj.getLong("subjectId"))
-                "QuizSetup" -> QuizSetup(obj.getLong("subjectId"))
-                "QuizFlow" -> {
-                    val qArr = obj.optJSONArray("questionIds")
-                    val ids = mutableListOf<Long>()
-                    if (qArr != null) {
-                        for (i in 0 until qArr.length()) ids.add(qArr.getLong(i))
-                    }
-                    QuizFlow(
-                        subjectId = obj.getLong("subjectId"),
-                        questionIds = ids
-                    )
-                }
-                "QuizResults" -> {
-                    val qArr = obj.optJSONArray("missedQuestionIds")
-                    val ids = mutableListOf<Long>()
-                    if (qArr != null) {
-                        for (i in 0 until qArr.length()) ids.add(qArr.getLong(i))
-                    }
-                    QuizResults(
-                        subjectId = obj.getLong("subjectId"),
-                        score = obj.optInt("score", 0),
-                        total = obj.optInt("total", 0),
-                        missedQuestionIds = ids
-                    )
-                }
                 "Notes" -> Notes(obj.getLong("subjectId"))
                 "PdfNoteViewer" -> PdfNoteViewer(
                     subjectId = obj.getLong("subjectId"),

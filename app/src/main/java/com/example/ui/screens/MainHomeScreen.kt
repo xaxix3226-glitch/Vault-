@@ -227,12 +227,14 @@ fun MainHomeScreen(
     }
 
     val usedSubjectColors = remember(subjects) { subjects.map { it.color }.toSet() }
+    val previousSubjectColor = remember(subjects) { subjects.maxByOrNull { it.id }?.color }
 
     // Add Subject Dialog
     if (showAddDialog) {
         AddEditSubjectDialog(
             initialSubject = null,
             existingColors = usedSubjectColors,
+            previousColor = previousSubjectColor,
             onDismiss = { showAddDialog = false },
             onConfirm = { name, color ->
                 onAddSubject(name, color)
