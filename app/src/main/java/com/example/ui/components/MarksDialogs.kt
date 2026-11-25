@@ -330,6 +330,7 @@ fun EditQuestionMarksDialog(
 fun QuestionLongPressActionsDialog(
     questionLabel: String,
     currentMarks: Int?,
+    lastTimeSeconds: Int? = null,
     onDismiss: () -> Unit,
     onEditMarks: () -> Unit,
     onEditLabel: () -> Unit,
@@ -347,9 +348,17 @@ fun QuestionLongPressActionsDialog(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                if (currentMarks != null) {
+                val metaParts = buildList {
+                    if (currentMarks != null) {
+                        add("$currentMarks ${if (currentMarks == 1) "mark" else "marks"}")
+                    }
+                    if (lastTimeSeconds != null) {
+                        add("Last time: ${TimerSettings.formatSecondsMmSs(lastTimeSeconds)}")
+                    }
+                }
+                if (metaParts.isNotEmpty()) {
                     Text(
-                        text = "$currentMarks ${if (currentMarks == 1) "mark" else "marks"}",
+                        text = metaParts.joinToString(" • "),
                         style = MaterialTheme.typography.bodySmall,
                         color = DeepTeal,
                         fontWeight = FontWeight.SemiBold

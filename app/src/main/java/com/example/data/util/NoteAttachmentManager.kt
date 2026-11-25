@@ -77,26 +77,37 @@ object NoteAttachmentManager {
                 .ifBlank { "attachment" }
 
             val uniqueFileName = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}_${sanitizedBase}.$extension"
-            val targetFile = File(getAttachmentsDir(context), uniqueFileName)
+            var createdTargetFile: File? = null
+            try {
+                val targetFile = File(getAttachmentsDir(context), uniqueFileName)
+                createdTargetFile = targetFile
 
-            val inputStream: InputStream = contentResolver.openInputStream(sourceUri)
-                ?: return null
+                val inputStream: InputStream = contentResolver.openInputStream(sourceUri)
+                    ?: return null
 
-            FileOutputStream(targetFile).use { out ->
-                inputStream.copyTo(out)
+                inputStream.use { input ->
+                    FileOutputStream(targetFile).use { out ->
+                        input.copyTo(out)
+                        out.fd.sync()
+                    }
+                }
+
+                if (sizeBytes <= 0L) {
+                    sizeBytes = targetFile.length()
+                }
+
+                NoteAttachment(
+                    id = UUID.randomUUID().toString(),
+                    filePath = targetFile.absolutePath,
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes
+                )
+            } catch (e: Exception) {
+                runCatching { createdTargetFile?.delete() }
+                e.printStackTrace()
+                null
             }
-
-            if (sizeBytes <= 0L) {
-                sizeBytes = targetFile.length()
-            }
-
-            NoteAttachment(
-                id = UUID.randomUUID().toString(),
-                filePath = targetFile.absolutePath,
-                displayName = displayName,
-                mimeType = mimeType,
-                sizeBytes = sizeBytes
-            )
         } catch (e: Exception) {
             e.printStackTrace()
             null
@@ -220,34 +231,51 @@ object NoteAttachmentManager {
      * Copies a picked PDF into private internal storage, hashes it, validates with PdfRenderer,
      * extracts exact page count, and generates a ~400px wide WebP cover of page 1.
      */
-    fun preparePdfDocumentImport(context: Context, sourceUri: Uri): PdfImportPreparation {
+    fun preparePdfDocumentImport(
+        context: Context,
+        sourceUri: Uri,
+        targetDir: File = getAttachmentsDir(context),
+        coversDir: File = getCoversDir(context)
+    ): PdfImportPreparation {
+        if (!targetDir.exists()) targetDir.mkdirs()
+        if (!coversDir.exists()) coversDir.mkdirs()
         val displayName = resolvePdfDisplayName(context, sourceUri)
         val sanitizedBase = displayName.substringBeforeLast(".")
             .replace("[^a-zA-Z0-9_\\-]".toRegex(), "_")
             .take(32)
             .ifBlank { "document" }
         val uniqueFileName = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}_${sanitizedBase}.pdf"
-        val targetFile = File(getAttachmentsDir(context), uniqueFileName)
+        val targetFile = File(targetDir, uniqueFileName)
 
+        var coverPath: String? = null
         return try {
-            val inputStream = context.contentResolver.openInputStream(sourceUri)
-                ?: return PdfImportPreparation.Error(
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            try {
+                val inputStream = context.contentResolver.openInputStream(sourceUri)
+                    ?: return PdfImportPreparation.Error(
+                        displayName = displayName,
+                        isPasswordProtected = false,
+                        message = "Could not open \"$displayName\" for reading."
+                    )
+
+                inputStream.use { input ->
+                    FileOutputStream(targetFile).use { out ->
+                        val buffer = ByteArray(16 * 1024)
+                        var read: Int
+                        while (input.read(buffer).also { read = it } != -1) {
+                            out.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                        }
+                        out.fd.sync()
+                    }
+                }
+            } catch (_: SecurityException) {
+                runCatching { targetFile.delete() }
+                return PdfImportPreparation.Error(
                     displayName = displayName,
                     isPasswordProtected = false,
-                    message = "Could not open \"$displayName\" for reading."
+                    message = "File access permission was denied for \"$displayName\". Open settings or choose another PDF."
                 )
-
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            inputStream.use { input ->
-                FileOutputStream(targetFile).use { out ->
-                    val buffer = ByteArray(16 * 1024)
-                    var read: Int
-                    while (input.read(buffer).also { read = it } != -1) {
-                        out.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                    }
-                    out.fd.sync()
-                }
             }
 
             val sizeBytes = targetFile.length()
@@ -267,7 +295,6 @@ object NoteAttachmentManager {
                 android.os.ParcelFileDescriptor.MODE_READ_ONLY
             )
             var pageCount = 0
-            var coverPath: String? = null
             try {
                 val renderer = android.graphics.pdf.PdfRenderer(pfd)
                 try {
@@ -275,7 +302,7 @@ object NoteAttachmentManager {
                     if (pageCount <= 0) {
                         throw IllegalStateException("PDF contains 0 pages.")
                     }
-                    coverPath = renderCoverThumbnail(context, renderer, sanitizedBase)
+                    coverPath = renderCoverThumbnail(context, renderer, sanitizedBase, coversDir)
                 } finally {
                     runCatching { renderer.close() }
                 }
@@ -295,6 +322,7 @@ object NoteAttachmentManager {
             )
         } catch (_: SecurityException) {
             runCatching { targetFile.delete() }
+            runCatching { coverPath?.let { File(it).delete() } }
             PdfImportPreparation.Error(
                 displayName = displayName,
                 isPasswordProtected = true,
@@ -302,6 +330,7 @@ object NoteAttachmentManager {
             )
         } catch (e: Throwable) {
             runCatching { targetFile.delete() }
+            runCatching { coverPath?.let { File(it).delete() } }
             PdfImportPreparation.Error(
                 displayName = displayName,
                 isPasswordProtected = false,
@@ -313,8 +342,10 @@ object NoteAttachmentManager {
     private fun renderCoverThumbnail(
         context: Context,
         renderer: android.graphics.pdf.PdfRenderer,
-        sanitizedBase: String
+        sanitizedBase: String,
+        coversDir: File = getCoversDir(context)
     ): String? {
+        if (!coversDir.exists()) coversDir.mkdirs()
         return try {
             renderer.openPage(0).use { page ->
                 val targetW = COVER_WIDTH_PX
@@ -334,7 +365,7 @@ object NoteAttachmentManager {
                         android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
                     )
                     val coverFile = File(
-                        getCoversDir(context),
+                        coversDir,
                         "cover_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}_${sanitizedBase}.webp"
                     )
                     val bytes = ImageProcessingUtils.compressToWebPBytes(
@@ -353,6 +384,83 @@ object NoteAttachmentManager {
             }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    /**
+     * Produces a smaller compressed PDF copy in [targetDir] without mutating [sourcePdfPath].
+     * Returns Pair(compressedFile, savedBytes) or null if compression did not shrink the PDF.
+     */
+    fun compressPdfCopy(
+        sourcePdfPath: String,
+        targetDir: File,
+        onProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): Pair<File, Long>? {
+        val srcFile = File(sourcePdfPath)
+        if (!srcFile.exists() || srcFile.length() <= 0L) return null
+        if (!targetDir.exists()) targetDir.mkdirs()
+
+        val destFile = File(
+            targetDir,
+            "cmp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}_${srcFile.nameWithoutExtension.take(24)}.pdf"
+        )
+        val outDoc = android.graphics.pdf.PdfDocument()
+        try {
+            val pfd = android.os.ParcelFileDescriptor.open(srcFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+            pfd.use { fd ->
+                android.graphics.pdf.PdfRenderer(fd).use { renderer ->
+                    val total = renderer.pageCount
+                    if (total <= 0) return null
+                    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+                    for (i in 0 until total) {
+                        onProgress(i + 1, total)
+                        renderer.openPage(i).use { page ->
+                            val targetW = 1040
+                            val targetH = ((page.height.toFloat() / page.width.coerceAtLeast(1)) * targetW)
+                                .toInt().coerceIn(200, 2200)
+                            val bmp = android.graphics.Bitmap.createBitmap(targetW, targetH, android.graphics.Bitmap.Config.RGB_565)
+                            try {
+                                bmp.eraseColor(android.graphics.Color.WHITE)
+                                val ar = android.graphics.Bitmap.createBitmap(targetW, targetH, android.graphics.Bitmap.Config.ARGB_8888)
+                                val finalBmp = try {
+                                    ar.eraseColor(android.graphics.Color.WHITE)
+                                    page.render(ar, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    ar
+                                } finally {
+                                    bmp.recycle()
+                                }
+                                try {
+                                    val info = android.graphics.pdf.PdfDocument.PageInfo.Builder(targetW, targetH, i + 1).create()
+                                    val pdfPage = outDoc.startPage(info)
+                                    pdfPage.canvas.drawColor(android.graphics.Color.WHITE)
+                                    pdfPage.canvas.drawBitmap(finalBmp, 0f, 0f, paint)
+                                    outDoc.finishPage(pdfPage)
+                                } finally {
+                                    if (!finalBmp.isRecycled) finalBmp.recycle()
+                                }
+                            } catch (e: Throwable) {
+                                if (!bmp.isRecycled) bmp.recycle()
+                                throw e
+                            }
+                        }
+                    }
+                }
+            }
+            FileOutputStream(destFile).use { fos ->
+                outDoc.writeTo(fos)
+                fos.fd.sync()
+            }
+            val saved = srcFile.length() - destFile.length()
+            if (saved <= 0L || destFile.length() <= 0L) {
+                runCatching { destFile.delete() }
+                return null
+            }
+            return Pair(destFile, saved)
+        } catch (_: Throwable) {
+            runCatching { destFile.delete() }
+            return null
+        } finally {
+            runCatching { outDoc.close() }
         }
     }
 
@@ -396,10 +504,21 @@ object NoteAttachmentManager {
             }
             val outputStream = context.contentResolver.openOutputStream(destinationUri)
                 ?: throw IllegalStateException("Could not open export destination.")
-            outputStream.use { out ->
-                FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out)
+            try {
+                outputStream.use { out ->
+                    FileInputStream(sourceFile).use { input ->
+                        input.copyTo(out)
+                    }
                 }
+            } catch (t: Throwable) {
+                runCatching {
+                    if (destinationUri.scheme == "file" && !destinationUri.path.isNullOrBlank()) {
+                        File(destinationUri.path!!).delete()
+                    } else {
+                        android.provider.DocumentsContract.deleteDocument(context.contentResolver, destinationUri)
+                    }
+                }
+                throw t
             }
             sourceFile.length()
         }

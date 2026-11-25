@@ -108,16 +108,17 @@ import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.SubjectEntity
+import com.example.data.util.LowStorageCheckResult
 import com.example.data.util.NoteAttachmentManager
 import com.example.data.util.PdfPrefsManager
 import com.example.data.util.StorageManager
 import com.example.ui.components.AddEditNoteDialog
 import com.example.ui.components.DeleteNoteConfirmDialog
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.PermissionDeniedDialog
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.OffWhiteBackground
 import com.example.ui.theme.OnAmberContainer
 import com.example.ui.theme.TealContainer
 import com.example.ui.theme.WarmAmber
@@ -166,7 +167,8 @@ fun NotesScreen(
     onAddNote: (title: String, body: String, attachments: List<NoteAttachment>) -> Unit,
     onUpdateNote: (id: Long, title: String, body: String, attachments: List<NoteAttachment>) -> Unit,
     onDeleteNote: (NoteEntity) -> Unit,
-    onOpenPdfAttachment: (noteId: Long, attachment: NoteAttachment) -> Unit = { _, _ -> }
+    onOpenPdfAttachment: (noteId: Long, attachment: NoteAttachment) -> Unit = { _, _ -> },
+    onLowStorage: (LowStorageCheckResult) -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -211,6 +213,14 @@ fun NotesScreen(
         exportingDocument = null
         if (destUri != null && doc != null) {
             scope.launch {
+                val spaceCheck = withContext(Dispatchers.IO) {
+                    val fileSize = File(doc.filePath).length().coerceAtLeast(doc.sizeBytes).coerceAtLeast(1024L * 1024L)
+                    StorageManager.checkFreeSpace(context, fileSize)
+                }
+                if (!spaceCheck.hasEnoughSpace) {
+                    onLowStorage(spaceCheck)
+                    return@launch
+                }
                 val res = withContext(Dispatchers.IO) {
                     NoteAttachmentManager.exportPdfCopyToUri(context, doc.filePath, destUri)
                 }
@@ -266,7 +276,7 @@ fun NotesScreen(
     }
 
     Scaffold(
-        containerColor = OffWhiteBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
@@ -509,28 +519,47 @@ fun NotesScreen(
         )
     }
 
-    // Import Error Dialog (Password-protected or Corrupted PDFs)
+    // Import Error Dialog (Password-protected, File access denied, or Corrupted PDFs)
     if (pdfImportState.importErrors.isNotEmpty() && currentDup == null) {
-        AlertDialog(
-            onDismissRequest = onClearImportErrors,
-            icon = { Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = DangerRed) },
-            title = { Text("Could Not Import PDF") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    pdfImportState.importErrors.forEach { err ->
-                        Text(err, style = MaterialTheme.typography.bodyMedium)
+        val hasAccessError = pdfImportState.importErrors.any {
+            it.contains("permission", ignoreCase = true) ||
+                it.contains("access denied", ignoreCase = true) ||
+                it.contains("security", ignoreCase = true)
+        }
+        if (hasAccessError) {
+            PermissionDeniedDialog(
+                title = "File Access Denied",
+                message = "StudyVault couldn't read the selected file because access was denied or revoked by your device. You can open Settings to review permissions, or choose another PDF directly.",
+                icon = Icons.Default.ErrorOutline,
+                alternativeLabel = "Choose another PDF",
+                onAlternativeClick = {
+                    onClearImportErrors()
+                    multiPdfPickerLauncher.launch(arrayOf("application/pdf"))
+                },
+                onDismiss = onClearImportErrors
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = onClearImportErrors,
+                icon = { Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = DangerRed) },
+                title = { Text("Could Not Import PDF") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        pdfImportState.importErrors.forEach { err ->
+                            Text(err, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = onClearImportErrors,
+                        colors = ButtonDefaults.buttonColors(containerColor = DeepTeal)
+                    ) {
+                        Text("OK")
                     }
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = onClearImportErrors,
-                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal)
-                ) {
-                    Text("OK")
-                }
-            }
-        )
+            )
+        }
     }
 
     // Create Folder Dialog
@@ -613,8 +642,8 @@ fun NotesScreen(
         AlertDialog(
             onDismissRequest = { deletingFolder = null },
             icon = { Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed) },
-            title = { Text("Delete folder \"${folder.name}\"?") },
-            text = { Text("PDFs inside this folder will be kept and moved to Unfiled.") },
+            title = { Text("Move folder \"${folder.name}\" to Trash?") },
+            text = { Text("The folder will move to Trash. PDFs inside it will be kept and moved to Unfiled.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -626,7 +655,7 @@ fun NotesScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
                 ) {
-                    Text("Delete Folder")
+                    Text("Move to Trash")
                 }
             },
             dismissButton = {
@@ -810,8 +839,8 @@ fun NotesScreen(
         AlertDialog(
             onDismissRequest = { deletingDocument = null },
             icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = DangerRed) },
-            title = { Text("Delete \"${doc.displayName}\"?") },
-            text = { Text("This PDF and its cover thumbnail will be permanently deleted from your device storage.") },
+            title = { Text("Move \"${doc.displayName}\" to Trash?") },
+            text = { Text("This PDF (${StorageManager.formatBytes(doc.sizeBytes)}) will move to Trash. The file stays safe on disk until you delete it forever in Settings > Trash.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -821,12 +850,12 @@ fun NotesScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
                     modifier = Modifier.testTag("confirm_delete_pdf_button")
                 ) {
-                    Text("Delete")
+                    Text("Move to Trash")
                 }
             },
             dismissButton = {
                 OutlinedButton(onClick = { deletingDocument = null }) {
-                    Text("Cancel")
+                    Text("Keep")
                 }
             }
         )
@@ -1615,7 +1644,7 @@ private fun NoteCard(
                                 .clickable { onOpenPdfAttachment(pdf) }
                                 .testTag("pdf_attachment_card_${pdf.id}"),
                             shape = RoundedCornerShape(12.dp),
-                            color = OffWhiteBackground,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                         ) {
                             Row(

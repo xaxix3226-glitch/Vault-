@@ -52,12 +52,15 @@ class DocumentRenderer(private val context: Context) {
             _imagePages.mapNotNull { it.uri.path }
         }
 
-    // Bounded thumbnail cache for smooth grid scrolling without OOM.
-    // Let GC reclaim evicted bitmaps rather than calling recycle() while Compose may draw them.
-    private val thumbnailCache = LruCache<Int, Bitmap>(28)
+    private val memoryProfile: LowMemoryProfile by lazy { DeviceCapabilityUtils.getProfile(context) }
 
-    // Cache up to 3 full/high-res rendered bitmaps
+    // Bounded thumbnail cache for smooth grid scrolling without OOM on 200+ page PDFs.
+    // Let GC reclaim evicted bitmaps rather than calling recycle() while Compose may draw them.
+    private val thumbnailCache = LruCache<Int, Bitmap>(if (memoryProfile.lowRamMode) 10 else 24)
+
+    // Cache up to 1 (low-RAM) or 3 full/high-res rendered bitmaps
     private val pageCache = mutableMapOf<Int, Bitmap>()
+    private val maxPageCacheEntries: Int get() = if (memoryProfile.lowRamMode) 1 else 3
 
     fun openDocument(uri: Uri): DocumentLoadResult {
         return try {
@@ -218,8 +221,9 @@ class DocumentRenderer(private val context: Context) {
 
     /**
      * Renders a low-resolution thumbnail lazily for the page grid. Thread-safe with PdfRenderer lock.
+     * Uses a low width target to keep memory usage low on 200+ page PDFs.
      */
-    fun renderThumbnail(pageIndex: Int, targetWidthPx: Int = 360): Bitmap? {
+    fun renderThumbnail(pageIndex: Int, targetWidthPx: Int = 260): Bitmap? {
         if (pageIndex < 0 || pageIndex >= pageCount) return null
 
         thumbnailCache.get(pageIndex)?.let {
@@ -232,15 +236,20 @@ class DocumentRenderer(private val context: Context) {
                 try {
                     val page = renderer.openPage(pageIndex)
                     val ratio = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                    val scale = ratio.coerceIn(0.25f, 1.0f)
+                    val scale = ratio.coerceIn(0.20f, 0.85f)
                     val targetW = (page.width * scale).roundToInt().coerceAtLeast(1)
                     val targetH = (page.height * scale).roundToInt().coerceAtLeast(1)
 
+                    // ARGB_8888 is required by Android PdfRenderer.Page.render, at small targetW/H (~260px)
                     val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                     bmp.eraseColor(Color.WHITE)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     page.close()
                     bmp
+                } catch (_: OutOfMemoryError) {
+                    thumbnailCache.evictAll()
+                    System.gc()
+                    null
                 } catch (e: Exception) {
                     Log.e(TAG, "Error rendering PDF thumbnail $pageIndex", e)
                     null
@@ -304,7 +313,7 @@ class DocumentRenderer(private val context: Context) {
             if (!it.isRecycled) return it
         }
 
-        if (pageCache.size >= 3) {
+        if (pageCache.size >= maxPageCacheEntries) {
             val oldestKey = pageCache.keys.firstOrNull { it != pageIndex }
             if (oldestKey != null) {
                 pageCache.remove(oldestKey)
@@ -314,7 +323,7 @@ class DocumentRenderer(private val context: Context) {
         val bitmap = if (isPdf) {
             renderPdfPage(pageIndex, targetWidthPx = StorageSettings.TARGET_MAX_WIDTH_PX)
         } else {
-            renderImagePage(pageIndex, maxDimension = 2048)
+            renderImagePage(pageIndex, maxDimension = memoryProfile.maxTileDimension)
         }
 
         if (bitmap != null) {
@@ -360,6 +369,11 @@ class DocumentRenderer(private val context: Context) {
                 page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 page.close()
                 bitmap
+            } catch (_: OutOfMemoryError) {
+                pageCache.clear()
+                thumbnailCache.evictAll()
+                System.gc()
+                null
             } catch (e: Exception) {
                 Log.e(TAG, "Error rendering PDF page $pageIndex", e)
                 null
@@ -389,7 +403,7 @@ class DocumentRenderer(private val context: Context) {
             if (srcWidth <= 0 || srcHeight <= 0) return null
 
             val decodeOptions = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredConfig = memoryProfile.preferredBitmapConfig
             }
 
             var sampleSize = 1
@@ -411,6 +425,11 @@ class DocumentRenderer(private val context: Context) {
             }
 
             baseBitmap
+        } catch (_: OutOfMemoryError) {
+            pageCache.clear()
+            thumbnailCache.evictAll()
+            System.gc()
+            null
         } catch (e: Exception) {
             Log.e(TAG, "Error rendering image page $pageIndex", e)
             null

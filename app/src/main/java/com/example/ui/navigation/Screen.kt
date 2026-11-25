@@ -7,8 +7,15 @@ sealed interface StudyVaultScreen {
     data object Home : StudyVaultScreen
     data object Settings : StudyVaultScreen
     data object StorageSettings : StudyVaultScreen
+    data object Trash : StudyVaultScreen
+    data object ArchivedSubjects : StudyVaultScreen
     data class SubjectHome(val subjectId: Long) : StudyVaultScreen
+    data class SubjectSearch(val subjectId: Long, val initialRevisitOnly: Boolean = false) : StudyVaultScreen
     data class PracticeProblems(val subjectId: Long) : StudyVaultScreen
+    data class Papers(val subjectId: Long) : StudyVaultScreen
+    data class AddPaper(val subjectId: Long) : StudyVaultScreen
+    data class PaperViewer(val subjectId: Long, val paperId: Long) : StudyVaultScreen
+    data class ExportPdf(val subjectId: Long, val initialTopicId: Long? = null) : StudyVaultScreen
     data class TopicQuestions(val subjectId: Long, val topicId: Long, val topicName: String) : StudyVaultScreen
     data class QuestionViewer(
         val title: String,
@@ -35,7 +42,8 @@ sealed interface StudyVaultScreen {
         val initialDocUri: String? = null,
         val initialDocUris: List<String>? = null,
         val replaceQuestionId: Long? = null,
-        val isReplacingAnswer: Boolean = false
+        val isReplacingAnswer: Boolean = false,
+        val resumeSessionId: String? = null
     ) : StudyVaultScreen
 
     fun toJson(): JSONObject {
@@ -44,13 +52,38 @@ sealed interface StudyVaultScreen {
                 is Home -> put("type", "Home")
                 is Settings -> put("type", "Settings")
                 is StorageSettings -> put("type", "StorageSettings")
+                is Trash -> put("type", "Trash")
+                is ArchivedSubjects -> put("type", "ArchivedSubjects")
                 is SubjectHome -> {
                     put("type", "SubjectHome")
                     put("subjectId", subjectId)
                 }
+                is SubjectSearch -> {
+                    put("type", "SubjectSearch")
+                    put("subjectId", subjectId)
+                    put("initialRevisitOnly", initialRevisitOnly)
+                }
                 is PracticeProblems -> {
                     put("type", "PracticeProblems")
                     put("subjectId", subjectId)
+                }
+                is Papers -> {
+                    put("type", "Papers")
+                    put("subjectId", subjectId)
+                }
+                is AddPaper -> {
+                    put("type", "AddPaper")
+                    put("subjectId", subjectId)
+                }
+                is PaperViewer -> {
+                    put("type", "PaperViewer")
+                    put("subjectId", subjectId)
+                    put("paperId", paperId)
+                }
+                is ExportPdf -> {
+                    put("type", "ExportPdf")
+                    put("subjectId", subjectId)
+                    if (initialTopicId != null) put("initialTopicId", initialTopicId)
                 }
                 is TopicQuestions -> {
                     put("type", "TopicQuestions")
@@ -93,6 +126,7 @@ sealed interface StudyVaultScreen {
                     if (initialDocUris != null) put("initialDocUris", JSONArray(initialDocUris))
                     if (replaceQuestionId != null) put("replaceQuestionId", replaceQuestionId)
                     put("isReplacingAnswer", isReplacingAnswer)
+                    if (resumeSessionId != null) put("resumeSessionId", resumeSessionId)
                 }
             }
         }
@@ -125,8 +159,24 @@ sealed interface StudyVaultScreen {
                 "Home" -> Home
                 "Settings" -> Settings
                 "StorageSettings" -> StorageSettings
+                "Trash" -> Trash
+                "ArchivedSubjects" -> ArchivedSubjects
                 "SubjectHome" -> SubjectHome(obj.getLong("subjectId"))
+                "SubjectSearch" -> SubjectSearch(
+                    subjectId = obj.getLong("subjectId"),
+                    initialRevisitOnly = obj.optBoolean("initialRevisitOnly", false)
+                )
                 "PracticeProblems" -> PracticeProblems(obj.getLong("subjectId"))
+                "Papers" -> Papers(obj.getLong("subjectId"))
+                "AddPaper" -> AddPaper(obj.getLong("subjectId"))
+                "PaperViewer" -> PaperViewer(
+                    subjectId = obj.getLong("subjectId"),
+                    paperId = obj.getLong("paperId")
+                )
+                "ExportPdf" -> ExportPdf(
+                    subjectId = obj.getLong("subjectId"),
+                    initialTopicId = if (obj.has("initialTopicId")) obj.getLong("initialTopicId") else null
+                )
                 "TopicQuestions" -> TopicQuestions(
                     subjectId = obj.getLong("subjectId"),
                     topicId = obj.getLong("topicId"),
@@ -169,7 +219,8 @@ sealed interface StudyVaultScreen {
                         initialDocUri = if (obj.has("initialDocUri")) obj.getString("initialDocUri") else null,
                         initialDocUris = uris,
                         replaceQuestionId = if (obj.has("replaceQuestionId")) obj.getLong("replaceQuestionId") else null,
-                        isReplacingAnswer = obj.optBoolean("isReplacingAnswer", false)
+                        isReplacingAnswer = obj.optBoolean("isReplacingAnswer", false),
+                        resumeSessionId = if (obj.has("resumeSessionId")) obj.getString("resumeSessionId") else null
                     )
                 }
                 else -> null

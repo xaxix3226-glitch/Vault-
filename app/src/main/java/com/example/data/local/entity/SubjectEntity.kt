@@ -12,5 +12,9 @@ data class SubjectEntity(
     val id: Long = 0,
     val name: String,
     val color: Long,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val lastPractisedAt: Long? = null,
+    val deletedAt: Long? = null,
+    val sortOrder: Int = 0,
+    val isArchived: Boolean = false
 )

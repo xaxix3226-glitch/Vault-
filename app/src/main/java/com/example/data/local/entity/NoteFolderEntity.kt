@@ -22,5 +22,6 @@ data class NoteFolderEntity(
     val id: Long = 0,
     val subjectId: Long,
     val name: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val deletedAt: Long? = null
 )

@@ -168,6 +168,7 @@ fun VerticalTrimPreview(
             StrandImageDisplay(
                 imageFile = previewFile,
                 contentDescription = title,
+                keepPreviousWhileLoading = true,
                 modifier = Modifier.fillMaxWidth()
             )
 

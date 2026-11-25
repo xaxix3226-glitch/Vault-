@@ -167,10 +167,10 @@ fun DeleteQuestionConfirmDialog(
         icon = {
             Icon(Icons.Default.Warning, contentDescription = null, tint = DangerRed)
         },
-        title = { Text("Delete Question?") },
+        title = { Text("Move Question to Trash?") },
         text = {
             Text(
-                text = "Are you sure you want to permanently delete this practice question and its stored images?",
+                text = "This question and its stored images will move to Trash. Files stay on disk until you delete them forever in Settings > Trash.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -181,7 +181,7 @@ fun DeleteQuestionConfirmDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
                 modifier = Modifier.testTag("confirm_delete_question_button")
             ) {
-                Text("Delete")
+                Text("Move to Trash")
             }
         },
         dismissButton = {

@@ -9,6 +9,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.local.dao.NoteDao
 import com.example.data.local.dao.NoteDocumentDao
 import com.example.data.local.dao.NoteFolderDao
+import com.example.data.local.dao.PaperDao
+import com.example.data.local.dao.QuestionAttemptDao
 import com.example.data.local.dao.QuestionDao
 import com.example.data.local.dao.QuizResultDao
 import com.example.data.local.dao.StatsDao
@@ -18,10 +20,13 @@ import com.example.data.local.entity.NoteAttachment
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
+import com.example.data.local.entity.PaperEntity
+import com.example.data.local.entity.QuestionAttemptEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.QuizResultEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
+import com.example.data.util.DbSafetyManager
 import com.example.ui.theme.SubjectColorPalette
 
 @Database(
@@ -32,9 +37,11 @@ import com.example.ui.theme.SubjectColorPalette
         NoteFolderEntity::class,
         NoteDocumentEntity::class,
         QuestionEntity::class,
-        QuizResultEntity::class
+        QuestionAttemptEntity::class,
+        QuizResultEntity::class,
+        PaperEntity::class
     ],
-    version = 7,
+    version = 13,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -44,8 +51,10 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun noteFolderDao(): NoteFolderDao
     abstract fun noteDocumentDao(): NoteDocumentDao
     abstract fun questionDao(): QuestionDao
+    abstract fun questionAttemptDao(): QuestionAttemptDao
     abstract fun quizResultDao(): QuizResultDao
     abstract fun statsDao(): StatsDao
+    abstract fun paperDao(): PaperDao
 
     companion object {
         @Volatile
@@ -204,10 +213,109 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE questions ADD COLUMN timeTakenSeconds INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE questions ADD COLUMN lastAttemptAt INTEGER DEFAULT NULL")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `question_attempts` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `questionId` INTEGER NOT NULL,
+                        `timeTakenSeconds` INTEGER NOT NULL,
+                        `targetSeconds` INTEGER,
+                        `marks` INTEGER,
+                        `completedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`questionId`) REFERENCES `questions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_question_attempts_questionId` ON `question_attempts` (`questionId`)")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `subjects` ADD COLUMN `deletedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `topics` ADD COLUMN `deletedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `deletedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `deletedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `note_folders` ADD COLUMN `deletedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `note_documents` ADD COLUMN `deletedAt` INTEGER DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `subjects` ADD COLUMN `lastPractisedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `questionHash` TEXT DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `isRevisit` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `practisedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `paperYear` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `paperType` TEXT DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `subjects` ADD COLUMN `sortOrder` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `subjects` ADD COLUMN `isArchived` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `topics` ADD COLUMN `sortOrder` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `subjects` SET `sortOrder` = `id`")
+                db.execSQL("UPDATE `topics` SET `sortOrder` = `id`")
+            }
+        }
+
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `sortIndex` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `questions` SET `sortIndex` = `id`")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `papers` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `subjectId` INTEGER NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `paperYear` INTEGER DEFAULT NULL,
+                        `paperType` TEXT DEFAULT NULL,
+                        `totalMarks` INTEGER NOT NULL DEFAULT 150,
+                        `paperPdfPath` TEXT NOT NULL,
+                        `memoPdfPath` TEXT DEFAULT NULL,
+                        `coverPath` TEXT DEFAULT NULL,
+                        `pageCount` INTEGER NOT NULL,
+                        `memoPageCount` INTEGER NOT NULL DEFAULT 0,
+                        `paperSizeBytes` INTEGER NOT NULL,
+                        `memoSizeBytes` INTEGER NOT NULL DEFAULT 0,
+                        `sha256Hash` TEXT NOT NULL DEFAULT '',
+                        `lastTimeTakenSeconds` INTEGER DEFAULT NULL,
+                        `lastAttemptAt` INTEGER DEFAULT NULL,
+                        `lastPage` INTEGER NOT NULL DEFAULT 0,
+                        `addedAt` INTEGER NOT NULL,
+                        `deletedAt` INTEGER DEFAULT NULL,
+                        FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_papers_subjectId` ON `papers` (`subjectId`)")
+            }
+        }
+
+        const val DATABASE_VERSION = 13
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
+                val appContext = context.applicationContext
+                DbSafetyManager.backupDatabaseBeforeMigrationIfNeeded(
+                    context = appContext,
+                    targetVersion = DATABASE_VERSION
+                )
                 val instance = Room.databaseBuilder(
-                    context.applicationContext,
+                    appContext,
                     AppDatabase::class.java,
                     "study_vault.db"
                 )
@@ -217,12 +325,38 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_3_4,
                         MIGRATION_4_5,
                         MIGRATION_5_6,
-                        MIGRATION_6_7
+                        MIGRATION_6_7,
+                        MIGRATION_7_8,
+                        MIGRATION_8_9,
+                        MIGRATION_9_10,
+                        MIGRATION_10_11,
+                        MIGRATION_11_12,
+                        MIGRATION_12_13
                     )
-                    .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance
                 instance
+            }
+        }
+
+        /**
+         * Opens the writable SQLite database so any pending Room migration executes now.
+         * If migration fails, keeps the original study_vault.db completely untouched on disk
+         * and records the error instead of wiping user data.
+         */
+        fun verifyMigrationSafe(context: Context): Result<Unit> {
+            return try {
+                val db = getInstance(context)
+                db.openHelper.writableDatabase
+                DbSafetyManager.clearMigrationError()
+                Result.success(Unit)
+            } catch (t: Throwable) {
+                closeAndResetInstance()
+                val detail = t.localizedMessage ?: t.javaClass.simpleName
+                DbSafetyManager.recordMigrationError(
+                    "Database update failed ($detail). Your existing data file was kept untouched."
+                )
+                Result.failure(t)
             }
         }
 

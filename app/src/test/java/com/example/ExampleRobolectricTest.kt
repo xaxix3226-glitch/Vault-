@@ -284,14 +284,18 @@ class ExampleRobolectricTest {
 
     @Test
     fun `test StudyVaultRepository insertQuestion stores both subjectId and topicId in single transaction`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = com.example.data.repository.StudyVaultRepository(database)
         val subjectId = repo.insertSubject("Biology", 0xFF0F766E)
         val topicId = repo.insertTopic(subjectId, "Genetics")
 
+        val qFile = java.io.File(context.cacheDir, "q_strand_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val aFile = java.io.File(context.cacheDir, "a_strand_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+
         val qId = repo.insertQuestion(
             topicId = topicId,
-            questionImagePath = "/vault/q_strand.webp",
-            answerImagePath = "/vault/a_strand.webp",
+            questionImagePath = qFile.absolutePath,
+            answerImagePath = aFile.absolutePath,
             label = "Q1",
             isFavourite = false,
             subjectId = null // auto-resolved inside transaction from topic
@@ -300,6 +304,16 @@ class ExampleRobolectricTest {
         assertNotNull(saved)
         assertEquals(subjectId, saved!!.subjectId)
         assertEquals(topicId, saved.topicId)
+
+        // Safe saving rejects missing file paths before writing DB row
+        val missingThrown = runCatching {
+            repo.insertQuestion(topicId, "/does/not/exist/q.webp", null, "Bad", subjectId = subjectId)
+        }.isFailure
+        assertEquals(true, missingThrown)
+
+        qFile.delete()
+        aFile.delete()
+        Unit
     }
 
     @Test
@@ -540,7 +554,16 @@ class ExampleRobolectricTest {
         rawDb.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7)
+            .addMigrations(
+                AppDatabase.MIGRATION_4_5,
+                AppDatabase.MIGRATION_5_6,
+                AppDatabase.MIGRATION_6_7,
+                AppDatabase.MIGRATION_7_8,
+                AppDatabase.MIGRATION_8_9,
+                AppDatabase.MIGRATION_9_10,
+                AppDatabase.MIGRATION_10_11,
+                AppDatabase.MIGRATION_11_12
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -663,14 +686,22 @@ class ExampleRobolectricTest {
         val q1 = repo.insertQuestion(tId, saved1.filePath, null, "Q1", subjectId = sId)
         val q2 = repo.insertQuestion(tId, saved2.filePath, null, "Q2", subjectId = sId)
 
-        // Deleting q1 must keep the file because q2 still references it
+        // Soft-deleting q1 and q2 moves them to Trash while keeping shared file safely on disk
         val q1Entity = database.questionDao().getQuestionByIdSync(q1)!!
         repo.deleteQuestion(q1Entity)
         assertEquals(true, java.io.File(saved1.filePath).exists())
 
-        // Deleting q2 removes the last reference, so the file IS deleted
         val q2Entity = database.questionDao().getQuestionByIdSync(q2)!!
         repo.deleteQuestion(q2Entity)
+        assertEquals(true, java.io.File(saved1.filePath).exists())
+        assertEquals(0, repo.getQuestionsForTopic(tId).first().size)
+
+        // Permanently deleting q1 still preserves file because q2 in Trash references it
+        repo.deleteQuestionForever(q1)
+        assertEquals(true, java.io.File(saved1.filePath).exists())
+
+        // Permanently deleting q2 removes the last reference, so the file IS deleted
+        repo.deleteQuestionForever(q2)
         assertEquals(false, java.io.File(saved1.filePath).exists())
 
         bmp1.recycle()
@@ -706,9 +737,14 @@ class ExampleRobolectricTest {
             QuestionEntity(subjectId = sId, topicId = tId, questionImagePath = bigPng.absolutePath, label = "Q1")
         )
 
-        val cleanedOrphans = com.example.data.util.StorageManager.cleanupOrphanedFiles(context, database)
-        assertEquals(1, cleanedOrphans)
+        val movedOrphans = com.example.data.util.StorageManager.quarantineUnlinkedFilesToRecovered(context, database)
+        assertEquals(1, movedOrphans)
         assertEquals(false, orphanFile.exists())
+        assertEquals(
+            true,
+            com.example.data.util.StorageManager.listRecoveredFiles(context).any { it.name.contains("orphan_leftover") }
+        )
+        com.example.data.util.StorageManager.deleteAllRecoveredFiles(context)
 
         val report = com.example.data.util.StorageManager.compressExistingQuestions(
             context = context,
@@ -884,9 +920,14 @@ class ExampleRobolectricTest {
         assertEquals(123456789L, physicsDocs[0].lastOpenedAt)
         assertEquals(null, physicsDocs[0].folderId)
 
-        // Deleting document deletes unreferenced internal PDF and cover files
-        repo.deleteNoteDocument(context, docId)
+        // Soft-deleting document moves it to Trash and preserves PDF + cover on disk
+        repo.deleteNoteDocument(docId)
         assertEquals(0, repo.getDocumentsForSubject(physicsId).first().size)
+        assertEquals(true, pdfFile.exists())
+        assertEquals(true, coverFile.exists())
+
+        // Permanently deleting from Trash deletes unreferenced internal PDF and cover files
+        repo.deleteNoteDocumentForever(context, docId)
         assertEquals(false, pdfFile.exists())
         assertEquals(false, coverFile.exists())
     }
@@ -922,12 +963,18 @@ class ExampleRobolectricTest {
         assertEquals(1, summary.subjectBreakdown[0].pdfCount)
         assertEquals(true, summary.subjectBreakdown[0].notesBytesUsed >= 4096L)
 
-        // Cleanup should remove orphan_cover.webp while preserving live_pdf and live_cover
-        val deleted = com.example.data.util.StorageManager.cleanupOrphanedFiles(context, db)
-        assertEquals(true, deleted >= 1)
+        // Quarantine moves orphan_cover.webp to recovered/ while preserving live_pdf and live_cover
+        val quarantined = com.example.data.util.StorageManager.quarantineUnlinkedFilesToRecovered(context, db)
+        assertEquals(true, quarantined >= 1)
         assertEquals(false, orphanCover.exists())
         assertEquals(true, livePdf.exists())
         assertEquals(true, liveCover.exists())
+        assertEquals(
+            true,
+            com.example.data.util.StorageManager.listRecoveredFiles(context).any { it.name.contains("orphan_cover") }
+        )
+        com.example.data.util.StorageManager.deleteAllRecoveredFiles(context)
+        Unit
     }
 
     @Test
@@ -1040,7 +1087,15 @@ class ExampleRobolectricTest {
         rawDb.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7)
+            .addMigrations(
+                AppDatabase.MIGRATION_5_6,
+                AppDatabase.MIGRATION_6_7,
+                AppDatabase.MIGRATION_7_8,
+                AppDatabase.MIGRATION_8_9,
+                AppDatabase.MIGRATION_9_10,
+                AppDatabase.MIGRATION_10_11,
+                AppDatabase.MIGRATION_11_12
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -1271,7 +1326,14 @@ class ExampleRobolectricTest {
         rawDb.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AppDatabase.MIGRATION_6_7)
+            .addMigrations(
+                AppDatabase.MIGRATION_6_7,
+                AppDatabase.MIGRATION_7_8,
+                AppDatabase.MIGRATION_8_9,
+                AppDatabase.MIGRATION_9_10,
+                AppDatabase.MIGRATION_10_11,
+                AppDatabase.MIGRATION_11_12
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -1299,18 +1361,23 @@ class ExampleRobolectricTest {
 
     @Test
     fun `test QuestionDao updateQuestionMarks and favourite projection include marks`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = com.example.data.repository.StudyVaultRepository(database)
         val sId = repo.insertSubject("Geography", 0xFF0F766E)
         val tId = repo.insertTopic(sId, "Atmosphere")
+        val qFile = java.io.File(context.cacheDir, "q_marks_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val aFile = java.io.File(context.cacheDir, "a_marks_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(4, 5, 6)) }
         val qId = repo.insertQuestion(
             topicId = tId,
-            questionImagePath = "/q.webp",
-            answerImagePath = "/a.webp",
+            questionImagePath = qFile.absolutePath,
+            answerImagePath = aFile.absolutePath,
             label = "Q1",
             isFavourite = true,
             marks = 18,
             subjectId = sId
         )
+        qFile.delete()
+        aFile.delete()
 
         val favsInitial = repo.getFavouriteQuestionsForSubject(sId).first()
         assertEquals(1, favsInitial.size)
@@ -1434,5 +1501,670 @@ class ExampleRobolectricTest {
 
         backupZip.delete()
         Unit
+    }
+
+    @Test
+    fun `test MIGRATION_7_8 adds attempt columns and question_attempts while preserving data`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = java.io.File(context.cacheDir, "migration_v7_test_${System.nanoTime()}.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `subjects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)"
+        )
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `topics` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL DEFAULT 4279203438, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_topics_subjectId` ON `topics` (`subjectId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `notes` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `title` TEXT NOT NULL, `body` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `attachmentsJson` TEXT NOT NULL DEFAULT '[]', FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_notes_subjectId` ON `notes` (`subjectId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `note_folders` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_folders_subjectId` ON `note_folders` (`subjectId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `note_documents` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `folderId` INTEGER, `displayName` TEXT NOT NULL, `filePath` TEXT NOT NULL, `coverPath` TEXT, `pageCount` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `sha256Hash` TEXT NOT NULL DEFAULT '', `addedAt` INTEGER NOT NULL, `lastOpenedAt` INTEGER NOT NULL DEFAULT 0, `lastPage` INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`folderId`) REFERENCES `note_folders`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_subjectId` ON `note_documents` (`subjectId`)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_folderId` ON `note_documents` (`folderId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `questions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `topicId` INTEGER NOT NULL, `questionImagePath` TEXT, `answerImagePath` TEXT, `isFavourite` INTEGER NOT NULL, `label` TEXT, `subjectId` INTEGER NOT NULL DEFAULT 0, `marks` INTEGER, FOREIGN KEY(`topicId`) REFERENCES `topics`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_questions_topicId` ON `questions` (`topicId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `quiz_results` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `score` INTEGER NOT NULL, `total` INTEGER NOT NULL, `takenAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_quiz_results_subjectId` ON `quiz_results` (`subjectId`)")
+
+        rawDb.execSQL("INSERT INTO subjects (id, name, color, createdAt) VALUES (1, 'Life Sciences', 4279203438, 100)")
+        rawDb.execSQL("INSERT INTO topics (id, subjectId, name, color) VALUES (10, 1, 'Topic 2', 4279203438)")
+        rawDb.execSQL("INSERT INTO questions (id, topicId, questionImagePath, answerImagePath, isFavourite, label, subjectId, marks) VALUES (88, 10, '/q.webp', '/a.webp', 1, 'Q1', 1, 32)")
+        rawDb.execSQL("INSERT INTO quiz_results (id, subjectId, score, total, takenAt) VALUES (3, 1, 7, 10, 9000)")
+        rawDb.version = 7
+        rawDb.close()
+
+        val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10, AppDatabase.MIGRATION_10_11, AppDatabase.MIGRATION_11_12)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val q = migratedDb.questionDao().getQuestionByIdSync(88L)
+            assertNotNull(q)
+            assertEquals("Q1", q?.label)
+            assertEquals(32, q?.marks)
+            assertEquals(null, q?.timeTakenSeconds)
+            assertEquals(null, q?.lastAttemptAt)
+
+            val savedQuiz = migratedDb.quizResultDao().getLatestQuizResultForSubject(1L).first()
+            assertNotNull(savedQuiz)
+            assertEquals(7, savedQuiz?.score)
+
+            val repo = com.example.data.repository.StudyVaultRepository(migratedDb)
+            repo.recordQuestionAttempt(
+                questionId = 88L,
+                timeTakenSeconds = 1270, // 21:10
+                targetSeconds = 2304,    // 38:24
+                marks = 32
+            )
+
+            val updatedQ = migratedDb.questionDao().getQuestionByIdSync(88L)
+            assertEquals(1270, updatedQ?.timeTakenSeconds)
+            assertNotNull(updatedQ?.lastAttemptAt)
+
+            val attempts = repo.getAttemptsForQuestion(88L).first()
+            assertEquals(1, attempts.size)
+            assertEquals(1270, attempts[0].timeTakenSeconds)
+            assertEquals(2304, attempts[0].targetSeconds)
+            assertEquals(32, attempts[0].marks)
+
+            val favs = repo.getFavouriteQuestionsForSubject(1L).first()
+            assertEquals(1, favs.size)
+            assertEquals(1270, favs[0].timeTakenSeconds)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun `test TimerSettings Done early, Overtime counting, completion summary formatting, and scroll memory`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Finishing early: 21:10 (1270s) of 38:24 (2304s) => 17:14 (1034s) to spare
+        val baseNow = 1_700_000_000_000L
+        val targetMs = 2304_000L
+        val elapsedSec = 1270
+        val remainingMs = targetMs - (elapsedSec * 1000L)
+        val runningState = com.example.data.util.PersistedQuestionTimer(
+            questionId = 99L,
+            marks = 32,
+            totalDurationMs = targetMs,
+            endEpochMs = baseNow + remainingMs,
+            status = com.example.data.util.QuestionTimerStatus.RUNNING
+        )
+        val earlySummary = com.example.data.util.TimerSettings.computeCompletionSummary(runningState, nowMs = baseNow)
+        assertEquals(1270, earlySummary.elapsedSeconds)
+        assertEquals(2304, earlySummary.targetSeconds)
+        assertEquals(1034, earlySummary.deltaSeconds)
+        assertEquals(false, earlySummary.isOvertime)
+        assertEquals("21:10", com.example.data.util.TimerSettings.formatSecondsMmSs(earlySummary.elapsedSeconds))
+        assertEquals("38:24", com.example.data.util.TimerSettings.formatSecondsMmSs(earlySummary.targetSeconds))
+        assertEquals("17:14", com.example.data.util.TimerSettings.formatSecondsMmSs(earlySummary.deltaSeconds))
+
+        // 2. Overtime counting: 3:20 (200s) over target 38:24 => 41:44 elapsed, over by 03:20
+        val overtimeState = com.example.data.util.PersistedQuestionTimer(
+            questionId = 99L,
+            marks = 32,
+            totalDurationMs = targetMs,
+            endEpochMs = baseNow - 200_000L,
+            status = com.example.data.util.QuestionTimerStatus.OVERTIME,
+            isOvertime = true
+        )
+        assertEquals(200_000L, com.example.data.util.TimerSettings.computeOvertimeMs(overtimeState, nowMs = baseNow))
+        assertEquals("03:20", com.example.data.util.TimerSettings.formatOvertimeMs(200_000L))
+        val overSummary = com.example.data.util.TimerSettings.computeCompletionSummary(overtimeState, nowMs = baseNow)
+        assertEquals(2304 + 200, overSummary.elapsedSeconds)
+        assertEquals(200, overSummary.deltaSeconds)
+        assertEquals(true, overSummary.isOvertime)
+
+        // 3. Scroll Y persistence per question
+        com.example.data.util.TimerSettings.setQuestionScrollY(context, 501L, 1420)
+        assertEquals(1420, com.example.data.util.TimerSettings.getQuestionScrollY(context, 501L))
+        assertEquals(0, com.example.data.util.TimerSettings.getQuestionScrollY(context, 9999L))
+    }
+
+    @Test
+    fun `test BackupManager zip export and import preserves QuestionEntity timeTakenSeconds and question_attempts`() = runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = com.example.data.local.AppDatabase.getInstance(context)
+        db.clearAllTables()
+
+        val repo = com.example.data.repository.StudyVaultRepository(db)
+        val subjId = repo.insertSubject("Biology", 0xFF0F766E)
+        val topicId = repo.insertTopic(subjId, "Genetics")
+        val qId = repo.insertQuestion(
+            topicId = topicId,
+            questionImagePath = null,
+            answerImagePath = null,
+            label = "Q5",
+            marks = 20,
+            subjectId = subjId
+        )
+        repo.recordQuestionAttempt(questionId = qId, timeTakenSeconds = 900, targetSeconds = 1440, marks = 20)
+
+        val backupZip = java.io.File(context.cacheDir, "test_attempts_backup_${System.nanoTime()}.zip")
+        val exportResult = com.example.data.util.BackupManager.exportBackup(context, android.net.Uri.fromFile(backupZip))
+        assertEquals(true, exportResult.isSuccess)
+
+        db.clearAllTables()
+
+        val importResult = com.example.data.util.BackupManager.importBackup(context, android.net.Uri.fromFile(backupZip))
+        assertEquals(true, importResult.isSuccess)
+
+        val restoredDb = com.example.data.local.AppDatabase.getInstance(context)
+        val restoredSubjects = restoredDb.subjectDao().getAllSubjectsSync()
+        assertEquals(1, restoredSubjects.size)
+        val restoredQuestions = restoredDb.questionDao().getQuestionsForSubject(restoredSubjects[0].id).first()
+        assertEquals(1, restoredQuestions.size)
+        assertEquals(900, restoredQuestions[0].timeTakenSeconds)
+        val restoredAttempts = restoredDb.questionAttemptDao().getAttemptsForQuestionSync(restoredQuestions[0].id)
+        assertEquals(1, restoredAttempts.size)
+        assertEquals(900, restoredAttempts[0].timeTakenSeconds)
+        assertEquals(1440, restoredAttempts[0].targetSeconds)
+
+        backupZip.delete()
+        Unit
+    }
+
+    @Test
+    fun `test MIGRATION_8_9 adds deletedAt columns and preserves existing rows`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = java.io.File(context.cacheDir, "migration_v8_test_${System.nanoTime()}.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `subjects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `topics` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL DEFAULT 4279203438, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_topics_subjectId` ON `topics` (`subjectId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `notes` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `title` TEXT NOT NULL, `body` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `attachmentsJson` TEXT NOT NULL DEFAULT '[]', FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_notes_subjectId` ON `notes` (`subjectId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `note_folders` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_folders_subjectId` ON `note_folders` (`subjectId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `note_documents` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `folderId` INTEGER, `displayName` TEXT NOT NULL, `filePath` TEXT NOT NULL, `coverPath` TEXT, `pageCount` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `sha256Hash` TEXT NOT NULL DEFAULT '', `addedAt` INTEGER NOT NULL, `lastOpenedAt` INTEGER NOT NULL DEFAULT 0, `lastPage` INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`folderId`) REFERENCES `note_folders`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_subjectId` ON `note_documents` (`subjectId`)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_folderId` ON `note_documents` (`folderId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `questions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `topicId` INTEGER NOT NULL, `questionImagePath` TEXT, `answerImagePath` TEXT, `isFavourite` INTEGER NOT NULL, `label` TEXT, `subjectId` INTEGER NOT NULL DEFAULT 0, `marks` INTEGER, `timeTakenSeconds` INTEGER, `lastAttemptAt` INTEGER, FOREIGN KEY(`topicId`) REFERENCES `topics`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_questions_topicId` ON `questions` (`topicId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `question_attempts` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `questionId` INTEGER NOT NULL, `timeTakenSeconds` INTEGER NOT NULL, `targetSeconds` INTEGER, `marks` INTEGER, `completedAt` INTEGER NOT NULL, FOREIGN KEY(`questionId`) REFERENCES `questions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_question_attempts_questionId` ON `question_attempts` (`questionId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `quiz_results` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `score` INTEGER NOT NULL, `total` INTEGER NOT NULL, `takenAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_quiz_results_subjectId` ON `quiz_results` (`subjectId`)")
+
+        rawDb.execSQL("INSERT INTO subjects (id, name, color, createdAt) VALUES (1, 'History', 4279203438, 100)")
+        rawDb.execSQL("INSERT INTO topics (id, subjectId, name, color) VALUES (10, 1, 'Cold War', 4279203438)")
+        rawDb.execSQL("INSERT INTO questions (id, topicId, questionImagePath, answerImagePath, isFavourite, label, subjectId, marks) VALUES (21, 10, '/q.webp', '/a.webp', 1, 'Q1', 1, 20)")
+        rawDb.execSQL("INSERT INTO notes (id, subjectId, title, body, updatedAt) VALUES (31, 1, 'Timeline', '1945-1991', 500)")
+        rawDb.execSQL("INSERT INTO note_folders (id, subjectId, name, createdAt) VALUES (41, 1, 'Readings', 600)")
+        rawDb.execSQL("INSERT INTO note_documents (id, subjectId, folderId, displayName, filePath, coverPath, pageCount, sizeBytes, sha256Hash, addedAt) VALUES (51, 1, 41, 'Doc.pdf', '/doc.pdf', null, 5, 100, 'h1', 700)")
+        rawDb.version = 8
+        rawDb.close()
+
+        val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10, AppDatabase.MIGRATION_10_11, AppDatabase.MIGRATION_11_12)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val s = migratedDb.subjectDao().getAllSubjects().first()
+            assertEquals(1, s.size)
+            assertEquals(null, s[0].deletedAt)
+            val t = migratedDb.topicDao().getTopicsForSubject(1L).first()
+            assertEquals(1, t.size)
+            assertEquals(null, t[0].deletedAt)
+            val q = migratedDb.questionDao().getQuestionByIdSync(21L)!!
+            assertEquals(null, q.deletedAt)
+            assertEquals(20, q.marks)
+            assertEquals(1, migratedDb.noteDao().getNotesForSubject(1L).first().size)
+            assertEquals(1, migratedDb.noteFolderDao().getFoldersForSubject(1L).first().size)
+            assertEquals(1, migratedDb.noteDocumentDao().getDocumentsForSubject(1L).first().size)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun `test DbSafetyManager backs up database before migration and keeps only last 3 bak copies`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val safetyDir = com.example.data.util.DbSafetyManager.getSafetyDir(context)
+        safetyDir.listFiles()?.forEach { it.delete() }
+
+        val tempDb = java.io.File(context.cacheDir, "safety_source_v8.db")
+        val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(tempDb, null)
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS sample (id INTEGER PRIMARY KEY)")
+        rawDb.version = 8
+        rawDb.close()
+
+        // Seed 3 older snapshots first with staggered timestamps
+        for (v in 4..6) {
+            val f = java.io.File(safetyDir, "db-before-v$v.bak").apply { writeBytes(ByteArray(128)) }
+            f.setLastModified(1_000L * v)
+        }
+
+        val createdBak = com.example.data.util.DbSafetyManager.backupDatabaseBeforeMigrationIfNeeded(
+            context = context,
+            targetVersion = 9,
+            dbFile = tempDb
+        )
+        assertNotNull(createdBak)
+        assertEquals("db-before-v8.bak", createdBak!!.name)
+        assertEquals(8, com.example.data.util.DbSafetyManager.readSqliteUserVersion(createdBak))
+
+        val remaining = com.example.data.util.DbSafetyManager.listDatabaseSafetyBackups(context)
+        assertEquals(3, remaining.size)
+        assertEquals(true, remaining.any { it.name == "db-before-v8.bak" })
+        assertEquals(false, remaining.any { it.name == "db-before-v4.bak" })
+
+        tempDb.delete()
+        safetyDir.listFiles()?.forEach { it.delete() }
+    }
+
+    @Test
+    fun `test Trash soft-delete, topic and subject cascades, restore, and permanent file cleanup`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.example.data.repository.StudyVaultRepository(database)
+        val vaultDir = com.example.data.util.StorageManager.getVaultDir(context)
+        val qFile = java.io.File(vaultDir, "trash_q_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val aFile = java.io.File(vaultDir, "trash_a_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+
+        val sId = repo.insertSubject("Economics", com.example.ui.theme.SubjectColorPalette[0])
+        val tId = repo.insertTopic(sId, "Macroeconomics")
+        val qId = repo.insertQuestion(
+            topicId = tId,
+            questionImagePath = qFile.absolutePath,
+            answerImagePath = aFile.absolutePath,
+            label = "Q1 GDP",
+            subjectId = sId
+        )
+
+        val topicImpact = repo.getTopicDeleteImpact(tId)
+        assertEquals(1, topicImpact.questionCount)
+        assertEquals(1, topicImpact.memoCount)
+
+        // Delete topic -> moves topic + question to Trash, keeps files on disk
+        repo.deleteTopicById(tId)
+        assertEquals(0, repo.getTopicsForSubject(sId).first().size)
+        assertEquals(0, repo.getQuestionsForTopic(tId).first().size)
+        assertEquals(true, qFile.exists())
+        assertEquals(true, aFile.exists())
+
+        // Quarantine scan MUST NOT quarantine files referenced by Trash items!
+        com.example.data.util.StorageManager.quarantineUnlinkedFilesToRecovered(context, database)
+        assertEquals(
+            false,
+            com.example.data.util.StorageManager.listRecoveredFiles(context).any { it.name.contains("trash_q_") }
+        )
+        assertEquals(true, qFile.exists())
+
+        // Restoring topic restores its questions too
+        repo.restoreTopic(tId)
+        assertEquals(1, repo.getTopicsForSubject(sId).first().size)
+        assertEquals(1, repo.getQuestionsForTopic(tId).first().size)
+
+        // Delete subject -> cascades to topic and question; emptyTrash deletes unreferenced files
+        val subjectObj = database.subjectDao().getSubjectByIdSync(sId)!!
+        val subjectImpact = repo.getSubjectDeleteImpact(sId)
+        assertEquals(1, subjectImpact.topicCount)
+        assertEquals(1, subjectImpact.questionCount)
+        assertEquals(1, subjectImpact.memoCount)
+
+        repo.deleteSubject(subjectObj)
+        assertEquals(0, repo.allSubjects.first().size)
+        assertEquals(true, qFile.exists())
+
+        repo.emptyTrash(context)
+        assertEquals(false, qFile.exists())
+        assertEquals(false, aFile.exists())
+        assertEquals(null, database.questionDao().getQuestionByIdSync(qId))
+        Unit
+    }
+
+    @Test
+    fun `test replaceQuestionCrop moves previous unreferenced file to recovered instead of deleting`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.example.data.repository.StudyVaultRepository(database)
+        val vaultDir = com.example.data.util.StorageManager.getVaultDir(context)
+        com.example.data.util.StorageManager.deleteAllRecoveredFiles(context)
+
+        val oldFile = java.io.File(vaultDir, "old_crop_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+        val newFile = java.io.File(vaultDir, "new_crop_${System.nanoTime()}.webp").apply { writeBytes(byteArrayOf(10, 11, 12)) }
+
+        val sId = repo.insertSubject("Biology", com.example.ui.theme.SubjectColorPalette[0])
+        val tId = repo.insertTopic(sId, "Enzymes")
+        val qId = repo.insertQuestion(tId, oldFile.absolutePath, null, "Q1", subjectId = sId)
+
+        repo.replaceQuestionCrop(context, qId, newFile.absolutePath)
+
+        val updated = database.questionDao().getQuestionByIdSync(qId)!!
+        assertEquals(newFile.absolutePath, updated.questionImagePath)
+        assertEquals(true, newFile.exists())
+        assertEquals(false, oldFile.exists())
+        assertEquals(
+            true,
+            com.example.data.util.StorageManager.listRecoveredFiles(context).any { it.name.contains("old_crop_") }
+        )
+
+        newFile.delete()
+        com.example.data.util.StorageManager.deleteAllRecoveredFiles(context)
+        Unit
+    }
+
+    @Test
+    fun `test BackupManager rejects invalid zip without touching DB and creates safety copy before valid restore`() = runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val safetyDir = com.example.data.util.DbSafetyManager.getSafetyDir(context)
+        safetyDir.listFiles { f -> f.name.startsWith("before_restore_") }?.forEach { it.delete() }
+
+        val db = com.example.data.local.AppDatabase.getInstance(context)
+        db.clearAllTables()
+        db.subjectDao().insertSubject(SubjectEntity(name = "Existing Safe Subject", color = 0xFF0F766E))
+
+        // Invalid zip missing database/study_vault.db must fail and leave existing data intact
+        val badZip = java.io.File(context.cacheDir, "bad_backup_${System.nanoTime()}.zip")
+        java.util.zip.ZipOutputStream(java.io.FileOutputStream(badZip)).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("random/hello.txt"))
+            zos.write("not a studyvault backup".toByteArray())
+            zos.closeEntry()
+        }
+
+        val inspectErr = com.example.data.util.BackupManager.inspectBackupArchive(context, android.net.Uri.fromFile(badZip))
+        assertEquals(true, inspectErr.isFailure)
+
+        val importErr = com.example.data.util.BackupManager.importBackup(context, android.net.Uri.fromFile(badZip))
+        assertEquals(true, importErr.isFailure)
+        assertEquals("Existing Safe Subject", db.subjectDao().getAllSubjectsSync().single().name)
+
+        // Valid backup restore must save a before_restore_*.zip safety copy
+        val goodZip = java.io.File(context.cacheDir, "good_backup_${System.nanoTime()}.zip")
+        assertEquals(true, com.example.data.util.BackupManager.exportBackup(context, android.net.Uri.fromFile(goodZip)).isSuccess)
+        assertEquals(true, com.example.data.util.BackupManager.inspectBackupArchive(context, android.net.Uri.fromFile(goodZip)).isSuccess)
+        assertEquals(true, com.example.data.util.BackupManager.importBackup(context, android.net.Uri.fromFile(goodZip)).isSuccess)
+
+        val safetyCopies = safetyDir.listFiles { f -> f.isFile && f.name.startsWith("before_restore_") && f.name.endsWith(".zip") }
+        assertNotNull(safetyCopies)
+        assertEquals(true, safetyCopies!!.isNotEmpty())
+
+        badZip.delete()
+        goodZip.delete()
+        safetyCopies.forEach { it.delete() }
+        Unit
+    }
+
+    @Test
+    fun `test BackupPreferences triggers auto-backup after 7 days or 10 questions and 14-day reminder`() {
+        val now = 2_000_000_000_000L
+        val eightDaysMs = 8L * 24L * 60L * 60L * 1000L
+        val fifteenDaysMs = 15L * 24L * 60L * 60L * 1000L
+
+        // Disabled auto-backup never due
+        val disabled = com.example.data.util.BackupPrefsState(
+            autoBackupEnabled = false,
+            folderUri = "content://tree/123",
+            lastBackupAt = now - eightDaysMs,
+            questionsAddedSinceBackup = 25
+        )
+        assertEquals(false, com.example.data.util.BackupPreferences.isAutoBackupDue(disabled, now))
+
+        // Due by 7 days elapsed
+        val dueByTime = disabled.copy(autoBackupEnabled = true, questionsAddedSinceBackup = 1)
+        assertEquals(true, com.example.data.util.BackupPreferences.isAutoBackupDue(dueByTime, now))
+
+        // Due by 10 questions added
+        val dueByQuestions = disabled.copy(
+            autoBackupEnabled = true,
+            lastBackupAt = now - 60_000L,
+            questionsAddedSinceBackup = 10
+        )
+        assertEquals(true, com.example.data.util.BackupPreferences.isAutoBackupDue(dueByQuestions, now))
+
+        // 14-day gentle reminder shows when no backup exists after 14 days of data
+        val noBackupOld = com.example.data.util.BackupPrefsState(
+            firstDataCreatedAt = now - fifteenDaysMs,
+            lastBackupAt = 0L
+        )
+        assertEquals(true, com.example.data.util.BackupPreferences.shouldShowFourteenDayReminder(noBackupOld, hasAnyData = true, now = now))
+
+        // Dismissed reminder stays hidden temporarily
+        val dismissedRecently = noBackupOld.copy(reminderDismissedAt = now - 1000L)
+        assertEquals(false, com.example.data.util.BackupPreferences.shouldShowFourteenDayReminder(dismissedRecently, hasAnyData = true, now = now))
+    }
+
+    @Test
+    fun `test MIGRATION_9_10 adds lastPractisedAt and questionHash while preserving rows`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = java.io.File(context.cacheDir, "migration_v9_test_${System.nanoTime()}.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `subjects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `deletedAt` INTEGER)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `topics` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL DEFAULT 4279203438, `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_topics_subjectId` ON `topics` (`subjectId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `notes` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `title` TEXT NOT NULL, `body` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `attachmentsJson` TEXT NOT NULL DEFAULT '[]', `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_notes_subjectId` ON `notes` (`subjectId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `note_folders` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_folders_subjectId` ON `note_folders` (`subjectId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `note_documents` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `folderId` INTEGER, `displayName` TEXT NOT NULL, `filePath` TEXT NOT NULL, `coverPath` TEXT, `pageCount` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `sha256Hash` TEXT NOT NULL DEFAULT '', `addedAt` INTEGER NOT NULL, `lastOpenedAt` INTEGER NOT NULL DEFAULT 0, `lastPage` INTEGER NOT NULL DEFAULT 0, `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`folderId`) REFERENCES `note_folders`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_subjectId` ON `note_documents` (`subjectId`)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_folderId` ON `note_documents` (`folderId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `questions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `topicId` INTEGER NOT NULL, `questionImagePath` TEXT, `answerImagePath` TEXT, `isFavourite` INTEGER NOT NULL, `label` TEXT, `subjectId` INTEGER NOT NULL DEFAULT 0, `marks` INTEGER, `timeTakenSeconds` INTEGER, `lastAttemptAt` INTEGER, `deletedAt` INTEGER, FOREIGN KEY(`topicId`) REFERENCES `topics`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_questions_topicId` ON `questions` (`topicId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `question_attempts` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `questionId` INTEGER NOT NULL, `timeTakenSeconds` INTEGER NOT NULL, `targetSeconds` INTEGER, `marks` INTEGER, `completedAt` INTEGER NOT NULL, FOREIGN KEY(`questionId`) REFERENCES `questions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_question_attempts_questionId` ON `question_attempts` (`questionId`)")
+        rawDb.execSQL("CREATE TABLE IF NOT EXISTS `quiz_results` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `score` INTEGER NOT NULL, `total` INTEGER NOT NULL, `takenAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_quiz_results_subjectId` ON `quiz_results` (`subjectId`)")
+
+        rawDb.execSQL("INSERT INTO subjects (id, name, color, createdAt) VALUES (1, 'Chemistry', 4279203438, 100)")
+        rawDb.execSQL("INSERT INTO topics (id, subjectId, name, color) VALUES (10, 1, 'Acids', 4279203438)")
+        rawDb.execSQL("INSERT INTO questions (id, topicId, questionImagePath, answerImagePath, isFavourite, label, subjectId, marks) VALUES (77, 10, '/q.webp', NULL, 0, 'Q3', 1, 15)")
+        rawDb.version = 9
+        rawDb.close()
+
+        val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(AppDatabase.MIGRATION_9_10, AppDatabase.MIGRATION_10_11, AppDatabase.MIGRATION_11_12)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val s = migratedDb.subjectDao().getSubjectByIdSync(1L)!!
+            assertEquals(null, s.lastPractisedAt)
+            val q = migratedDb.questionDao().getQuestionByIdSync(77L)!!
+            assertEquals("Q3", q.label)
+            assertEquals(null, q.questionHash)
+            assertEquals(null, q.answerImagePath)
+
+            val repo = com.example.data.repository.StudyVaultRepository(migratedDb)
+            repo.markQuestionPractised(1L)
+            assertNotNull(migratedDb.subjectDao().getSubjectByIdSync(1L)!!.lastPractisedAt)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun `test onboarding pref, lastOpenedQuestionId, and formatLastPractisedAgo`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.data.util.TimerSettings.setWelcomeOnboardingCompleted(context, false)
+        assertEquals(false, com.example.data.util.TimerSettings.hasCompletedWelcomeOnboarding(context))
+        com.example.data.util.TimerSettings.setWelcomeOnboardingCompleted(context, true)
+        assertEquals(true, com.example.data.util.TimerSettings.hasCompletedWelcomeOnboarding(context))
+
+        com.example.data.util.TimerSettings.setLastOpenedQuestionId(context, 42L)
+        assertEquals(42L, com.example.data.util.TimerSettings.getLastOpenedQuestionId(context))
+
+        val now = 1_700_000_000_000L
+        assertEquals(null, com.example.data.util.TimerSettings.formatLastPractisedAgo(null, now))
+        assertEquals("Last practised: Today", com.example.data.util.TimerSettings.formatLastPractisedAgo(now - 30_000L, now))
+        assertEquals("Last practised: 1 day ago", com.example.data.util.TimerSettings.formatLastPractisedAgo(now - 25L * 3600L * 1000L, now))
+        assertEquals("Last practised: 4 days ago", com.example.data.util.TimerSettings.formatLastPractisedAgo(now - 4L * 24L * 3600L * 1000L, now))
+    }
+
+    @Test
+    fun `test ImportSessionManager saves durable files, resumes, expires after 14 days, and discards cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.data.util.ImportSessionManager.discardSession(context)
+
+        val tempSource = java.io.File(context.cacheDir, "temp_paper_${System.nanoTime()}.pdf").apply {
+            writeBytes("%PDF-1.4 sample paper bytes".toByteArray())
+        }
+        val sessionId = "sess_${System.nanoTime()}"
+        val durablePaths = com.example.data.util.ImportSessionManager.copyFilesIntoSession(
+            context = context,
+            sessionId = sessionId,
+            sourcePaths = listOf(tempSource.absolutePath),
+            rolePrefix = "paper"
+        )
+        assertEquals(1, durablePaths.size)
+        val durableFile = java.io.File(durablePaths.first())
+        assertEquals(true, durableFile.exists())
+        // Deleting Android cache copy must NOT break the durable session copy
+        tempSource.delete()
+        assertEquals(true, durableFile.exists())
+
+        val now = 2_000_000_000_000L
+        com.example.data.util.ImportSessionManager.saveSession(
+            context = context,
+            session = com.example.data.util.SavedImportSession(
+                sessionId = sessionId,
+                subjectId = 3L,
+                topicId = 9L,
+                hasConfirmedDestination = true,
+                paperPaths = durablePaths,
+                paperIsPdf = true,
+                labelInput = "Q5",
+                selectedMarks = 24,
+                updatedAt = now
+            )
+        )
+
+        val resumed = com.example.data.util.ImportSessionManager.getActiveSession(context, nowMs = now + 60_000L)
+        assertNotNull(resumed)
+        assertEquals("Q5", resumed!!.labelInput)
+        assertEquals(24, resumed.selectedMarks)
+        assertEquals(durablePaths, resumed.paperPaths)
+
+        // Past 14 days -> expired and cleaned up automatically
+        val expiredNow = now + com.example.data.util.ImportSessionManager.SESSION_EXPIRY_MS + 1000L
+        assertEquals(null, com.example.data.util.ImportSessionManager.getActiveSession(context, nowMs = expiredNow))
+        assertEquals(false, durableFile.exists())
+    }
+
+    @Test
+    fun `test findDuplicateQuestionInTopic matches same hash in topic only`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.example.data.repository.StudyVaultRepository(database)
+        val vaultDir = com.example.data.util.StorageManager.getVaultDir(context)
+
+        val bmp = android.graphics.Bitmap.createBitmap(120, 120, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        val canvas = android.graphics.Canvas(bmp)
+        val paint = android.graphics.Paint().apply { color = android.graphics.Color.BLACK }
+        canvas.drawRect(20f, 20f, 100f, 100f, paint)
+        val qFile = java.io.File(vaultDir, "dup_test_${System.nanoTime()}.webp")
+        java.io.FileOutputStream(qFile).use { out ->
+            @Suppress("DEPRECATION")
+            bmp.compress(android.graphics.Bitmap.CompressFormat.WEBP, 85, out)
+        }
+        bmp.recycle()
+        val expectedHash = com.example.data.util.ImageProcessingUtils.computeFileSha256(qFile.absolutePath)!!
+
+        val sId = repo.insertSubject("Physics", 0xFF2563EB)
+        val t1 = repo.insertTopic(sId, "Waves")
+        val t2 = repo.insertTopic(sId, "Optics")
+        repo.insertQuestion(
+            topicId = t1,
+            questionImagePath = qFile.absolutePath,
+            answerImagePath = null,
+            label = "Q5 Wave Speed",
+            subjectId = sId
+        )
+
+        val dupInWaves = repo.findDuplicateQuestionInTopic(t1, expectedHash)
+        assertNotNull(dupInWaves)
+        assertEquals("Q5 Wave Speed", dupInWaves!!.label)
+
+        // Different topic inside same subject does NOT report a duplicate in Optics
+        assertEquals(null, repo.findDuplicateQuestionInTopic(t2, expectedHash))
+
+        qFile.delete()
+        Unit
+    }
+
+    @Test
+    fun `test trimSavedQuestion moves untrimmed original to Trash and undoQuestionTrim restores it`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.example.data.repository.StudyVaultRepository(database)
+        val vaultDir = com.example.data.util.StorageManager.getVaultDir(context)
+
+        val bmp = android.graphics.Bitmap.createBitmap(200, 400, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        val canvas = android.graphics.Canvas(bmp)
+        val paint = android.graphics.Paint().apply { color = android.graphics.Color.BLACK }
+        canvas.drawRect(20f, 80f, 180f, 320f, paint)
+        val originalFile = java.io.File(vaultDir, "trim_orig_${System.nanoTime()}.webp")
+        java.io.FileOutputStream(originalFile).use { out ->
+            @Suppress("DEPRECATION")
+            bmp.compress(android.graphics.Bitmap.CompressFormat.WEBP, 85, out)
+        }
+        bmp.recycle()
+
+        val sId = repo.insertSubject("Biology", 0xFF0F766E)
+        val tId = repo.insertTopic(sId, "Genetics")
+        val qId = repo.insertQuestion(
+            topicId = tId,
+            questionImagePath = originalFile.absolutePath,
+            answerImagePath = null,
+            label = "Q2 DNA",
+            subjectId = sId
+        )
+
+        val trimResult = repo.trimSavedQuestion(context, qId, topTrimFraction = 0.2f, bottomTrimFraction = 0.8f)
+        assertEquals(true, trimResult.isSuccess)
+        val undoState = trimResult.getOrThrow()
+
+        // Active question points to new trimmed file; untrimmed original moved to Trash
+        val activeAfterTrim = database.questionDao().getQuestionByIdSync(qId)!!
+        assertEquals(undoState.trimmedPath, activeAfterTrim.questionImagePath)
+        assertEquals(true, java.io.File(undoState.trimmedPath).exists())
+        assertEquals(true, originalFile.exists())
+
+        val trashRow = database.questionDao().getQuestionByIdIncludingTrashSync(undoState.backupTrashRowId)!!
+        assertNotNull(trashRow.deletedAt)
+        assertEquals(originalFile.absolutePath, trashRow.questionImagePath)
+
+        // Quarantine scan MUST keep the Trash original intact
+        com.example.data.util.StorageManager.quarantineUnlinkedFilesToRecovered(context, database)
+        assertEquals(true, originalFile.exists())
+
+        // Undo restores the original image path onto the active question without deleting files
+        val undoResult = repo.undoQuestionTrim(undoState)
+        assertEquals(true, undoResult.isSuccess)
+        val activeAfterUndo = database.questionDao().getQuestionByIdSync(qId)!!
+        assertEquals(originalFile.absolutePath, activeAfterUndo.questionImagePath)
+        assertEquals(true, originalFile.exists())
+
+        java.io.File(undoState.trimmedPath).delete()
+        originalFile.delete()
+        Unit
+    }
+
+    @Test
+    fun `test PageStitcher computePageRangeIndices builds forward and reverse inclusive ranges`() {
+        assertEquals(listOf(3, 4, 5, 6), com.example.data.util.PageStitcher.computePageRangeIndices(3, 6, 20))
+        assertEquals(listOf(2, 3, 4), com.example.data.util.PageStitcher.computePageRangeIndices(4, 2, 20))
+        assertEquals(listOf(0, 1, 2), com.example.data.util.PageStitcher.computePageRangeIndices(-5, 2, 10))
+        assertEquals(emptyList<Int>(), com.example.data.util.PageStitcher.computePageRangeIndices(0, 2, 0))
     }
 }

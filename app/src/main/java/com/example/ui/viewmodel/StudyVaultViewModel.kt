@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
@@ -15,21 +16,44 @@ import com.example.data.local.entity.NoteAttachment
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
+import com.example.data.local.entity.PaperEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
+import com.example.data.repository.QuestionTrimUndoState
 import com.example.data.repository.StudyVaultRepository
 import com.example.data.repository.StudyVaultStats
+import com.example.data.repository.SubjectDeleteImpact
 import com.example.data.repository.SubjectStudyMeta
+import com.example.data.repository.TopicDeleteImpact
+import com.example.data.repository.TopicPracticeStats
+import com.example.data.repository.TrashSubjectGroup
+import com.example.data.util.AppThemeMode
+import com.example.data.util.AppearanceSettings
+import com.example.data.util.BackupManager
+import com.example.data.util.BackupPreferences
+import com.example.data.util.BackupPrefsState
+import com.example.data.util.BackupRestoreMode
 import com.example.data.util.CompressionQuality
+import com.example.data.util.DeviceCapabilityUtils
 import com.example.data.util.ImageStorageManager
+import com.example.data.util.ImportSessionManager
+import com.example.data.util.InsufficientStorageException
+import com.example.data.util.LowMemoryProfile
+import com.example.data.util.LowStorageCheckResult
 import com.example.data.util.NoteAttachmentManager
+import com.example.data.util.PaperDisplayMode
+import com.example.data.util.PdfExportOptions
+import com.example.data.util.PdfExportPlanSummary
+import com.example.data.util.QuestionShareManager
 import com.example.data.util.RecompressionReport
+import com.example.data.util.SavedImportSession
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSettings
 import com.example.data.util.StorageSummary
 import com.example.data.util.TimerPreferences
 import com.example.data.util.TimerSettings
+import com.example.data.util.TopicExportBundle
 import com.example.ui.navigation.StudyVaultScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -37,11 +61,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
 
 data class CompressionUiState(
     val isRunning: Boolean = false,
@@ -66,15 +94,63 @@ data class PdfImportUiState(
     val lastImportedCount: Int = 0
 )
 
+data class ContinueStudyInfo(
+    val question: QuestionEntity,
+    val subjectId: Long,
+    val subjectName: String,
+    val subjectColor: Long,
+    val topicName: String,
+    val scrollY: Int
+)
+
 class StudyVaultViewModel(
     private val app: Application,
     private val repository: StudyVaultRepository,
     private val savedStateHandle: SavedStateHandle = SavedStateHandle()
 ) : AndroidViewModel(app) {
 
+    // ---------------- First-Launch Onboarding, Interrupted Import & Continue Study ----------------
+    private val _welcomeCompleted = MutableStateFlow(TimerSettings.hasCompletedWelcomeOnboarding(app))
+    val welcomeCompleted: StateFlow<Boolean> = _welcomeCompleted.asStateFlow()
+
+    private val _activeImportSession = MutableStateFlow(ImportSessionManager.getActiveSession(app))
+    val activeImportSession: StateFlow<SavedImportSession?> = _activeImportSession.asStateFlow()
+
+    private val _lastOpenedQuestionId = MutableStateFlow(TimerSettings.getLastOpenedQuestionId(app))
+
+    fun completeWelcomeOnboarding() {
+        TimerSettings.setWelcomeOnboardingCompleted(app, true)
+        _welcomeCompleted.value = true
+    }
+
+    fun refreshActiveImportSession() {
+        _activeImportSession.value = ImportSessionManager.getActiveSession(app)
+    }
+
+    fun discardActiveImportSession() {
+        viewModelScope.launch(Dispatchers.IO) {
+            ImportSessionManager.discardSession(app)
+            _activeImportSession.value = null
+        }
+    }
+
+    // ---------------- Backup & Data Safety State ----------------
+    private val _backupPrefs = MutableStateFlow(BackupPreferences.getState(app))
+    val backupPrefs: StateFlow<BackupPrefsState> = _backupPrefs.asStateFlow()
+
+    private val _hasAnyData = MutableStateFlow(false)
+    val hasAnyData: StateFlow<Boolean> = _hasAnyData.asStateFlow()
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
             repository.runStartupCleanup(app)
+            _activeImportSession.value = ImportSessionManager.getActiveSession(app)
+            val hasData = repository.hasAnyDataIncludingTrash()
+            _hasAnyData.value = hasData
+            _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, hasData)
+            if (BackupPreferences.isAutoBackupDue(_backupPrefs.value)) {
+                runAutoBackupInternal()
+            }
         }
     }
 
@@ -100,6 +176,25 @@ class StudyVaultViewModel(
         return false
     }
 
+    // ---------------- Appearance & Device Profile ----------------
+    val lowMemoryProfile: LowMemoryProfile = DeviceCapabilityUtils.getProfile(app)
+
+    private val _appThemeMode = MutableStateFlow(AppearanceSettings.getAppThemeMode(app))
+    val appThemeMode: StateFlow<AppThemeMode> = _appThemeMode.asStateFlow()
+
+    private val _paperDisplayMode = MutableStateFlow(AppearanceSettings.getPaperDisplayMode(app))
+    val paperDisplayMode: StateFlow<PaperDisplayMode> = _paperDisplayMode.asStateFlow()
+
+    fun setAppThemeMode(mode: AppThemeMode) {
+        AppearanceSettings.setAppThemeMode(app, mode)
+        _appThemeMode.value = mode
+    }
+
+    fun setPaperDisplayMode(mode: PaperDisplayMode) {
+        AppearanceSettings.setPaperDisplayMode(app, mode)
+        _paperDisplayMode.value = mode
+    }
+
     // ---------------- Stats & Subjects ----------------
     val stats: StateFlow<StudyVaultStats> = repository.liveStats
         .stateIn(
@@ -113,6 +208,74 @@ class StudyVaultViewModel(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = emptyList()
+        )
+
+    val archivedSubjects: StateFlow<List<SubjectEntity>> = repository.archivedSubjects
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    val archivedSubjectCount: StateFlow<Int> = repository.archivedSubjectCount
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = 0
+        )
+
+    val continueStudyItem: StateFlow<ContinueStudyInfo?> = combine(
+        _lastOpenedQuestionId,
+        repository.allActiveQuestions,
+        repository.allSubjects,
+        repository.allActiveTopics
+    ) { lastId, allQuestions, allSubjects, allTopics ->
+        if (lastId <= 0L) return@combine null
+        val question = allQuestions.firstOrNull { it.id == lastId } ?: return@combine null
+        val topic = allTopics.firstOrNull { it.id == question.topicId } ?: return@combine null
+        val subject = allSubjects.firstOrNull {
+            it.id == (if (question.subjectId != 0L) question.subjectId else topic.subjectId)
+        } ?: return@combine null
+        ContinueStudyInfo(
+            question = question,
+            subjectId = subject.id,
+            subjectName = subject.name,
+            subjectColor = subject.color,
+            topicName = topic.name,
+            scrollY = TimerSettings.getQuestionScrollY(app, question.id)
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = null
+    )
+
+    fun markQuestionOpened(question: QuestionEntity) {
+        if (question.id <= 0L) return
+        _lastOpenedQuestionId.value = question.id
+        TimerSettings.setLastOpenedQuestionId(app, question.id)
+        val subjectId = if (question.subjectId > 0L) question.subjectId else (_selectedSubjectId.value ?: 0L)
+        if (subjectId > 0L) {
+            viewModelScope.launch {
+                repository.markQuestionPractised(subjectId)
+            }
+        }
+    }
+
+    // ---------------- Trash State ----------------
+    val trashGroups: StateFlow<List<TrashSubjectGroup>> = repository.getTrashGroupedBySubject()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    val trashItemCount: StateFlow<Int> = trashGroups
+        .map { groups -> groups.sumOf { it.entries.size } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = 0
         )
 
     // Current subject details for subject screens
@@ -152,6 +315,17 @@ class StudyVaultViewModel(
     private val _compressionUiState = MutableStateFlow(CompressionUiState())
     val compressionUiState: StateFlow<CompressionUiState> = _compressionUiState.asStateFlow()
 
+    private val _lowStorageWarning = MutableStateFlow<LowStorageCheckResult?>(null)
+    val lowStorageWarning: StateFlow<LowStorageCheckResult?> = _lowStorageWarning.asStateFlow()
+
+    fun dismissLowStorageWarning() {
+        _lowStorageWarning.value = null
+    }
+
+    fun reportLowStorageWarning(check: LowStorageCheckResult) {
+        _lowStorageWarning.value = check
+    }
+
     fun refreshStorageStats() {
         viewModelScope.launch {
             _storageSummary.value = repository.getStorageSummary(app)
@@ -161,6 +335,45 @@ class StudyVaultViewModel(
     fun setCompressionQuality(quality: CompressionQuality) {
         StorageSettings.setQuality(app, quality)
         _compressionQuality.value = quality
+    }
+
+    fun deleteRecoveredFile(path: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                StorageManager.deleteRecoveredFile(path)
+            }
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteAllRecoveredFiles(onDone: (Int) -> Unit = {}) {
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                StorageManager.deleteAllRecoveredFiles(app)
+            }
+            refreshStorageStats()
+            onDone(count)
+        }
+    }
+
+    fun exportRecoveredFile(sourcePath: String, destinationUri: Uri, onResult: (Result<Unit>) -> Unit) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val src = File(sourcePath)
+                    if (!src.exists()) throw IllegalStateException("File no longer exists")
+                    val out = app.contentResolver.openOutputStream(destinationUri)
+                        ?: throw IllegalStateException("Could not open export destination")
+                    out.use { output ->
+                        FileInputStream(src).use { input ->
+                            input.copyTo(output)
+                        }
+                    }
+                    Unit
+                }
+            }
+            onResult(result)
+        }
     }
 
     // ---------------- Timer Settings & Question Marks Memory ----------------
@@ -194,6 +407,13 @@ class StudyVaultViewModel(
         if (_compressionUiState.value.isRunning) return
         val quality = _compressionQuality.value
         viewModelScope.launch {
+            val spaceCheck = withContext(Dispatchers.IO) {
+                repository.checkCompressionFreeSpace(app)
+            }
+            if (!spaceCheck.hasEnoughSpace) {
+                _lowStorageWarning.value = spaceCheck
+                return@launch
+            }
             _compressionUiState.value = CompressionUiState(isRunning = true, processed = 0, total = 0)
             val report = repository.compressExistingQuestions(app, quality) { processed, total ->
                 _compressionUiState.value = CompressionUiState(
@@ -225,7 +445,7 @@ class StudyVaultViewModel(
     fun removeStoredPdfFromStorageSettings(documentId: Long, onRemoved: () -> Unit = {}) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                repository.deleteNoteDocument(app, documentId)
+                repository.deleteNoteDocument(documentId)
             }
             refreshStorageStats()
             onRemoved()
@@ -237,6 +457,8 @@ class StudyVaultViewModel(
         if (name.isBlank()) return
         viewModelScope.launch {
             repository.insertSubject(name, color)
+            _hasAnyData.value = true
+            _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
         }
     }
 
@@ -246,6 +468,9 @@ class StudyVaultViewModel(
             repository.updateSubject(id, name, color)
         }
     }
+
+    suspend fun getSubjectDeleteImpact(subjectId: Long): SubjectDeleteImpact =
+        withContext(Dispatchers.IO) { repository.getSubjectDeleteImpact(subjectId) }
 
     fun deleteSubject(subject: SubjectEntity) {
         viewModelScope.launch {
@@ -257,14 +482,48 @@ class StudyVaultViewModel(
         }
     }
 
+    fun archiveSubject(subjectId: Long) {
+        viewModelScope.launch {
+            repository.setSubjectArchived(subjectId, true)
+            val currentScreen = _backstack.value.lastOrNull()
+            if (currentScreen is StudyVaultScreen.SubjectHome && currentScreen.subjectId == subjectId) {
+                navigateBack()
+            }
+        }
+    }
+
+    fun unarchiveSubject(subjectId: Long) {
+        viewModelScope.launch {
+            repository.setSubjectArchived(subjectId, false)
+        }
+    }
+
+    fun reorderSubjects(orderedIds: List<Long>) {
+        viewModelScope.launch {
+            repository.reorderSubjects(orderedIds)
+        }
+    }
+
     // ---------------- Topic Actions ----------------
     fun getTopicsForSubject(subjectId: Long): Flow<List<TopicEntity>> =
         repository.getTopicsForSubject(subjectId)
 
-    fun addTopic(subjectId: Long, name: String, color: Long? = null) {
+    fun reorderTopics(orderedIds: List<Long>) {
+        viewModelScope.launch {
+            repository.reorderTopics(orderedIds)
+        }
+    }
+
+    fun getTopicPracticeStatsForSubject(subjectId: Long): Flow<Map<Long, TopicPracticeStats>> =
+        repository.getTopicPracticeStatsForSubject(subjectId)
+
+    fun addTopic(subjectId: Long, name: String, color: Long? = null, onAdded: (Long) -> Unit = {}) {
         if (name.isBlank()) return
         viewModelScope.launch {
-            repository.insertTopic(subjectId, name, color)
+            val id = repository.insertTopic(subjectId, name, color)
+            _hasAnyData.value = true
+            _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
+            onAdded(id)
         }
     }
 
@@ -275,9 +534,228 @@ class StudyVaultViewModel(
         }
     }
 
+    suspend fun getTopicDeleteImpact(topicId: Long): TopicDeleteImpact =
+        withContext(Dispatchers.IO) { repository.getTopicDeleteImpact(topicId) }
+
     fun deleteTopic(id: Long) {
         viewModelScope.launch {
             repository.deleteTopicById(id)
+        }
+    }
+
+    // ---------------- Bulk Topic Question Actions ----------------
+    fun moveQuestionsToTopic(questionIds: List<Long>, targetTopicId: Long) {
+        if (questionIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.moveQuestionsToTopic(questionIds, targetTopicId)
+        }
+    }
+
+    fun setQuestionsFavourite(questionIds: List<Long>, isFavourite: Boolean) {
+        if (questionIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.setQuestionsFavourite(questionIds, isFavourite)
+        }
+    }
+
+    fun setQuestionsRevisit(questionIds: List<Long>, isRevisit: Boolean) {
+        if (questionIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.setQuestionsRevisit(questionIds, isRevisit)
+        }
+    }
+
+    fun deleteQuestions(questionIds: List<Long>) {
+        if (questionIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.deleteQuestionsByIds(questionIds)
+        }
+    }
+
+    fun reorderQuestionsInTopic(orderedIds: List<Long>) {
+        viewModelScope.launch {
+            repository.reorderQuestionsInTopic(orderedIds)
+        }
+    }
+
+    fun exportQuestionsToPdfUri(
+        questions: List<QuestionEntity>,
+        destinationUri: Uri,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                QuestionShareManager.writeQuestionsPdfToUri(app, questions, destinationUri)
+            }
+            onResult(res)
+        }
+    }
+
+    fun exportTopicsToPdfUri(
+        subjectName: String,
+        topicIdsInOrder: List<Long>,
+        allTopics: List<TopicEntity>,
+        options: PdfExportOptions,
+        destinationUri: Uri,
+        onResult: (Result<PdfExportPlanSummary>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val bundles = topicIdsInOrder.mapNotNull { tid ->
+                    val topic = allTopics.firstOrNull { it.id == tid } ?: return@mapNotNull null
+                    val qs = repository.getQuestionsForTopicSync(tid)
+                    TopicExportBundle(topic = topic, questionsInOrder = qs)
+                }
+                QuestionShareManager.writeTopicsExportPdfToUri(
+                    context = app,
+                    subjectName = subjectName,
+                    bundles = bundles,
+                    options = options,
+                    destinationUri = destinationUri
+                )
+            }
+            res.onFailure { err ->
+                if (err is InsufficientStorageException) {
+                    _lowStorageWarning.value = err.checkResult
+                }
+            }
+            onResult(res)
+        }
+    }
+
+    fun exportFullPapersToPdfUri(
+        papersInOrder: List<PaperEntity>,
+        options: PdfExportOptions,
+        destinationUri: Uri,
+        onResult: (Result<Int>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                QuestionShareManager.writeFullPapersPdfToUri(
+                    context = app,
+                    papersInOrder = papersInOrder,
+                    options = options,
+                    destinationUri = destinationUri
+                )
+            }
+            res.onFailure { err ->
+                if (err is InsufficientStorageException) {
+                    _lowStorageWarning.value = err.checkResult
+                }
+            }
+            onResult(res)
+        }
+    }
+
+    // ---------------- Full Papers Actions ----------------
+    fun getPapersForSubject(subjectId: Long): Flow<List<PaperEntity>> =
+        repository.getPapersForSubject(subjectId)
+
+    fun getPaperById(paperId: Long): Flow<PaperEntity?> =
+        repository.getPaperById(paperId)
+
+    fun recordPaperAttempt(paperId: Long, timeTakenSeconds: Int) {
+        viewModelScope.launch {
+            repository.recordPaperAttempt(paperId, timeTakenSeconds)
+        }
+    }
+
+    fun updatePaperLastPage(paperId: Long, lastPage: Int) {
+        viewModelScope.launch {
+            repository.updatePaperLastPage(paperId, lastPage)
+        }
+    }
+
+    fun deletePaper(paperId: Long) {
+        viewModelScope.launch {
+            repository.deletePaper(paperId)
+        }
+    }
+
+    fun importFullPaper(
+        subjectId: Long,
+        paperUri: Uri,
+        memoUri: Uri?,
+        name: String,
+        paperYear: Int?,
+        paperType: String?,
+        totalMarks: Int,
+        compressPdf: Boolean,
+        onProgress: (String) -> Unit = {},
+        onResult: (Result<Long>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val uris = listOfNotNull(paperUri, memoUri)
+            val spaceCheck = withContext(Dispatchers.IO) {
+                val est = StorageManager.estimateUriSizeBytes(app, uris)
+                StorageManager.checkFreeSpace(app, est)
+            }
+            if (!spaceCheck.hasEnoughSpace) {
+                _lowStorageWarning.value = spaceCheck
+                onResult(Result.failure(InsufficientStorageException(spaceCheck)))
+                return@launch
+            }
+
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val papersDir = StorageManager.getPapersDir(app)
+                    val coversDir = StorageManager.getPaperCoversDir(app)
+                    onProgress("Copying paper PDF...")
+                    val paperPrep = when (
+                        val p = NoteAttachmentManager.preparePdfDocumentImport(app, paperUri, papersDir, coversDir)
+                    ) {
+                        is NoteAttachmentManager.PdfImportPreparation.Ready -> p.item
+                        is NoteAttachmentManager.PdfImportPreparation.Error -> throw IllegalStateException(p.message)
+                    }
+
+                    val memoPrep = if (memoUri != null) {
+                        onProgress("Copying memo PDF...")
+                        when (val m = NoteAttachmentManager.preparePdfDocumentImport(app, memoUri, papersDir, coversDir)) {
+                            is NoteAttachmentManager.PdfImportPreparation.Ready -> m.item
+                            is NoteAttachmentManager.PdfImportPreparation.Error -> {
+                                NoteAttachmentManager.deleteAttachmentFile(paperPrep.filePath)
+                                NoteAttachmentManager.deleteAttachmentFile(paperPrep.coverPath)
+                                throw IllegalStateException(m.message)
+                            }
+                        }
+                    } else null
+
+                    val cleanName = name.trim().ifBlank {
+                        paperPrep.displayName.removeSuffix(".pdf")
+                    }
+                    val entity = PaperEntity(
+                        subjectId = subjectId,
+                        name = cleanName,
+                        paperYear = paperYear?.takeIf { it in 1980..2100 },
+                        paperType = paperType?.trim()?.ifBlank { null },
+                        totalMarks = totalMarks.coerceIn(1, 500),
+                        paperPdfPath = paperPrep.filePath,
+                        memoPdfPath = memoPrep?.filePath,
+                        coverPath = paperPrep.coverPath,
+                        pageCount = paperPrep.pageCount,
+                        memoPageCount = memoPrep?.pageCount ?: 0,
+                        paperSizeBytes = paperPrep.sizeBytes,
+                        memoSizeBytes = memoPrep?.sizeBytes ?: 0L,
+                        sha256Hash = paperPrep.sha256Hash
+                    )
+                    val paperId = repository.insertPaper(entity)
+
+                    if (compressPdf) {
+                        onProgress("Compressing paper PDF...")
+                        repository.compressPaperPdf(app, paperId) { done, total ->
+                            onProgress("Compressing page $done of $total...")
+                        }
+                    }
+                    paperId
+                }
+            }
+
+            result.onSuccess {
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
+                refreshStorageStats()
+            }
+            onResult(result)
         }
     }
 
@@ -294,6 +772,8 @@ class StudyVaultViewModel(
                 body = body,
                 attachmentsJson = NoteAttachment.listToJsonString(attachments)
             )
+            _hasAnyData.value = true
+            _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
         }
     }
 
@@ -306,6 +786,7 @@ class StudyVaultViewModel(
     ) {
         viewModelScope.launch {
             repository.updateNote(
+                context = app,
                 id = id,
                 subjectId = subjectId,
                 title = if (title.isBlank()) attachments?.firstOrNull()?.displayName?.removeSuffix(".pdf") ?: "Untitled Note" else title,
@@ -370,6 +851,14 @@ class StudyVaultViewModel(
     ) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
+            val spaceCheck = withContext(Dispatchers.IO) {
+                val estimatedBytes = StorageManager.estimateUriSizeBytes(app, uris)
+                StorageManager.checkFreeSpace(app, estimatedBytes)
+            }
+            if (!spaceCheck.hasEnoughSpace) {
+                _lowStorageWarning.value = spaceCheck
+                return@launch
+            }
             _pdfImportUiState.value = PdfImportUiState(
                 isImporting = true,
                 processed = 0,
@@ -426,6 +915,11 @@ class StudyVaultViewModel(
                 _pdfImportUiState.value = _pdfImportUiState.value.copy(
                     processed = idx + 1
                 )
+            }
+
+            if (addedCount > 0) {
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
             }
 
             _pdfImportUiState.value = PdfImportUiState(
@@ -492,7 +986,7 @@ class StudyVaultViewModel(
     fun deleteNoteDocument(documentId: Long) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                repository.deleteNoteDocument(app, documentId)
+                repository.deleteNoteDocument(documentId)
             }
         }
     }
@@ -554,6 +1048,9 @@ class StudyVaultViewModel(
                 label = label,
                 isFavourite = false
             )
+            _hasAnyData.value = true
+            _backupPrefs.value = BackupPreferences.recordQuestionAdded(app)
+            checkAndRunAutoBackupInBackground()
             onComplete(questionId)
         }
     }
@@ -573,6 +1070,67 @@ class StudyVaultViewModel(
         }
     }
 
+    fun updateQuestionLabelAndMarks(id: Long, label: String?, marks: Int?) {
+        viewModelScope.launch {
+            repository.updateQuestionLabelAndMarks(id, label, marks)
+            if (marks != null) {
+                _timerPreferences.value = TimerSettings.setLastSuggestedMarks(app, marks)
+            }
+        }
+    }
+
+    fun updateQuestionDetails(
+        id: Long,
+        label: String?,
+        marks: Int?,
+        paperYear: Int?,
+        paperType: String?
+    ) {
+        viewModelScope.launch {
+            repository.updateQuestionDetails(id, label, marks, paperYear, paperType)
+            if (marks != null) {
+                _timerPreferences.value = TimerSettings.setLastSuggestedMarks(app, marks)
+            }
+        }
+    }
+
+    fun trimSavedQuestion(
+        questionId: Long,
+        topFraction: Float,
+        bottomFraction: Float,
+        onResult: (Result<QuestionTrimUndoState>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                repository.trimSavedQuestion(app, questionId, topFraction, bottomFraction)
+            }
+            onResult(res)
+        }
+    }
+
+    fun undoQuestionTrim(
+        undoState: QuestionTrimUndoState,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                repository.undoQuestionTrim(undoState)
+            }
+            onResult(res)
+        }
+    }
+
+    fun recordQuestionAttempt(
+        questionId: Long,
+        timeTakenSeconds: Int,
+        targetSeconds: Int?,
+        marks: Int?
+    ) {
+        viewModelScope.launch {
+            repository.recordQuestionAttempt(questionId, timeTakenSeconds, targetSeconds, marks)
+        }
+    }
+
     fun moveQuestionToTopic(id: Long, newTopicId: Long) {
         viewModelScope.launch {
             repository.moveQuestionToTopic(id, newTopicId)
@@ -585,11 +1143,104 @@ class StudyVaultViewModel(
         }
     }
 
+    fun toggleQuestionRevisit(id: Long, currentRevisit: Boolean) {
+        viewModelScope.launch {
+            repository.setQuestionRevisit(id, !currentRevisit)
+        }
+    }
+
+    fun markQuestionAnswerRevealed(question: QuestionEntity) {
+        if (question.id <= 0L) return
+        val resolvedSubjectId = if (question.subjectId > 0L) {
+            question.subjectId
+        } else {
+            _selectedSubjectId.value ?: 0L
+        }
+        viewModelScope.launch {
+            repository.markQuestionAnswerRevealed(question.id, resolvedSubjectId)
+        }
+    }
+
     fun deleteQuestion(question: QuestionEntity) {
         viewModelScope.launch {
             repository.deleteQuestion(question)
         }
     }
+
+    suspend fun openQuestionFromNotification(questionId: Long) {
+        if (questionId <= 0L) return
+        val q = withContext(Dispatchers.IO) { repository.getQuestionByIdSync(questionId) } ?: return
+        val topic = withContext(Dispatchers.IO) { repository.getTopicByIdSync(q.topicId) }
+        val resolvedSubjectId = if (q.subjectId > 0L) q.subjectId else (topic?.subjectId ?: 0L)
+        if (resolvedSubjectId <= 0L) return
+        val topicQuestions = withContext(Dispatchers.IO) {
+            repository.getQuestionsForTopicSync(q.topicId)
+        }
+        val questionIds = topicQuestions.map { it.id }.ifEmpty { listOf(q.id) }
+        val initialIdx = questionIds.indexOf(q.id).coerceAtLeast(0)
+        setSelectedSubjectId(resolvedSubjectId)
+        navigateTo(
+            StudyVaultScreen.QuestionViewer(
+                title = topic?.name ?: (q.label ?: "Question"),
+                subjectId = resolvedSubjectId,
+                topicId = q.topicId,
+                tappedQuestionId = q.id,
+                questionIds = questionIds,
+                initialIndex = initialIdx
+            )
+        )
+    }
+
+    /**
+     * Inserts the question row inside a DB transaction and returns Result<Long>.
+     * Files are already written & synced before calling this; if the DB fails, files stay intact on disk.
+     */
+    suspend fun saveCroppedQuestionSafe(
+        topicId: Long,
+        questionImagePath: String,
+        answerImagePath: String?,
+        label: String?,
+        subjectId: Long? = null,
+        marks: Int? = null,
+        paperYear: Int? = null,
+        paperType: String? = null
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val qId = repository.insertQuestion(
+                topicId = topicId,
+                questionImagePath = questionImagePath,
+                answerImagePath = answerImagePath,
+                label = label,
+                isFavourite = false,
+                subjectId = subjectId,
+                marks = marks,
+                paperYear = paperYear,
+                paperType = paperType
+            )
+            withContext(Dispatchers.Main) {
+                if (marks != null) {
+                    _timerPreferences.value = TimerSettings.setLastSuggestedMarks(app, marks)
+                }
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.recordQuestionAdded(app)
+            }
+            if (BackupPreferences.isAutoBackupDue(_backupPrefs.value)) {
+                runAutoBackupInternal()
+            }
+            qId
+        }
+    }
+
+    suspend fun replaceCropSafe(id: Long, newImagePath: String, isAnswer: Boolean): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (isAnswer) {
+                    repository.replaceAnswerCrop(app, id, newImagePath)
+                } else {
+                    repository.replaceQuestionCrop(app, id, newImagePath)
+                }
+            }
+        }
 
     fun saveCroppedQuestion(
         topicId: Long,
@@ -598,39 +1249,128 @@ class StudyVaultViewModel(
         label: String?,
         subjectId: Long? = null,
         marks: Int? = null,
+        paperYear: Int? = null,
+        paperType: String? = null,
         onSaved: (Long) -> Unit = {}
     ) {
         viewModelScope.launch {
-            val qId = repository.insertQuestion(
+            saveCroppedQuestionSafe(
                 topicId = topicId,
                 questionImagePath = questionImagePath,
                 answerImagePath = answerImagePath,
                 label = label,
-                isFavourite = false,
                 subjectId = subjectId,
-                marks = marks
-            )
-            if (marks != null) {
-                _timerPreferences.value = TimerSettings.setLastSuggestedMarks(app, marks)
-            }
-            onSaved(qId)
+                marks = marks,
+                paperYear = paperYear,
+                paperType = paperType
+            ).onSuccess { qId -> onSaved(qId) }
         }
     }
 
     fun replaceQuestionCrop(id: Long, newImagePath: String) {
         viewModelScope.launch {
-            repository.replaceQuestionCrop(id, newImagePath)
+            repository.replaceQuestionCrop(app, id, newImagePath)
         }
     }
 
     fun replaceAnswerCrop(id: Long, newImagePath: String) {
         viewModelScope.launch {
-            repository.replaceAnswerCrop(id, newImagePath)
+            repository.replaceAnswerCrop(app, id, newImagePath)
         }
     }
 
     suspend fun isCropDuplicate(subjectId: Long, candidateHash: String): Boolean {
         return repository.isCropDuplicateInSubject(subjectId, candidateHash)
+    }
+
+    suspend fun findDuplicateQuestionInTopic(topicId: Long, candidateHash: String): QuestionEntity? {
+        return repository.findDuplicateQuestionInTopic(topicId, candidateHash)
+    }
+
+    // ---------------- Trash Actions ----------------
+    fun restoreSubject(subjectId: Long) {
+        viewModelScope.launch { repository.restoreSubject(subjectId) }
+    }
+
+    fun restorePaper(paperId: Long) {
+        viewModelScope.launch { repository.restorePaper(paperId) }
+    }
+
+    fun restoreTopic(topicId: Long) {
+        viewModelScope.launch { repository.restoreTopic(topicId) }
+    }
+
+    fun restoreQuestion(questionId: Long) {
+        viewModelScope.launch { repository.restoreQuestion(questionId) }
+    }
+
+    fun restoreNote(noteId: Long) {
+        viewModelScope.launch { repository.restoreNote(noteId) }
+    }
+
+    fun restoreNoteDocument(documentId: Long) {
+        viewModelScope.launch { repository.restoreNoteDocument(documentId) }
+    }
+
+    fun restoreNoteFolder(folderId: Long) {
+        viewModelScope.launch { repository.restoreNoteFolder(folderId) }
+    }
+
+    fun deleteSubjectForever(subjectId: Long) {
+        viewModelScope.launch {
+            repository.deleteSubjectForever(app, subjectId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteTopicForever(topicId: Long) {
+        viewModelScope.launch {
+            repository.deleteTopicForever(topicId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteQuestionForever(questionId: Long) {
+        viewModelScope.launch {
+            repository.deleteQuestionForever(questionId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deletePaperForever(paperId: Long) {
+        viewModelScope.launch {
+            repository.deletePaperForever(paperId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteNoteForever(noteId: Long) {
+        viewModelScope.launch {
+            repository.deleteNoteForever(app, noteId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteNoteDocumentForever(documentId: Long) {
+        viewModelScope.launch {
+            repository.deleteNoteDocumentForever(app, documentId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteNoteFolderForever(folderId: Long) {
+        viewModelScope.launch {
+            repository.deleteNoteFolderForever(folderId)
+            refreshStorageStats()
+        }
+    }
+
+    fun emptyTrash(onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.emptyTrash(app)
+            refreshStorageStats()
+            onDone()
+        }
     }
 
     // ---------------- Last Used Subject & Topic Persistence ----------------
@@ -647,20 +1387,130 @@ class StudyVaultViewModel(
             .apply()
     }
 
-    // ---------------- Backup & Restore ----------------
+    // ---------------- Backup, Auto-Backup & Restore ----------------
+    fun setAutoBackupEnabled(enabled: Boolean) {
+        _backupPrefs.value = BackupPreferences.setAutoBackupEnabled(app, enabled)
+        if (enabled && !_backupPrefs.value.folderUri.isNullOrBlank()) {
+            checkAndRunAutoBackupInBackground()
+        }
+    }
+
+    fun setBackupFolder(treeUri: Uri) {
+        runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            app.contentResolver.takePersistableUriPermission(treeUri, flags)
+        }
+        val folderName = BackupManager.resolveTreeFolderDisplayName(app, treeUri)
+        _backupPrefs.value = BackupPreferences.setBackupFolder(app, treeUri.toString(), folderName)
+        if (_backupPrefs.value.autoBackupEnabled) {
+            checkAndRunAutoBackupInBackground()
+        }
+    }
+
+    fun runBackupToSelectedFolder(onResult: (Result<Int>) -> Unit) {
+        val uriStr = _backupPrefs.value.folderUri
+        if (uriStr.isNullOrBlank()) {
+            onResult(Result.failure(IllegalStateException("Choose a backup folder first")))
+            return
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                BackupManager.exportAutoBackupToTree(app, Uri.parse(uriStr))
+            }
+            result.onFailure { err ->
+                if (err is InsufficientStorageException) {
+                    _lowStorageWarning.value = err.checkResult
+                }
+            }
+            _backupPrefs.value = BackupPreferences.getState(app)
+            onResult(result)
+        }
+    }
+
+    private fun checkAndRunAutoBackupInBackground() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (BackupPreferences.isAutoBackupDue(_backupPrefs.value)) {
+                runAutoBackupInternal()
+            }
+        }
+    }
+
+    private fun runAutoBackupInternal(): Result<Int>? {
+        val uriStr = _backupPrefs.value.folderUri ?: return null
+        val res = BackupManager.exportAutoBackupToTree(app, Uri.parse(uriStr))
+        _backupPrefs.value = BackupPreferences.getState(app)
+        return res
+    }
+
+    fun checkAutoBackupOnForeground() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val hasData = repository.hasAnyDataIncludingTrash()
+            _hasAnyData.value = hasData
+            _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, hasData)
+            if (BackupPreferences.isAutoBackupDue(_backupPrefs.value)) {
+                runAutoBackupInternal()
+            }
+        }
+    }
+
+    fun dismissBackupReminder() {
+        _backupPrefs.value = BackupPreferences.dismissReminder(app)
+    }
+
+    fun markUninstallWarningShown() {
+        _backupPrefs.value = BackupPreferences.markUninstallWarningShown(app)
+    }
+
     fun exportBackup(destinationUri: Uri, onResult: (Result<Int>) -> Unit) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                com.example.data.util.BackupManager.exportBackup(app, destinationUri)
+                BackupManager.exportBackup(app, destinationUri, updateBackupPrefs = true)
             }
+            result.onFailure { err ->
+                if (err is InsufficientStorageException) {
+                    _lowStorageWarning.value = err.checkResult
+                }
+            }
+            _backupPrefs.value = BackupPreferences.getState(app)
             onResult(result)
         }
     }
 
     fun importBackup(sourceUri: Uri, onResult: (Result<Int>) -> Unit) {
+        importBackupWithMode(
+            sourceUri = sourceUri,
+            mode = BackupRestoreMode.REPLACE,
+            onResult = onResult
+        )
+    }
+
+    fun importBackupWithMode(
+        sourceUri: Uri,
+        mode: BackupRestoreMode,
+        onProgress: (String, Float?) -> Unit = { _, _ -> },
+        onResult: (Result<Int>) -> Unit
+    ) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                com.example.data.util.BackupManager.importBackup(app, sourceUri)
+                BackupManager.importBackup(
+                    context = app,
+                    sourceUri = sourceUri,
+                    mode = mode,
+                    createSafetyCopy = true,
+                    onProgress = { msg, frac ->
+                        viewModelScope.launch(Dispatchers.Main) {
+                            onProgress(msg, frac)
+                        }
+                    }
+                )
+            }
+            result.onSuccess {
+                _hasAnyData.value = repository.hasAnyDataIncludingTrash()
+                refreshStorageStats()
+            }.onFailure { err ->
+                if (err is InsufficientStorageException) {
+                    _lowStorageWarning.value = err.checkResult
+                }
             }
             onResult(result)
         }
@@ -715,6 +1565,8 @@ class StudyVaultViewModel(
                 label = "State the 2nd Law of Thermodynamics with entropy equation",
                 isFavourite = true
             )
+            _hasAnyData.value = true
+            _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
         }
     }
 

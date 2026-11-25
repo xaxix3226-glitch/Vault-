@@ -39,5 +39,6 @@ data class NoteDocumentEntity(
     val sha256Hash: String = "",
     val addedAt: Long = System.currentTimeMillis(),
     val lastOpenedAt: Long = 0L,
-    val lastPage: Int = 0
+    val lastPage: Int = 0,
+    val deletedAt: Long? = null
 )

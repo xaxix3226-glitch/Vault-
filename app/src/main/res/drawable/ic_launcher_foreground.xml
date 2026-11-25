@@ -1,8 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/study_vault_icon_1793729757138"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bound Book / Vault Cover inside 66dp safe zone (x: 32..76, y: 27..81) -->
+    <!-- Soft rear page edge -->
+    <path
+        android:fillColor="#FFD5EEEA"
+        android:pathData="M34,30 L72,30 C74.2,30 76,31.8 76,34 L76,77 C76,79.2 74.2,81 72,81 L34,81 C32.9,81 32,80.1 32,79 L32,32 C32,30.9 32.9,30 34,30 Z" />
+
+    <!-- Primary crisp white StudyVault cover -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M38,28 L69,28 C72.3,28 75,30.7 75,34 L75,74 C75,77.3 72.3,80 69,80 L38,80 L38,28 Z" />
+
+    <!-- Left spine accent bar -->
+    <path
+        android:fillColor="#FFD5EEEA"
+        android:pathData="M32,33 C32,30.2 34.2,28 37,28 L39,28 L39,80 L37,80 C34.2,80 32,77.8 32,75 Z" />
+
+    <!-- Warm amber bookmark ribbon -->
+    <path
+        android:fillColor="#FFF59E0B"
+        android:pathData="M61,28 L69,28 L69,43 L65,39.5 L61,43 Z" />
+
+    <!-- Dark teal vault shield & keyhole clasp on cover -->
+    <path
+        android:fillColor="#FF0F766E"
+        android:pathData="M57,44 L66,47.5 L66,55 C66,61.2 62.1,66.4 57,68 C51.9,66.4 48,61.2 48,55 L48,47.5 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M57,52 C58.4,52 59.5,53.1 59.5,54.5 C59.5,55.5 58.9,56.3 58.1,56.7 L58.6,61 L55.4,61 L55.9,56.7 C55.1,56.3 54.5,55.5 54.5,54.5 C54.5,53.1 55.6,52 57,52 Z" />
+</vector>

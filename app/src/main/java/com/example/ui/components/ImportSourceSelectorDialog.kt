@@ -149,35 +149,17 @@ fun ImportSourceSelectorDialog(
     }
 
     if (showCameraDeniedDialog) {
-        AlertDialog(
-            onDismissRequest = { showCameraDeniedDialog = false },
-            icon = { Icon(Icons.Default.NoPhotography, contentDescription = null, tint = DangerRed) },
-            title = { Text("Camera Permission Required") },
-            text = {
-                Text(
-                    text = "StudyVault needs camera access to take photos of study materials. You can grant permission in system settings or pick images from your gallery instead.",
-                    style = MaterialTheme.typography.bodyMedium
+        PermissionDeniedDialog(
+            title = "Camera Permission Off",
+            message = "StudyVault needs camera access to snap a photo of your exam paper. You can open Settings to allow Camera, or pick an existing photo from your gallery instead.",
+            icon = Icons.Default.NoPhotography,
+            alternativeLabel = "Pick from Gallery",
+            onAlternativeClick = {
+                galleryPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showCameraDeniedDialog = false
-                        galleryPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal)
-                ) {
-                    Text("Pick from Gallery")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { showCameraDeniedDialog = false }) {
-                    Text("Close")
-                }
-            },
-            shape = RoundedCornerShape(20.dp)
+            onDismiss = { showCameraDeniedDialog = false }
         )
     }
 
@@ -189,7 +171,6 @@ fun ImportSourceSelectorDialog(
                     IconButton(
                         onClick = { currentStep = ImportSourceStep.MAIN_CHOICE },
                         modifier = Modifier
-                            .size(36.dp)
                             .testTag("import_images_back_button")
                     ) {
                         Icon(

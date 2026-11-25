@@ -2,13 +2,15 @@ package com.example.data.util
 
 import android.content.Context
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 enum class QuestionTimerStatus {
     IDLE,
     RUNNING,
     PAUSED,
-    FINISHED
+    FINISHED,
+    OVERTIME
 }
 
 data class TimerPreferences(
@@ -34,7 +36,17 @@ data class PersistedQuestionTimer(
     val endEpochMs: Long = 0L,
     val pausedRemainingMs: Long = 0L,
     val status: QuestionTimerStatus = QuestionTimerStatus.IDLE,
-    val completionAlerted: Boolean = false
+    val completionAlerted: Boolean = false,
+    val isOvertime: Boolean = false
+)
+
+data class TimerCompletionSummary(
+    val questionId: Long,
+    val elapsedSeconds: Int,
+    val targetSeconds: Int,
+    val deltaSeconds: Int,
+    val isOvertime: Boolean,
+    val marks: Int
 )
 
 enum class TimerColorBand {
@@ -45,8 +57,7 @@ enum class TimerColorBand {
 
 /**
  * Manages timer settings, floating pill dock position, last suggested marks,
- * and wall-clock-backed countdown state across screen locks, navigation, rotation,
- * and process death.
+ * question viewer scroll position memory, and wall-clock-backed countdown/overtime state.
  */
 object TimerSettings {
     private const val PREFS_NAME = "studyvault_prefs"
@@ -74,6 +85,38 @@ object TimerSettings {
     private const val KEY_TIMER_PAUSED_REMAINING_MS = "active_timer_paused_remaining_ms"
     private const val KEY_TIMER_STATUS = "active_timer_status"
     private const val KEY_TIMER_ALERTED = "active_timer_alerted"
+    private const val KEY_TIMER_IS_OVERTIME = "active_timer_is_overtime"
+
+    private const val KEY_SCROLL_Y_PREFIX = "question_scroll_y_"
+    private const val KEY_WELCOME_COMPLETED = "welcome_onboarding_completed"
+    private const val KEY_LAST_OPENED_QUESTION_ID = "last_opened_question_id"
+    private const val KEY_TIMER_QUESTION_LABEL = "active_timer_question_label"
+    private const val KEY_NOTIF_PERMISSION_REQUESTED = "timer_notif_permission_requested"
+
+    fun hasRequestedNotificationPermission(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NOTIF_PERMISSION_REQUESTED, false)
+    }
+
+    fun setNotificationPermissionRequested(context: Context, requested: Boolean = true) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_NOTIF_PERMISSION_REQUESTED, requested)
+            .apply()
+    }
+
+    fun getTimerQuestionLabel(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_TIMER_QUESTION_LABEL, "")
+            .orEmpty()
+    }
+
+    fun setTimerQuestionLabel(context: Context, label: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TIMER_QUESTION_LABEL, label)
+            .apply()
+    }
 
     fun getPreferences(context: Context): TimerPreferences {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -144,6 +187,56 @@ object TimerSettings {
             .apply()
     }
 
+    fun getQuestionScrollY(context: Context, questionId: Long): Int {
+        if (questionId <= 0L) return 0
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt("$KEY_SCROLL_Y_PREFIX$questionId", 0)
+            .coerceAtLeast(0)
+    }
+
+    fun setQuestionScrollY(context: Context, questionId: Long, scrollY: Int) {
+        if (questionId <= 0L) return
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("$KEY_SCROLL_Y_PREFIX$questionId", scrollY.coerceAtLeast(0))
+            .apply()
+    }
+
+    fun hasCompletedWelcomeOnboarding(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_WELCOME_COMPLETED, false)
+    }
+
+    fun setWelcomeOnboardingCompleted(context: Context, completed: Boolean = true) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_WELCOME_COMPLETED, completed)
+            .apply()
+    }
+
+    fun getLastOpenedQuestionId(context: Context): Long {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_OPENED_QUESTION_ID, -1L)
+    }
+
+    fun setLastOpenedQuestionId(context: Context, questionId: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_OPENED_QUESTION_ID, questionId)
+            .apply()
+    }
+
+    fun formatLastPractisedAgo(lastPractisedAt: Long?, nowMs: Long = System.currentTimeMillis()): String? {
+        if (lastPractisedAt == null || lastPractisedAt <= 0L) return null
+        val diffMs = (nowMs - lastPractisedAt).coerceAtLeast(0L)
+        val days = (diffMs / (24L * 60L * 60L * 1000L)).toInt()
+        return when {
+            days <= 0 -> "Last practised: Today"
+            days == 1 -> "Last practised: 1 day ago"
+            else -> "Last practised: $days days ago"
+        }
+    }
+
     fun getPersistedTimer(context: Context): PersistedQuestionTimer {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val rawStatus = prefs.getString(KEY_TIMER_STATUS, QuestionTimerStatus.IDLE.name)
@@ -155,9 +248,10 @@ object TimerSettings {
             marks = prefs.getInt(KEY_TIMER_MARKS, DEFAULT_PICKER_MARKS).coerceIn(MIN_MARKS, MAX_MARKS),
             totalDurationMs = prefs.getLong(KEY_TIMER_TOTAL_MS, 0L).coerceAtLeast(0L),
             endEpochMs = prefs.getLong(KEY_TIMER_END_EPOCH_MS, 0L).coerceAtLeast(0L),
-            pausedRemainingMs = prefs.getLong(KEY_TIMER_PAUSED_REMAINING_MS, 0L).coerceAtLeast(0L),
+            pausedRemainingMs = prefs.getLong(KEY_TIMER_PAUSED_REMAINING_MS, 0L),
             status = status,
-            completionAlerted = prefs.getBoolean(KEY_TIMER_ALERTED, false)
+            completionAlerted = prefs.getBoolean(KEY_TIMER_ALERTED, false),
+            isOvertime = prefs.getBoolean(KEY_TIMER_IS_OVERTIME, false)
         )
     }
 
@@ -168,9 +262,10 @@ object TimerSettings {
             .putInt(KEY_TIMER_MARKS, state.marks.coerceIn(MIN_MARKS, MAX_MARKS))
             .putLong(KEY_TIMER_TOTAL_MS, state.totalDurationMs.coerceAtLeast(0L))
             .putLong(KEY_TIMER_END_EPOCH_MS, state.endEpochMs.coerceAtLeast(0L))
-            .putLong(KEY_TIMER_PAUSED_REMAINING_MS, state.pausedRemainingMs.coerceAtLeast(0L))
+            .putLong(KEY_TIMER_PAUSED_REMAINING_MS, state.pausedRemainingMs)
             .putString(KEY_TIMER_STATUS, state.status.name)
             .putBoolean(KEY_TIMER_ALERTED, state.completionAlerted)
+            .putBoolean(KEY_TIMER_IS_OVERTIME, state.isOvertime)
             .apply()
     }
 
@@ -184,7 +279,8 @@ object TimerSettings {
                 endEpochMs = 0L,
                 pausedRemainingMs = 0L,
                 status = QuestionTimerStatus.IDLE,
-                completionAlerted = false
+                completionAlerted = false,
+                isOvertime = false
             )
         )
     }
@@ -200,8 +296,58 @@ object TimerSettings {
         return when (state.status) {
             QuestionTimerStatus.RUNNING -> (state.endEpochMs - nowMs).coerceAtLeast(0L)
             QuestionTimerStatus.PAUSED -> state.pausedRemainingMs.coerceAtLeast(0L)
-            QuestionTimerStatus.FINISHED -> 0L
+            QuestionTimerStatus.FINISHED, QuestionTimerStatus.OVERTIME -> 0L
             QuestionTimerStatus.IDLE -> state.totalDurationMs.coerceAtLeast(0L)
+        }
+    }
+
+    fun computeOvertimeMs(state: PersistedQuestionTimer, nowMs: Long = System.currentTimeMillis()): Long {
+        return when (state.status) {
+            QuestionTimerStatus.OVERTIME -> (nowMs - state.endEpochMs).coerceAtLeast(0L)
+            QuestionTimerStatus.PAUSED -> if (state.isOvertime) (-state.pausedRemainingMs).coerceAtLeast(0L) else 0L
+            else -> 0L
+        }
+    }
+
+    fun computeCompletionSummary(
+        state: PersistedQuestionTimer,
+        nowMs: Long = System.currentTimeMillis()
+    ): TimerCompletionSummary {
+        val targetSeconds = (state.totalDurationMs / 1000L).toInt().coerceAtLeast(1)
+        val isOver = state.status == QuestionTimerStatus.OVERTIME ||
+            (state.status == QuestionTimerStatus.PAUSED && state.isOvertime)
+        return if (isOver) {
+            val overMs = computeOvertimeMs(state, nowMs)
+            val overSec = (overMs / 1000L).toInt().coerceAtLeast(0)
+            TimerCompletionSummary(
+                questionId = state.questionId,
+                elapsedSeconds = targetSeconds + overSec,
+                targetSeconds = targetSeconds,
+                deltaSeconds = overSec,
+                isOvertime = overSec > 0,
+                marks = state.marks
+            )
+        } else if (state.status == QuestionTimerStatus.FINISHED) {
+            TimerCompletionSummary(
+                questionId = state.questionId,
+                elapsedSeconds = targetSeconds,
+                targetSeconds = targetSeconds,
+                deltaSeconds = 0,
+                isOvertime = false,
+                marks = state.marks
+            )
+        } else {
+            val remMs = computeRemainingMs(state, nowMs)
+            val remSec = ((remMs + 500L) / 1000L).toInt().coerceIn(0, targetSeconds)
+            val elapsedSec = (targetSeconds - remSec).coerceAtLeast(0)
+            TimerCompletionSummary(
+                questionId = state.questionId,
+                elapsedSeconds = elapsedSec,
+                targetSeconds = targetSeconds,
+                deltaSeconds = abs(targetSeconds - elapsedSec),
+                isOvertime = false,
+                marks = state.marks
+            )
         }
     }
 
@@ -220,6 +366,18 @@ object TimerSettings {
         val totalSeconds = (ms + 999L) / 1000L
         val minutes = totalSeconds / 60L
         val seconds = totalSeconds % 60L
+        return String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+
+    fun formatOvertimeMs(ms: Long): String {
+        val totalSeconds = (ms.coerceAtLeast(0L)) / 1000L
+        return formatSecondsMmSs(totalSeconds.toInt())
+    }
+
+    fun formatSecondsMmSs(totalSeconds: Int): String {
+        val safe = totalSeconds.coerceAtLeast(0)
+        val minutes = safe / 60
+        val seconds = safe % 60
         return String.format(Locale.US, "%02d:%02d", minutes, seconds)
     }
 }

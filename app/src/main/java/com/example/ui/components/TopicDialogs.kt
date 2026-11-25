@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.TopicEntity
+import com.example.data.repository.TopicDeleteImpact
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
 import com.example.ui.theme.pickFurthestUnusedColor
@@ -118,6 +119,7 @@ fun AddEditTopicDialog(
 @Composable
 fun DeleteTopicConfirmDialog(
     topic: TopicEntity,
+    impact: TopicDeleteImpact = TopicDeleteImpact(),
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -132,13 +134,13 @@ fun DeleteTopicConfirmDialog(
         },
         title = {
             Text(
-                text = "Delete \"${topic.name}\"?",
+                text = "Move \"${topic.name}\" to Trash?",
                 style = MaterialTheme.typography.titleLarge
             )
         },
         text = {
             Text(
-                text = "Are you sure you want to delete this topic? Any practice questions inside it will also be deleted.",
+                text = impact.buildMessage(),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -149,7 +151,7 @@ fun DeleteTopicConfirmDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
                 modifier = Modifier.testTag("confirm_delete_topic_button")
             ) {
-                Text("Delete Topic")
+                Text("Move to Trash")
             }
         },
         dismissButton = {

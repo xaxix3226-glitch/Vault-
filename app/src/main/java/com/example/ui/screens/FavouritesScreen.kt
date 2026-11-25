@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Image
@@ -48,10 +49,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.local.dao.QuestionWithTopicInfo
+import com.example.data.util.TimerSettings
 import com.example.ui.components.EmptyStateView
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.OffWhiteBackground
 import com.example.ui.theme.TealContainer
 import com.example.ui.theme.WarmAmber
 import java.io.File
@@ -73,7 +74,7 @@ fun FavouritesScreen(
     }
 
     Scaffold(
-        containerColor = OffWhiteBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
@@ -194,7 +195,9 @@ fun FavouritesScreen(
                                     .padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val imageFile = questionInfo.questionImagePath?.let { File(it) }
+                                val qPath = questionInfo.questionImagePath
+                                val imageFile = qPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                                val isMissingImage = !qPath.isNullOrBlank() && (imageFile == null || !imageFile.exists())
                                 if (imageFile != null && imageFile.exists()) {
                                     AsyncImage(
                                         model = imageFile,
@@ -209,13 +212,13 @@ fun FavouritesScreen(
                                         modifier = Modifier
                                             .size(50.dp)
                                             .clip(RoundedCornerShape(8.dp))
-                                            .background(TealContainer),
+                                            .background(if (isMissingImage) WarmAmber.copy(alpha = 0.16f) else TealContainer),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Image,
-                                            contentDescription = null,
-                                            tint = DeepTeal,
+                                            imageVector = if (isMissingImage) Icons.Default.BrokenImage else Icons.Default.Image,
+                                            contentDescription = if (isMissingImage) "Image missing" else null,
+                                            tint = if (isMissingImage) WarmAmber else DeepTeal,
                                             modifier = Modifier.size(22.dp)
                                         )
                                     }
@@ -236,10 +239,14 @@ fun FavouritesScreen(
                                     val marksText = questionInfo.marks?.let {
                                         " • $it ${if (it == 1) "mark" else "marks"}"
                                     } ?: ""
+                                    val lastTimeText = questionInfo.timeTakenSeconds?.let {
+                                        " • Last time: ${TimerSettings.formatSecondsMmSs(it)}"
+                                    } ?: ""
+                                    val missingText = if (isMissingImage) " • Image missing" else ""
                                     Text(
-                                        text = "In ${questionInfo.topicName}$marksText",
+                                        text = "In ${questionInfo.topicName}$marksText$lastTimeText$missingText",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (isMissingImage) WarmAmber else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
 

@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,8 +32,12 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.FolderSpecial
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -60,20 +68,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.data.util.CompressionQuality
+import com.example.data.util.RecoveredFileInfo
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSummary
 import com.example.data.util.StoredPdfUsage
+import com.example.ui.components.FullScreenZoomViewer
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.OffWhiteBackground
 import com.example.ui.theme.TealContainer
+import com.example.ui.theme.WarmAmber
 import com.example.ui.viewmodel.CompressionUiState
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,19 +99,24 @@ fun StorageSettingsScreen(
     onCompressExisting: () -> Unit,
     onClearCache: ((Long) -> Unit) -> Unit,
     onRemoveStoredPdf: (documentId: Long, onRemoved: () -> Unit) -> Unit = { _, _ -> },
+    onDeleteRecoveredFile: (path: String) -> Unit = {},
+    onDeleteAllRecoveredFiles: ((Int) -> Unit) -> Unit = {},
+    onExportRecoveredFile: (sourcePath: String, destUri: Uri, (Result<Unit>) -> Unit) -> Unit = { _, _, _ -> },
     onBack: () -> Unit
 ) {
     BackHandler(enabled = !compressionState.isRunning) { onBack() }
 
     val context = LocalContext.current
     var pendingDeletePdf by remember { mutableStateOf<StoredPdfUsage?>(null) }
+    var showReviewRecoveredDialog by remember { mutableStateOf(false) }
+    var confirmingDeleteAllRecovered by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onRefreshStats()
     }
 
     Scaffold(
-        containerColor = OffWhiteBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
@@ -184,7 +202,99 @@ fun StorageSettingsScreen(
                         StorageBreakdownRow("Question & Answer Images", storageSummary.vaultBytes)
                         StorageBreakdownRow("Notes PDFs & Attachments", storageSummary.notesBytes)
                         StorageBreakdownRow("Database", storageSummary.databaseBytes)
-                        StorageBreakdownRow("Temporary Cache", storageSummary.cacheBytes)
+                        if (storageSummary.recoveredBytes > 0L) {
+                            StorageBreakdownRow("Unlinked Recovered Files", storageSummary.recoveredBytes)
+                        }
+                        StorageBreakdownRow("Temporary Cache (Import Only)", storageSummary.cacheBytes)
+                    }
+                }
+            }
+
+            // 1b. Unlinked Files Card (recovered/ quarantine)
+            item {
+                val recoveredCount = storageSummary.recoveredFiles.size
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("unlinked_recovered_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(
+                        1.dp,
+                        if (recoveredCount > 0) WarmAmber.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(WarmAmber.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderSpecial,
+                                    contentDescription = null,
+                                    tint = WarmAmber
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "$recoveredCount unlinked ${if (recoveredCount == 1) "file" else "files"} found",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.testTag("unlinked_files_count_text")
+                                )
+                                Text(
+                                    text = if (recoveredCount == 0) {
+                                        "Files not linked to the database are moved safely to recovered/ instead of being deleted."
+                                    } else {
+                                        "Stored safely in recovered/ (${StorageManager.formatBytes(storageSummary.recoveredBytes)}). Review before deleting."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (recoveredCount > 0) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { showReviewRecoveredDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                        .testTag("review_unlinked_files_button")
+                                ) {
+                                    Icon(Icons.Default.Visibility, contentDescription = null, tint = DeepTeal, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Review", color = DeepTeal, fontWeight = FontWeight.SemiBold)
+                                }
+
+                                Button(
+                                    onClick = { confirmingDeleteAllRecovered = true },
+                                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                        .testTag("delete_all_unlinked_files_button")
+                                ) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Delete", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -399,7 +509,7 @@ fun StorageSettingsScreen(
                                             modifier = Modifier.size(16.dp)
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Remove", color = DangerRed, style = MaterialTheme.typography.labelMedium)
+                                        Text("Move to Trash", color = DangerRed, style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }
@@ -442,7 +552,7 @@ fun StorageSettingsScreen(
                                     }
                                     .testTag("quality_option_${quality.name}"),
                                 shape = RoundedCornerShape(12.dp),
-                                color = if (isSelected) TealContainer.copy(alpha = 0.45f) else OffWhiteBackground,
+                                color = if (isSelected) TealContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                                 border = BorderStroke(
                                     1.dp,
                                     if (isSelected) DeepTeal else MaterialTheme.colorScheme.outlineVariant
@@ -579,7 +689,7 @@ fun StorageSettingsScreen(
                                 onClearCache { freed ->
                                     Toast.makeText(
                                         context,
-                                        "Cache cleared (${StorageManager.formatBytes(freed)})",
+                                        "Temporary import cache cleared (${StorageManager.formatBytes(freed)})",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
@@ -594,7 +704,7 @@ fun StorageSettingsScreen(
                             Icon(Icons.Default.CleaningServices, contentDescription = null, tint = DeepTeal)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Clear cache (${StorageManager.formatBytes(storageSummary.cacheBytes)})",
+                                text = "Clear temp import cache (${StorageManager.formatBytes(storageSummary.cacheBytes)})",
                                 color = DeepTeal,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -609,10 +719,10 @@ fun StorageSettingsScreen(
         AlertDialog(
             onDismissRequest = { pendingDeletePdf = null },
             icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = DangerRed) },
-            title = { Text("Remove \"${pdf.displayName}\"?") },
+            title = { Text("Move \"${pdf.displayName}\" to Trash?") },
             text = {
                 Text(
-                    "This deletes the stored PDF copy (${StorageManager.formatBytes(pdf.sizeBytes)}) and cover thumbnail from ${pdf.subjectName} Notes to free space."
+                    "\"${pdf.displayName}\" (${StorageManager.formatBytes(pdf.sizeBytes)}) from ${pdf.subjectName} will move to Trash. The PDF stays on disk until you delete it forever in Settings > Trash."
                 )
             },
             confirmButton = {
@@ -622,20 +732,218 @@ fun StorageSettingsScreen(
                         val name = pdf.displayName
                         pendingDeletePdf = null
                         onRemoveStoredPdf(docId) {
-                            Toast.makeText(context, "Removed \"$name\"", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Moved \"$name\" to Trash", Toast.LENGTH_SHORT).show()
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
                     modifier = Modifier.testTag("confirm_remove_large_pdf")
                 ) {
-                    Text("Remove")
+                    Text("Move to Trash")
                 }
             },
             dismissButton = {
                 OutlinedButton(onClick = { pendingDeletePdf = null }) {
-                    Text("Cancel")
+                    Text("Keep")
                 }
             }
+        )
+    }
+
+    if (confirmingDeleteAllRecovered) {
+        val count = storageSummary.recoveredFiles.size
+        AlertDialog(
+            onDismissRequest = { confirmingDeleteAllRecovered = false },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = DangerRed) },
+            title = { Text("Delete $count unlinked ${if (count == 1) "file" else "files"}?") },
+            text = {
+                Text(
+                    "This will permanently delete all $count unlinked files (${StorageManager.formatBytes(storageSummary.recoveredBytes)}) in recovered/. This cannot be undone."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmingDeleteAllRecovered = false
+                        onDeleteAllRecoveredFiles { deleted ->
+                            Toast.makeText(context, "Deleted $deleted unlinked files", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                    modifier = Modifier.testTag("confirm_delete_all_recovered_button")
+                ) {
+                    Text("Delete forever")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { confirmingDeleteAllRecovered = false }) {
+                    Text("Keep")
+                }
+            }
+        )
+    }
+
+    if (showReviewRecoveredDialog) {
+        RecoveredFilesReviewDialog(
+            recoveredFiles = storageSummary.recoveredFiles,
+            onDismiss = { showReviewRecoveredDialog = false },
+            onDeleteFile = onDeleteRecoveredFile,
+            onExportFile = onExportRecoveredFile
+        )
+    }
+}
+
+@Composable
+private fun RecoveredFilesReviewDialog(
+    recoveredFiles: List<RecoveredFileInfo>,
+    onDismiss: () -> Unit,
+    onDeleteFile: (String) -> Unit,
+    onExportFile: (sourcePath: String, destUri: Uri, (Result<Unit>) -> Unit) -> Unit
+) {
+    val context = LocalContext.current
+    var exportingFile by remember { mutableStateOf<RecoveredFileInfo?>(null) }
+    var previewImage by remember { mutableStateOf<Pair<File, String>?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val target = exportingFile
+        exportingFile = null
+        if (uri != null && target != null) {
+            onExportFile(target.path, uri) { res ->
+                res.fold(
+                    onSuccess = {
+                        Toast.makeText(context, "Saved \"${target.name}\"", Toast.LENGTH_SHORT).show()
+                    },
+                    onFailure = { err ->
+                        Toast.makeText(context, "Save failed: ${err.localizedMessage}", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Unlinked Files (${recoveredFiles.size})") },
+        text = {
+            if (recoveredFiles.isEmpty()) {
+                Text(
+                    text = "No unlinked files left in recovered/.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .testTag("recovered_files_dialog_list"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(recoveredFiles, key = { it.path }) { info ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val f = File(info.path)
+                                if (info.isImage && f.exists()) {
+                                    AsyncImage(
+                                        model = f,
+                                        contentDescription = info.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { previewImage = f to info.name }
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(TealContainer),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (info.categoryHint.contains("PDF")) {
+                                                Icons.Default.PictureAsPdf
+                                            } else {
+                                                Icons.Default.Image
+                                            },
+                                            contentDescription = null,
+                                            tint = DeepTeal
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = info.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${info.categoryHint} • ${StorageManager.formatBytes(info.sizeBytes)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        exportingFile = info
+                                        exportLauncher.launch(info.name)
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SaveAlt,
+                                        contentDescription = "Save a copy",
+                                        tint = DeepTeal,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onDeleteFile(info.path) },
+                                    modifier = Modifier.testTag("delete_recovered_file_${info.name}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteOutline,
+                                        contentDescription = "Delete unlinked file",
+                                        tint = DangerRed,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = DeepTeal)
+            ) {
+                Text("Done")
+            }
+        },
+        shape = RoundedCornerShape(20.dp)
+    )
+
+    previewImage?.let { (file, label) ->
+        FullScreenZoomViewer(
+            imageFile = file,
+            contentDescription = label,
+            onDismiss = { previewImage = null }
         )
     }
 }

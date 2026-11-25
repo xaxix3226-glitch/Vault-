@@ -2,6 +2,9 @@ package com.example.data.util
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.StatFs
+import android.provider.OpenableColumns
 import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +20,9 @@ data class SubjectStorageUsage(
     val questionCount: Int,
     val bytesUsed: Long,
     val pdfCount: Int = 0,
-    val notesBytesUsed: Long = 0L
+    val notesBytesUsed: Long = 0L,
+    val paperCount: Int = 0,
+    val papersBytesUsed: Long = 0L
 )
 
 data class StoredPdfUsage(
@@ -30,12 +35,24 @@ data class StoredPdfUsage(
     val sizeBytes: Long
 )
 
+data class RecoveredFileInfo(
+    val name: String,
+    val path: String,
+    val sizeBytes: Long,
+    val lastModified: Long,
+    val isImage: Boolean,
+    val categoryHint: String
+)
+
 data class StorageSummary(
     val totalBytes: Long = 0L,
     val vaultBytes: Long = 0L,
+    val papersBytes: Long = 0L,
     val notesBytes: Long = 0L,
     val databaseBytes: Long = 0L,
     val cacheBytes: Long = 0L,
+    val recoveredBytes: Long = 0L,
+    val recoveredFiles: List<RecoveredFileInfo> = emptyList(),
     val subjectBreakdown: List<SubjectStorageUsage> = emptyList(),
     val largePdfs: List<StoredPdfUsage> = emptyList()
 )
@@ -46,15 +63,160 @@ data class RecompressionReport(
     val bytesSaved: Long
 )
 
+data class LowStorageCheckResult(
+    val hasEnoughSpace: Boolean,
+    val estimatedBytes: Long,
+    val neededBytes: Long,
+    val availableBytes: Long
+) {
+    fun buildMessage(): String {
+        return "Not enough space: need about ${StorageManager.formatMegabytesRounded(neededBytes)}, ${StorageManager.formatMegabytesRounded(availableBytes)} free"
+    }
+}
+
 object StorageManager {
 
     private const val VAULT_DIR_NAME = "question_vault"
+    private const val PAPERS_DIR_NAME = "papers"
+    private const val PAPER_COVERS_DIR_NAME = "paper_covers"
     private const val NOTES_DIR_NAME = "note_attachments"
     private const val COVERS_DIR_NAME = "note_covers"
+    private const val RECOVERED_DIR_NAME = "recovered"
 
     fun getVaultDir(context: Context): File {
         return File(context.filesDir, VAULT_DIR_NAME).apply {
             if (!exists()) mkdirs()
+        }
+    }
+
+    fun getPapersDir(context: Context): File {
+        return File(context.filesDir, PAPERS_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    fun getPaperCoversDir(context: Context): File {
+        return File(context.filesDir, PAPER_COVERS_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    fun getRecoveredDir(context: Context): File {
+        return File(context.filesDir, RECOVERED_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    fun getAvailableStorageBytes(context: Context): Long {
+        return runCatching {
+            val target = context.filesDir.apply { if (!exists()) mkdirs() }
+            val stat = StatFs(target.absolutePath)
+            if (stat.blockCountLong <= 0L) {
+                // Uninitialized Robolectric ShadowStatFs returns 0 blocks; real filesystems always have blocks > 0.
+                10L * 1024L * 1024L * 1024L
+            } else {
+                stat.availableBytes.coerceAtLeast(0L)
+            }
+        }.getOrDefault(10L * 1024L * 1024L * 1024L)
+    }
+
+    fun formatMegabytesRounded(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        val mb = safe.toDouble() / (1024.0 * 1024.0)
+        return when {
+            mb >= 100.0 -> "${mb.toLong()} MB"
+            mb >= 10.0 -> String.format(java.util.Locale.US, "%.0f MB", mb)
+            else -> String.format(java.util.Locale.US, "%.1f MB", mb)
+        }
+    }
+
+    fun checkFreeSpace(
+        context: Context,
+        estimatedBytes: Long,
+        multiplier: Long = 2L,
+        availableBytesOverride: Long? = null
+    ): LowStorageCheckResult {
+        val safeEstimated = estimatedBytes.coerceAtLeast(1024L * 1024L)
+        val needed = safeEstimated * multiplier.coerceAtLeast(1L)
+        val available = (availableBytesOverride ?: getAvailableStorageBytes(context)).coerceAtLeast(0L)
+        return LowStorageCheckResult(
+            hasEnoughSpace = available >= needed,
+            estimatedBytes = safeEstimated,
+            neededBytes = needed,
+            availableBytes = available
+        )
+    }
+
+    fun estimateUriSizeBytes(context: Context, uris: List<Uri>): Long {
+        if (uris.isEmpty()) return 0L
+        var total = 0L
+        val resolver = context.contentResolver
+        uris.forEach { uri ->
+            var size = 0L
+            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                val f = File(uri.path!!)
+                if (f.exists() && f.isFile) size = f.length()
+            }
+            if (size <= 0L) {
+                runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                        val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (cursor.moveToFirst() && idx >= 0 && !cursor.isNull(idx)) {
+                            size = cursor.getLong(idx)
+                        }
+                    }
+                }
+            }
+            if (size <= 0L) {
+                runCatching {
+                    resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        if (afd.length > 0L) size = afd.length
+                    }
+                }
+            }
+            total += if (size > 0L) size else (2L * 1024L * 1024L)
+        }
+        return total
+    }
+
+    fun estimateVaultBackupBytes(context: Context): Long {
+        val vaultBytes = folderSize(File(context.filesDir, VAULT_DIR_NAME))
+        val papersBytes = folderSize(File(context.filesDir, PAPERS_DIR_NAME)) +
+            folderSize(File(context.filesDir, PAPER_COVERS_DIR_NAME))
+        val notesBytes = folderSize(File(context.filesDir, NOTES_DIR_NAME))
+        val coversBytes = folderSize(File(context.filesDir, COVERS_DIR_NAME))
+        val dbFile = context.getDatabasePath("study_vault.db")
+        val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
+            File(dbFile.parentFile, "study_vault.db-wal").let { if (it.exists()) it.length() else 0L }
+        return (vaultBytes + papersBytes + notesBytes + coversBytes + dbBytes).coerceAtLeast(1024L * 1024L)
+    }
+
+    suspend fun estimateCompressionWorkBytes(context: Context, db: AppDatabase): Long =
+        withContext(Dispatchers.IO) {
+            val allQuestions = db.questionDao().getAllQuestionsIncludingTrashSync()
+            var maxSingle = 0L
+            allQuestions.forEach { q ->
+                q.questionImagePath?.let { p ->
+                    val f = File(p)
+                    if (f.exists() && f.length() > maxSingle) maxSingle = f.length()
+                }
+                q.answerImagePath?.let { p ->
+                    val f = File(p)
+                    if (f.exists() && f.length() > maxSingle) maxSingle = f.length()
+                }
+            }
+            // During recompression, only one working WebP copy + safety slack is needed at a time
+            (maxSingle * 3L).coerceAtLeast(2L * 1024L * 1024L)
+        }
+
+    fun deletePartialFiles(paths: Collection<String?>) {
+        paths.forEach { path ->
+            if (!path.isNullOrBlank()) {
+                runCatching {
+                    val f = File(path)
+                    if (f.exists() && f.isFile) f.delete()
+                }
+            }
         }
     }
 
@@ -77,12 +239,12 @@ object StorageManager {
     }
 
     /**
-     * Deletes [candidatePaths] ONLY IF no remaining QuestionEntity row in the database still references them.
-     * Safe when identical images are deduplicated across multiple questions.
+     * Permanently deletes [candidatePaths] ONLY IF no remaining QuestionEntity row in the database
+     * (including items in Trash) still references them. Used only on explicit Delete Forever / Empty Trash.
      */
     suspend fun deletePathsIfUnreferenced(db: AppDatabase, candidatePaths: Collection<String>) {
         if (candidatePaths.isEmpty()) return
-        val allQuestions = db.questionDao().getAllQuestionsSync()
+        val allQuestions = db.questionDao().getAllQuestionsIncludingTrashSync()
         val activePaths = HashSet<String>(allQuestions.size * 2)
         allQuestions.forEach { q ->
             q.questionImagePath?.let { if (it.isNotBlank()) activePaths.add(it) }
@@ -96,21 +258,27 @@ object StorageManager {
     }
 
     /**
-     * Deletes PDF or cover files ONLY IF no remaining NoteDocumentEntity or NoteEntity references them.
+     * Permanently deletes PDF or cover files ONLY IF no remaining NoteDocumentEntity or NoteEntity
+     * (including items in Trash) references them. Used only on explicit Delete Forever / Empty Trash.
      */
     suspend fun deleteDocumentFilesIfUnreferenced(db: AppDatabase, candidatePaths: Collection<String?>) {
         val cleanCandidates = candidatePaths.filterNotNull().filter { it.isNotBlank() }
         if (cleanCandidates.isEmpty()) return
 
         val referenced = HashSet<String>()
-        db.noteDocumentDao().getAllDocumentsSync().forEach { doc ->
+        db.noteDocumentDao().getAllDocumentsIncludingTrashSync().forEach { doc ->
             if (doc.filePath.isNotBlank()) referenced.add(doc.filePath)
             doc.coverPath?.let { if (it.isNotBlank()) referenced.add(it) }
         }
-        db.noteDao().getAllNotesSync().forEach { note ->
+        db.noteDao().getAllNotesIncludingTrashSync().forEach { note ->
             note.getAttachments().forEach { att ->
                 if (att.filePath.isNotBlank()) referenced.add(att.filePath)
             }
+        }
+        db.paperDao().getAllPapersIncludingTrashSync().forEach { paper ->
+            if (paper.paperPdfPath.isNotBlank()) referenced.add(paper.paperPdfPath)
+            paper.memoPdfPath?.let { if (it.isNotBlank()) referenced.add(it) }
+            paper.coverPath?.let { if (it.isNotBlank()) referenced.add(it) }
         }
 
         cleanCandidates.forEach { path ->
@@ -120,13 +288,106 @@ object StorageManager {
         }
     }
 
+    suspend fun deletePaperFilesIfUnreferenced(db: AppDatabase, candidatePaths: Collection<String?>) {
+        deleteDocumentFilesIfUnreferenced(db, candidatePaths)
+    }
+
     /**
-     * Removes any orphaned files in question_vault/, note_attachments/, and note_covers/
-     * that are no longer referenced by any database row.
+     * Moves a single file into `filesDir/recovered/` instead of deleting it.
      */
-    suspend fun cleanupOrphanedFiles(context: Context, db: AppDatabase): Int {
-        var deletedCount = 0
-        val allQuestions = db.questionDao().getAllQuestionsSync()
+    fun moveFileToRecovered(context: Context, sourcePath: String?): File? {
+        if (sourcePath.isNullOrBlank()) return null
+        val src = File(sourcePath)
+        if (!src.exists() || !src.isFile) return null
+        val recoveredDir = getRecoveredDir(context)
+        if (src.parentFile?.absolutePath == recoveredDir.absolutePath) return src
+
+        var dest = File(recoveredDir, src.name)
+        if (dest.exists()) {
+            dest = File(recoveredDir, "${System.currentTimeMillis()}_${src.name}")
+        }
+        return try {
+            if (src.renameTo(dest)) {
+                dest
+            } else {
+                src.copyTo(dest, overwrite = false)
+                if (dest.exists() && dest.length() == src.length()) {
+                    runCatching { src.delete() }
+                    dest
+                } else {
+                    runCatching { dest.delete() }
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    /**
+     * Moves [candidatePaths] into `filesDir/recovered/` ONLY IF no remaining QuestionEntity row
+     * (active OR in Trash) still references them. Used after Replace Crop & Recompression.
+     */
+    suspend fun movePathsToRecoveredIfUnreferenced(
+        context: Context,
+        db: AppDatabase,
+        candidatePaths: Collection<String>
+    ): Int {
+        if (candidatePaths.isEmpty()) return 0
+        val allQuestions = db.questionDao().getAllQuestionsIncludingTrashSync()
+        val referenced = HashSet<String>(allQuestions.size * 2)
+        allQuestions.forEach { q ->
+            q.questionImagePath?.let { if (it.isNotBlank()) referenced.add(it) }
+            q.answerImagePath?.let { if (it.isNotBlank()) referenced.add(it) }
+        }
+        var moved = 0
+        candidatePaths.forEach { path ->
+            if (path.isNotBlank() && path !in referenced) {
+                if (moveFileToRecovered(context, path) != null) moved++
+            }
+        }
+        return moved
+    }
+
+    /**
+     * Moves note attachment/PDF/cover [candidatePaths] to `filesDir/recovered/` ONLY IF no
+     * NoteDocumentEntity or NoteEntity (active OR in Trash) references them.
+     */
+    suspend fun moveDocumentFilesToRecoveredIfUnreferenced(
+        context: Context,
+        db: AppDatabase,
+        candidatePaths: Collection<String?>
+    ): Int {
+        val clean = candidatePaths.filterNotNull().filter { it.isNotBlank() }
+        if (clean.isEmpty()) return 0
+        val referenced = HashSet<String>()
+        db.noteDocumentDao().getAllDocumentsIncludingTrashSync().forEach { doc ->
+            if (doc.filePath.isNotBlank()) referenced.add(doc.filePath)
+            doc.coverPath?.let { if (it.isNotBlank()) referenced.add(it) }
+        }
+        db.noteDao().getAllNotesIncludingTrashSync().forEach { note ->
+            note.getAttachments().forEach { att ->
+                if (att.filePath.isNotBlank()) referenced.add(att.filePath)
+            }
+        }
+        var moved = 0
+        clean.forEach { path ->
+            if (path !in referenced) {
+                if (moveFileToRecovered(context, path) != null) moved++
+            }
+        }
+        return moved
+    }
+
+    /**
+     * Scans question_vault/, note_attachments/, and note_covers/ for any unlinked files not
+     * referenced by ANY database row (active or in Trash) and moves them into `filesDir/recovered/`
+     * instead of deleting them.
+     */
+    suspend fun quarantineUnlinkedFilesToRecovered(context: Context, db: AppDatabase): Int {
+        var movedCount = 0
+        val allQuestions = db.questionDao().getAllQuestionsIncludingTrashSync()
         val referencedVaultPaths = HashSet<String>(allQuestions.size * 2)
         allQuestions.forEach { q ->
             q.questionImagePath?.let { if (it.isNotBlank()) referencedVaultPaths.add(it) }
@@ -137,8 +398,8 @@ object StorageManager {
         if (vaultDir.exists() && vaultDir.isDirectory) {
             vaultDir.listFiles()?.forEach { file ->
                 if (file.isFile && file.absolutePath !in referencedVaultPaths) {
-                    if (runCatching { file.delete() }.getOrDefault(false)) {
-                        deletedCount++
+                    if (moveFileToRecovered(context, file.absolutePath) != null) {
+                        movedCount++
                     }
                 }
             }
@@ -147,12 +408,12 @@ object StorageManager {
         val referencedNotePaths = HashSet<String>()
         val referencedCoverPaths = HashSet<String>()
 
-        db.noteDao().getAllNotesSync().forEach { note ->
+        db.noteDao().getAllNotesIncludingTrashSync().forEach { note ->
             note.getAttachments().forEach { att ->
                 if (att.filePath.isNotBlank()) referencedNotePaths.add(att.filePath)
             }
         }
-        db.noteDocumentDao().getAllDocumentsSync().forEach { doc ->
+        db.noteDocumentDao().getAllDocumentsIncludingTrashSync().forEach { doc ->
             if (doc.filePath.isNotBlank()) referencedNotePaths.add(doc.filePath)
             doc.coverPath?.let { if (it.isNotBlank()) referencedCoverPaths.add(it) }
         }
@@ -161,8 +422,8 @@ object StorageManager {
         if (notesDir.exists() && notesDir.isDirectory) {
             notesDir.listFiles()?.forEach { file ->
                 if (file.isFile && file.absolutePath !in referencedNotePaths) {
-                    if (runCatching { file.delete() }.getOrDefault(false)) {
-                        deletedCount++
+                    if (moveFileToRecovered(context, file.absolutePath) != null) {
+                        movedCount++
                     }
                 }
             }
@@ -172,31 +433,108 @@ object StorageManager {
         if (coversDir.exists() && coversDir.isDirectory) {
             coversDir.listFiles()?.forEach { file ->
                 if (file.isFile && file.absolutePath !in referencedCoverPaths) {
-                    if (runCatching { file.delete() }.getOrDefault(false)) {
-                        deletedCount++
+                    if (moveFileToRecovered(context, file.absolutePath) != null) {
+                        movedCount++
                     }
                 }
             }
         }
 
-        return deletedCount
+        val referencedPaperPaths = HashSet<String>()
+        val referencedPaperCoverPaths = HashSet<String>()
+        db.paperDao().getAllPapersIncludingTrashSync().forEach { paper ->
+            if (paper.paperPdfPath.isNotBlank()) referencedPaperPaths.add(paper.paperPdfPath)
+            paper.memoPdfPath?.let { if (it.isNotBlank()) referencedPaperPaths.add(it) }
+            paper.coverPath?.let { if (it.isNotBlank()) referencedPaperCoverPaths.add(it) }
+        }
+
+        val papersDir = File(context.filesDir, PAPERS_DIR_NAME)
+        if (papersDir.exists() && papersDir.isDirectory) {
+            papersDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.absolutePath !in referencedPaperPaths) {
+                    if (moveFileToRecovered(context, file.absolutePath) != null) {
+                        movedCount++
+                    }
+                }
+            }
+        }
+
+        val paperCoversDir = File(context.filesDir, PAPER_COVERS_DIR_NAME)
+        if (paperCoversDir.exists() && paperCoversDir.isDirectory) {
+            paperCoversDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.absolutePath !in referencedPaperCoverPaths) {
+                    if (moveFileToRecovered(context, file.absolutePath) != null) {
+                        movedCount++
+                    }
+                }
+            }
+        }
+
+        return movedCount
+    }
+
+    fun listRecoveredFiles(context: Context): List<RecoveredFileInfo> {
+        val dir = getRecoveredDir(context)
+        val files = dir.listFiles()?.filter { it.isFile } ?: return emptyList()
+        return files.sortedByDescending { it.lastModified() }.map { file ->
+            val ext = file.extension.lowercase()
+            val isImage = ext in setOf("webp", "jpg", "jpeg", "png")
+            val category = when {
+                ext == "pdf" -> "PDF Document"
+                isImage && file.name.contains("cover") -> "PDF Cover"
+                isImage && file.name.startsWith("a_") -> "Answer Memo Image"
+                isImage -> "Question Image"
+                else -> "File"
+            }
+            RecoveredFileInfo(
+                name = file.name,
+                path = file.absolutePath,
+                sizeBytes = file.length(),
+                lastModified = file.lastModified(),
+                isImage = isImage,
+                categoryHint = category
+            )
+        }
+    }
+
+    fun deleteRecoveredFile(path: String): Boolean {
+        return runCatching {
+            val f = File(path)
+            f.exists() && f.isFile && f.delete()
+        }.getOrDefault(false)
+    }
+
+    fun deleteAllRecoveredFiles(context: Context): Int {
+        val dir = getRecoveredDir(context)
+        var count = 0
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile && runCatching { file.delete() }.getOrDefault(false)) {
+                count++
+            }
+        }
+        return count
     }
 
     /**
      * Calculates total storage footprint, per-subject question + notes library breakdown,
-     * and largest stored PDFs for cleanup in Settings > Storage.
+     * recovered unlinked files, and largest stored PDFs for review/management in Settings > Storage.
      */
     suspend fun calculateStorageSummary(context: Context, db: AppDatabase): StorageSummary =
         withContext(Dispatchers.IO) {
             val vaultDir = File(context.filesDir, VAULT_DIR_NAME)
+            val papersDir = File(context.filesDir, PAPERS_DIR_NAME)
+            val paperCoversDir = File(context.filesDir, PAPER_COVERS_DIR_NAME)
             val notesDir = File(context.filesDir, NOTES_DIR_NAME)
             val coversDir = File(context.filesDir, COVERS_DIR_NAME)
+            val recoveredDir = getRecoveredDir(context)
             val dbFile = context.getDatabasePath("study_vault.db")
             val walFile = File(dbFile.parentFile, "study_vault.db-wal")
             val shmFile = File(dbFile.parentFile, "study_vault.db-shm")
 
             val vaultBytes = folderSize(vaultDir)
+            val papersBytes = folderSize(papersDir) + folderSize(paperCoversDir)
             val notesBytes = folderSize(notesDir) + folderSize(coversDir)
+            val recoveredBytes = folderSize(recoveredDir)
             val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
                 (if (walFile.exists()) walFile.length() else 0L) +
                 (if (shmFile.exists()) shmFile.length() else 0L)
@@ -210,6 +548,9 @@ object StorageManager {
 
             val allDocs = db.noteDocumentDao().getAllDocumentsSync()
             val docsBySubject = allDocs.groupBy { it.subjectId }
+
+            val allPapers = db.paperDao().getAllActivePapersSync()
+            val papersBySubject = allPapers.groupBy { it.subjectId }
 
             val breakdown = subjects.map { subject ->
                 val qs = questionsBySubject[subject.id].orEmpty()
@@ -234,6 +575,18 @@ object StorageManager {
                     if (f.exists() && f.isFile) f.length() else dSizeFallback(docs, path)
                 }
 
+                val subjPapers = papersBySubject[subject.id].orEmpty()
+                val uniquePaperPaths = HashSet<String>()
+                subjPapers.forEach { p ->
+                    if (p.paperPdfPath.isNotBlank()) uniquePaperPaths.add(p.paperPdfPath)
+                    p.memoPdfPath?.let { if (it.isNotBlank()) uniquePaperPaths.add(it) }
+                    p.coverPath?.let { if (it.isNotBlank()) uniquePaperPaths.add(it) }
+                }
+                val paperBytesUsed = uniquePaperPaths.sumOf { path ->
+                    val f = File(path)
+                    if (f.exists() && f.isFile) f.length() else 0L
+                }
+
                 SubjectStorageUsage(
                     subjectId = subject.id,
                     subjectName = subject.name,
@@ -241,9 +594,11 @@ object StorageManager {
                     questionCount = qs.size,
                     bytesUsed = qBytes,
                     pdfCount = docs.size,
-                    notesBytesUsed = docBytes
+                    notesBytesUsed = docBytes,
+                    paperCount = subjPapers.size,
+                    papersBytesUsed = paperBytesUsed
                 )
-            }.sortedByDescending { it.bytesUsed + it.notesBytesUsed }
+            }.sortedByDescending { it.bytesUsed + it.notesBytesUsed + it.papersBytesUsed }
 
             val largePdfs = allDocs
                 .sortedByDescending { doc ->
@@ -265,12 +620,17 @@ object StorageManager {
                     )
                 }
 
+            val recoveredList = listRecoveredFiles(context)
+
             StorageSummary(
-                totalBytes = vaultBytes + notesBytes + dbBytes + cacheBytes,
+                totalBytes = vaultBytes + papersBytes + notesBytes + dbBytes + cacheBytes + recoveredBytes,
                 vaultBytes = vaultBytes,
+                papersBytes = papersBytes,
                 notesBytes = notesBytes,
                 databaseBytes = dbBytes,
                 cacheBytes = cacheBytes,
+                recoveredBytes = recoveredBytes,
+                recoveredFiles = recoveredList,
                 subjectBreakdown = breakdown,
                 largePdfs = largePdfs
             )
@@ -285,8 +645,8 @@ object StorageManager {
 
     /**
      * Re-encodes all existing question & answer images at [quality] (max width 1400px, auto-grayscale, WebP).
-     * Never deletes an old file unless the replacement file was written, verified non-empty & decodable,
-     * and all database references were safely updated.
+     * Never removes an old file unless the replacement file was written, verified non-empty & decodable,
+     * and all database references were safely updated (and moves unreferenced old files to `recovered/`).
      */
     suspend fun compressExistingQuestions(
         context: Context,
@@ -295,7 +655,7 @@ object StorageManager {
         onProgress: (processed: Int, total: Int) -> Unit
     ): RecompressionReport = withContext(Dispatchers.IO) {
         val vaultDir = getVaultDir(context)
-        val allQuestions = db.questionDao().getAllQuestionsSync()
+        val allQuestions = db.questionDao().getAllQuestionsIncludingTrashSync()
         val uniquePaths = linkedSetOf<String>()
         allQuestions.forEach { q ->
             q.questionImagePath?.let { if (it.isNotBlank()) uniquePaths.add(it) }
@@ -351,36 +711,46 @@ object StorageManager {
                                     vaultDir,
                                     "opt_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.webp"
                                 )
-                                FileOutputStream(tempFile).use { out ->
-                                    out.write(newBytes)
-                                    out.fd.sync()
-                                }
-                                // Verify new file exists, is non-empty, and decodes cleanly before touching DB or old file
-                                val verifyBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                BitmapFactory.decodeFile(tempFile.absolutePath, verifyBounds)
-                                val isValid = tempFile.exists() &&
-                                    tempFile.length() > 0L &&
-                                    verifyBounds.outWidth > 0 &&
-                                    verifyBounds.outHeight > 0
+                                try {
+                                    FileOutputStream(tempFile).use { out ->
+                                        out.write(newBytes)
+                                        out.fd.sync()
+                                    }
+                                    val verifyBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    BitmapFactory.decodeFile(tempFile.absolutePath, verifyBounds)
+                                    val isValid = tempFile.exists() &&
+                                        tempFile.length() > 0L &&
+                                        verifyBounds.outWidth > 0 &&
+                                        verifyBounds.outHeight > 0
 
-                                if (isValid) {
-                                    tempFile.absolutePath
-                                } else {
+                                    if (isValid) {
+                                        tempFile.absolutePath
+                                    } else {
+                                        runCatching { tempFile.delete() }
+                                        null
+                                    }
+                                } catch (ioErr: Throwable) {
                                     runCatching { tempFile.delete() }
-                                    null
+                                    throw ioErr
                                 }
                             }
 
                             if (targetPath != null && targetPath != oldPath) {
-                                db.withTransaction {
-                                    db.questionDao().replaceQuestionImagePathEverywhere(oldPath, targetPath)
-                                    db.questionDao().replaceAnswerImagePathEverywhere(oldPath, targetPath)
+                                try {
+                                    db.withTransaction {
+                                        db.questionDao().replaceQuestionImagePathEverywhere(oldPath, targetPath)
+                                        db.questionDao().replaceAnswerImagePathEverywhere(oldPath, targetPath)
+                                    }
+                                    movePathsToRecoveredIfUnreferenced(context, db, listOf(oldPath))
+                                    val saved = (oldSize - File(targetPath).length()).coerceAtLeast(0L)
+                                    totalBytesSaved += saved
+                                    compressedCount++
+                                } catch (txErr: Throwable) {
+                                    if (existingMatch == null) {
+                                        runCatching { File(targetPath).delete() }
+                                    }
+                                    throw txErr
                                 }
-                                // Only delete old file if no DB row still points to it
-                                deletePathsIfUnreferenced(db, listOf(oldPath))
-                                val saved = (oldSize - File(targetPath).length()).coerceAtLeast(0L)
-                                totalBytesSaved += saved
-                                compressedCount++
                             }
                         }
                     }
@@ -401,7 +771,8 @@ object StorageManager {
     }
 
     /**
-     * Clears temporary import caches, camera photos, and image loader caches.
+     * Clears only temporary import caches, camera photos, and cacheDir files.
+     * Never touches permanent storage in filesDir.
      */
     fun clearAllCache(context: Context): Long {
         var freed = ImportCacheManager.clearImportCache(context)

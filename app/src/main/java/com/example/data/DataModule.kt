@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import com.example.data.local.AppDatabase
 import com.example.data.repository.StudyVaultRepository
+import com.example.data.util.DeviceCapabilityUtils
 import com.example.data.util.DocumentRenderer
 import com.example.data.util.ImportCacheManager
 import java.io.File
@@ -28,7 +29,10 @@ sealed interface PdfOpenError {
  * Thread-safe Android PdfRenderer session designed for continuous vertical scrolling
  * and multi-resolution pinch/double-tap zoom with bounded LRU memory management.
  */
-class PdfDocumentSession(file: File) {
+class PdfDocumentSession(
+    file: File,
+    private val lowRamMode: Boolean = false
+) {
 
     private val lock = Any()
     private var pfd: ParcelFileDescriptor? = null
@@ -38,8 +42,10 @@ class PdfDocumentSession(file: File) {
     val aspectRatios: FloatArray
     val errorType: PdfOpenError?
 
-    // 24MB bounded LRU cache evicts off-screen pages smoothly so 200+ page PDFs stay responsive without OOM
-    private val bitmapCache = object : LruCache<PdfPageCacheKey, Bitmap>(24 * 1024 * 1024) {
+    // Bounded LRU cache (6MB on low-RAM phones, 24MB otherwise) so 200+ page PDFs stay responsive without OOM
+    private val bitmapCache = object : LruCache<PdfPageCacheKey, Bitmap>(
+        if (lowRamMode) 6 * 1024 * 1024 else 24 * 1024 * 1024
+    ) {
         override fun sizeOf(key: PdfPageCacheKey, value: Bitmap): Int {
             return value.allocationByteCount.coerceAtLeast(1)
         }
@@ -94,7 +100,8 @@ class PdfDocumentSession(file: File) {
 
     fun renderPage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
         if (pageIndex < 0 || pageIndex >= pageCount) return null
-        val safeW = targetWidthPx.coerceIn(240, DataModule.MAX_RENDER_WIDTH_PX)
+        val maxCap = if (lowRamMode) DataModule.DEFAULT_BASE_MAX_WIDTH_PX else DataModule.MAX_RENDER_WIDTH_PX
+        val safeW = targetWidthPx.coerceIn(240, maxCap)
         val key = PdfPageCacheKey(pageIndex, safeW)
 
         synchronized(lock) {
@@ -115,6 +122,10 @@ class PdfDocumentSession(file: File) {
                     bitmapCache.put(key, bmp)
                     bmp
                 }
+            } catch (_: OutOfMemoryError) {
+                bitmapCache.evictAll()
+                System.gc()
+                null
             } catch (_: Throwable) {
                 null
             }
@@ -199,7 +210,8 @@ object DataModule {
 
     fun provideDocumentRenderer(context: Context): DocumentRenderer = DocumentRenderer(context)
 
-    fun openPdfReaderSession(file: File): PdfDocumentSession = PdfDocumentSession(file)
+    fun openPdfReaderSession(file: File, lowRamMode: Boolean = false): PdfDocumentSession =
+        PdfDocumentSession(file, lowRamMode = lowRamMode)
 
     fun openPdfReaderSession(context: Context, uri: Uri): PdfDocumentSession {
         val localFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
@@ -207,7 +219,8 @@ object DataModule {
         } else {
             ImportCacheManager.copyUriToCache(context, uri, isPdfHint = true)
         }
-        return PdfDocumentSession(localFile)
+        val lowRam = DeviceCapabilityUtils.getProfile(context).lowRamMode
+        return PdfDocumentSession(localFile, lowRamMode = lowRam)
     }
 
     /**

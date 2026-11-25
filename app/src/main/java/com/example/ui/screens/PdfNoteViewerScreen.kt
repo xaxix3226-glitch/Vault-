@@ -114,6 +114,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.DataModule
 import com.example.data.PdfDocumentSession
 import com.example.data.PdfOpenError
+import com.example.data.util.DeviceCapabilityUtils
 import com.example.data.util.NoteAttachmentManager
 import com.example.data.util.PdfPrefsManager
 import com.example.ui.theme.DangerRed
@@ -188,10 +189,14 @@ fun PdfNoteViewerScreen(
         }
     }
 
+    val lowMemoryProfile = remember(context) { DeviceCapabilityUtils.getProfile(context) }
     var session by remember(filePath) { mutableStateOf<PdfDocumentSession?>(null) }
-    LaunchedEffect(filePath) {
+    LaunchedEffect(filePath, lowMemoryProfile.lowRamMode) {
         session = withContext(Dispatchers.IO) {
-            DataModule.openPdfReaderSession(File(filePath))
+            DataModule.openPdfReaderSession(
+                file = File(filePath),
+                lowRamMode = lowMemoryProfile.lowRamMode
+            )
         }
     }
     DisposableEffect(filePath) {
@@ -496,11 +501,15 @@ fun PdfNoteViewerScreen(
                         settledRenderWidthPx = DataModule.computeRenderWidthForZoom(viewportWidthPx, zoomScale)
                     }
 
-                    // Keep continuous scrolling smooth and memory-light by prefetching neighbors and freeing distant pages
-                    LaunchedEffect(currentPageIndex, settledRenderWidthPx, activeSession) {
+                    // Keep scrolling smooth on normal RAM; disable background preloading on low-RAM phones
+                    LaunchedEffect(currentPageIndex, settledRenderWidthPx, activeSession, lowMemoryProfile.enablePreloading) {
                         withContext(Dispatchers.IO) {
-                            activeSession.evictDistantPages(currentPageIndex, keepRadius = 8)
-                            activeSession.prefetchAdjacentPages(currentPageIndex, settledRenderWidthPx, radius = 1)
+                            if (lowMemoryProfile.enablePreloading) {
+                                activeSession.evictDistantPages(currentPageIndex, keepRadius = 8)
+                                activeSession.prefetchAdjacentPages(currentPageIndex, settledRenderWidthPx, radius = 1)
+                            } else {
+                                activeSession.evictDistantPages(currentPageIndex, keepRadius = 2)
+                            }
                         }
                     }
 
@@ -764,8 +773,8 @@ fun PdfNoteViewerScreen(
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = DangerRed) },
-            title = { Text("Delete \"$currentDisplayName\"?") },
-            text = { Text("This PDF will be permanently removed from your Notes.") },
+            title = { Text("Move \"$currentDisplayName\" to Trash?") },
+            text = { Text("This PDF will move to Trash. The file stays safe on disk until you delete it forever in Settings > Trash.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -775,7 +784,7 @@ fun PdfNoteViewerScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
                 ) {
-                    Text("Delete")
+                    Text("Move to Trash")
                 }
             },
             dismissButton = {
@@ -797,22 +806,32 @@ private fun PdfContinuousPageItem(
     isNightMode: Boolean
 ) {
     // Retain previously rendered bitmap while higher-zoom resolution is rendering to avoid flicker
+    var retryCounter by remember(pageIndex, session) { mutableIntStateOf(0) }
+    var renderFailed by remember(pageIndex, session) { mutableStateOf(false) }
     var imageBitmap by remember(pageIndex, session) {
         mutableStateOf<ImageBitmap?>(
             session.getCached(pageIndex, renderWidthPx)?.asImageBitmap()
         )
     }
 
-    LaunchedEffect(pageIndex, renderWidthPx, session) {
+    LaunchedEffect(pageIndex, renderWidthPx, session, retryCounter) {
+        renderFailed = false
         val cached = session.getCached(pageIndex, renderWidthPx)
         if (cached != null && !cached.isRecycled) {
             imageBitmap = cached.asImageBitmap()
         } else {
             val bmp = withContext(Dispatchers.IO) {
-                session.renderPage(pageIndex, renderWidthPx)
+                try {
+                    session.renderPage(pageIndex, renderWidthPx)
+                } catch (_: OutOfMemoryError) {
+                    System.gc()
+                    null
+                }
             }
             if (bmp != null && !bmp.isRecycled) {
                 imageBitmap = bmp.asImageBitmap()
+            } else if (imageBitmap == null) {
+                renderFailed = true
             }
         }
     }
@@ -833,6 +852,25 @@ private fun PdfContinuousPageItem(
                 contentScale = ContentScale.FillWidth,
                 colorFilter = nightFilter
             )
+        } else if (renderFailed) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Not enough memory to render page ${pageIndex + 1}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                OutlinedButton(
+                    onClick = { retryCounter += 1 },
+                    modifier = Modifier.testTag("pdf_page_retry_$pageIndex")
+                ) {
+                    Text("Retry")
+                }
+            }
         } else {
             CircularProgressIndicator(
                 color = DeepTeal,

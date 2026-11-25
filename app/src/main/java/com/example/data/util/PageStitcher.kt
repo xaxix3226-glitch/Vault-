@@ -1,6 +1,7 @@
 package com.example.data.util
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -148,6 +149,9 @@ object PageStitcher {
                 maxHeightPx = maxHeightPx,
                 autoTrimMargins = false
             )
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            null
         } catch (e: Exception) {
             Log.e(TAG, "Failed to stitch fragments", e)
             null
@@ -249,6 +253,9 @@ object PageStitcher {
             }
 
             output
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            null
         } catch (e: Exception) {
             Log.e(TAG, "Failed to stitch bitmap list", e)
             null
@@ -331,8 +338,21 @@ object PageStitcher {
 
             val fileName = "${prefix}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.webp"
             val file = File(targetDir, fileName)
-            FileOutputStream(file).use { out ->
-                out.write(bytes)
+            try {
+                FileOutputStream(file).use { out ->
+                    out.write(bytes)
+                    out.fd.sync()
+                }
+            } catch (ioErr: Throwable) {
+                runCatching { file.delete() }
+                return StitchOutcome(errorReason = ioErr.localizedMessage ?: "Failed writing image file.")
+            }
+
+            val verifyBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, verifyBounds)
+            if (!file.exists() || file.length() <= 0L || verifyBounds.outWidth <= 0 || verifyBounds.outHeight <= 0) {
+                runCatching { file.delete() }
+                return StitchOutcome(errorReason = "Saved image file could not be verified on disk.")
             }
 
             StitchOutcome(
@@ -341,6 +361,9 @@ object PageStitcher {
                     sha256Hash = hashHex
                 )
             )
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            StitchOutcome(errorReason = "Low memory while saving this image. Close other apps or select fewer pages and retry.")
         } catch (e: Exception) {
             Log.e(TAG, "Failed saving stitched strand to WebP", e)
             StitchOutcome(errorReason = e.localizedMessage ?: e.javaClass.simpleName)
@@ -378,7 +401,8 @@ object PageStitcher {
         topTrimFraction: Float = 0f,
         bottomTrimFraction: Float = 1f,
         quality: Int = CompressionQuality.BALANCED.webpQuality,
-        deduplicateExisting: Boolean = true
+        deduplicateExisting: Boolean = true,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX
     ): StitchOutcome {
         if (fragments.isEmpty()) {
             return StitchOutcome(errorReason = "No pages or cropped boxes were selected.")
@@ -391,7 +415,8 @@ object PageStitcher {
             renderer = renderer,
             fragments = fragments,
             topTrimFraction = topTrimFraction,
-            bottomTrimFraction = bottomTrimFraction
+            bottomTrimFraction = bottomTrimFraction,
+            maxWidthPx = maxWidthPx
         ) ?: return StitchOutcome(
             errorReason = "Could not render selected page(s) from ${renderer.documentTitle}."
         )
@@ -409,5 +434,71 @@ object PageStitcher {
                 stitched.recycle()
             }
         }
+    }
+
+    /**
+     * Vertically trims an existing saved image strand between [topTrimFraction] and [bottomTrimFraction]
+     * and writes a new verified WebP file inside [targetDir]. Original file is kept untouched.
+     */
+    fun trimSavedImageFile(
+        sourceFilePath: String,
+        topTrimFraction: Float,
+        bottomTrimFraction: Float,
+        targetDir: File,
+        prefix: String = "q_trimmed",
+        quality: Int = CompressionQuality.BALANCED.webpQuality
+    ): StitchOutcome {
+        val srcFile = File(sourceFilePath)
+        if (!srcFile.exists() || srcFile.length() <= 0L) {
+            return StitchOutcome(errorReason = "Original question image file was not found.")
+        }
+        val decoded = try {
+            BitmapFactory.decodeFile(srcFile.absolutePath)
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            return StitchOutcome(errorReason = "Not enough memory to trim this image right now. Tap Retry after closing other apps.")
+        } ?: return StitchOutcome(errorReason = "Could not decode question image for trimming.")
+        var cropped: Bitmap? = null
+        return try {
+            cropped = stitchBitmaps(
+                bitmaps = listOf(decoded),
+                topTrimFraction = topTrimFraction,
+                bottomTrimFraction = bottomTrimFraction,
+                gapPx = 0,
+                autoTrimMargins = false
+            )
+            val resultBitmap = cropped
+                ?: return StitchOutcome(errorReason = "Could not create trimmed question image.")
+            saveStrandToWebPOutcome(
+                targetDir = targetDir,
+                bitmap = resultBitmap,
+                prefix = prefix,
+                quality = quality,
+                deduplicateExisting = false
+            )
+        } finally {
+            if (cropped != null && cropped !== decoded && !cropped.isRecycled) {
+                cropped.recycle()
+            }
+            if (!decoded.isRecycled) {
+                decoded.recycle()
+            }
+        }
+    }
+
+    /**
+     * Returns an inclusive ascending list of valid page indices between [anchorPageIndex] and [targetPageIndex].
+     */
+    fun computePageRangeIndices(
+        anchorPageIndex: Int,
+        targetPageIndex: Int,
+        pageCount: Int
+    ): List<Int> {
+        if (pageCount <= 0) return emptyList()
+        val safeA = anchorPageIndex.coerceIn(0, pageCount - 1)
+        val safeB = targetPageIndex.coerceIn(0, pageCount - 1)
+        val start = minOf(safeA, safeB)
+        val end = maxOf(safeA, safeB)
+        return (start..end).toList()
     }
 }

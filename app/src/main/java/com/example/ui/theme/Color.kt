@@ -2,26 +2,52 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Primary Brand Colors: Deep Teal & Warm Amber
+// StudyVault Exact Design Tokens
+val InkText = Color(0xFF10302C)
+val MutedText = Color(0xFF52625F)
+val CanvasBackground = Color(0xFFF6F5F0)
+val CardSurface = Color(0xFFFFFFFF)
+val LineBorder = Color(0xFFE1E5E1)
+
 val DeepTeal = Color(0xFF0F766E)
-val DeepTealDark = Color(0xFF115E59)
-val DeepTealLight = Color(0xFF14B8A6)
-val TealContainer = Color(0xFFCCFBF1)
-val OnTealContainer = Color(0xFF134E4A)
+val DarkTeal = Color(0xFF0B5A54)
+val LightTeal = Color(0xFFD5EEEA)
 
 val WarmAmber = Color(0xFFF59E0B)
-val WarmAmberDark = Color(0xFFD97706)
-val AmberContainer = Color(0xFFFEF3C7)
-val OnAmberContainer = Color(0xFF78350F)
+val LightAmber = Color(0xFFFDEBC8)
+val OnAmberText = Color(0xFF2B1A00)
 
-val OffWhiteBackground = Color(0xFFF8FAFC)
-val SurfaceCard = Color(0xFFFFFFFF)
-val TextPrimary = Color(0xFF0F172A)
-val TextSecondary = Color(0xFF64748B)
-val TextMuted = Color(0xFF94A3B8)
-val CardBorder = Color(0xFFE2E8F0)
-val DangerRed = Color(0xFFEF4444)
-val DangerContainer = Color(0xFFFEE2E2)
+val SuccessGreen = Color(0xFF15803D)
+val LightSuccess = Color(0xFFDCF3E4)
+
+val DangerRed = Color(0xFFB42318)
+val LightDanger = Color(0xFFFBE4E1)
+
+// Backward-compatible semantic aliases
+val DeepTealDark = DarkTeal
+val DeepTealLight = Color(0xFF14B8A6)
+val TealContainer = LightTeal
+val OnTealContainer = InkText
+
+val WarmAmberDark = Color(0xFFD97706)
+val AmberContainer = LightAmber
+val OnAmberContainer = OnAmberText
+
+val OffWhiteBackground = CanvasBackground
+val SurfaceCard = CardSurface
+val TextPrimary = InkText
+val TextSecondary = MutedText
+val TextMuted = Color(0xFF758581)
+val CardBorder = LineBorder
+val DangerContainer = LightDanger
+
+// Dark Theme Tokens
+val DarkBackground = Color(0xFF0B1513)
+val DarkCardSurface = Color(0xFF13221F)
+val DarkSurfaceVariant = Color(0xFF1C302C)
+val DarkInkText = Color(0xFFEFF5F3)
+val DarkMutedText = Color(0xFFA7B8B3)
+val DarkLineBorder = Color(0xFF253C37)
 
 /**
  * Curated 80-colour palette spanning Red, Orange, Amber, Yellow, Lime, Green, Teal,

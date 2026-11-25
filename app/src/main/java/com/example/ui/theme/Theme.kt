@@ -1,65 +1,100 @@
 package com.example.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import com.example.data.util.AppThemeMode
+import com.example.data.util.LocalPaperDisplayMode
+import com.example.data.util.PaperDisplayMode
 
 private val LightColorScheme = lightColorScheme(
     primary = DeepTeal,
     onPrimary = Color.White,
-    primaryContainer = TealContainer,
-    onPrimaryContainer = OnTealContainer,
+    primaryContainer = LightTeal,
+    onPrimaryContainer = InkText,
     secondary = WarmAmber,
-    onSecondary = Color.White,
-    secondaryContainer = AmberContainer,
-    onSecondaryContainer = OnAmberContainer,
-    tertiary = DeepTealLight,
+    onSecondary = OnAmberText,
+    secondaryContainer = LightAmber,
+    onSecondaryContainer = OnAmberText,
+    tertiary = DarkTeal,
     onTertiary = Color.White,
-    background = OffWhiteBackground,
-    onBackground = TextPrimary,
-    surface = SurfaceCard,
-    onSurface = TextPrimary,
-    surfaceVariant = Color(0xFFF1F5F9),
-    onSurfaceVariant = TextSecondary,
-    outline = CardBorder,
-    outlineVariant = Color(0xFFE2E8F0),
+    tertiaryContainer = LightSuccess,
+    onTertiaryContainer = SuccessGreen,
+    background = CanvasBackground,
+    onBackground = InkText,
+    surface = CardSurface,
+    onSurface = InkText,
+    surfaceVariant = Color(0xFFECEFE9),
+    onSurfaceVariant = MutedText,
+    outline = LineBorder,
+    outlineVariant = LineBorder,
     error = DangerRed,
     onError = Color.White,
-    errorContainer = DangerContainer,
-    onErrorContainer = Color(0xFF991B1B)
+    errorContainer = LightDanger,
+    onErrorContainer = DangerRed
 )
 
 private val DarkColorScheme = darkColorScheme(
     primary = DeepTealLight,
-    onPrimary = Color(0xFF003833),
-    primaryContainer = DeepTealDark,
-    onPrimaryContainer = TealContainer,
+    onPrimary = Color(0xFF003732),
+    primaryContainer = DarkTeal,
+    onPrimaryContainer = LightTeal,
     secondary = WarmAmber,
-    onSecondary = Color(0xFF452B00),
-    secondaryContainer = Color(0xFF654100),
-    onSecondaryContainer = AmberContainer,
-    background = Color(0xFF0F172A),
-    onBackground = Color(0xFFF8FAFC),
-    surface = Color(0xFF1E293B),
-    onSurface = Color(0xFFF8FAFC),
-    surfaceVariant = Color(0xFF334155),
-    onSurfaceVariant = Color(0xFFCBD5E1),
-    outline = Color(0xFF475569)
+    onSecondary = OnAmberText,
+    secondaryContainer = Color(0xFF5A3900),
+    onSecondaryContainer = LightAmber,
+    tertiary = DeepTeal,
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFF144225),
+    onTertiaryContainer = LightSuccess,
+    background = DarkBackground,
+    onBackground = DarkInkText,
+    surface = DarkCardSurface,
+    onSurface = DarkInkText,
+    surfaceVariant = DarkSurfaceVariant,
+    onSurfaceVariant = DarkMutedText,
+    outline = DarkLineBorder,
+    outlineVariant = DarkLineBorder,
+    error = Color(0xFFF87171),
+    onError = Color(0xFF450A0A),
+    errorContainer = Color(0xFF691A16),
+    onErrorContainer = LightDanger
+)
+
+val StudyVaultShapes = Shapes(
+    extraSmall = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(18.dp),
+    extraLarge = RoundedCornerShape(24.dp)
 )
 
 @Composable
 fun StudyVaultTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: AppThemeMode = AppThemeMode.LIGHT,
+    paperDisplayMode: PaperDisplayMode = PaperDisplayMode.NORMAL,
+    darkTheme: Boolean = when (themeMode) {
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.DARK -> true
+    },
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = Typography,
-        content = content
-    )
+    CompositionLocalProvider(LocalPaperDisplayMode provides paperDisplayMode) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = Typography,
+            shapes = StudyVaultShapes,
+            content = content
+        )
+    }
 }

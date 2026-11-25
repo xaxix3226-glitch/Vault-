@@ -267,13 +267,15 @@ fun DeleteNoteConfirmDialog(
         },
         title = {
             Text(
-                text = "Delete \"${note.title.ifBlank { "Note" }}\"?",
+                text = "Move \"${note.title.ifBlank { "Note" }}\" to Trash?",
                 style = MaterialTheme.typography.titleLarge
             )
         },
         text = {
+            val attCount = note.getAttachments().size
+            val attSuffix = if (attCount > 0) " and its $attCount attached PDF${if (attCount == 1) "" else "s"}" else ""
             Text(
-                text = "Are you sure you want to delete this study note? Any attached PDF documents inside it will also be deleted.",
+                text = "This study note$attSuffix will move to Trash. Files stay safe on disk until you empty Trash.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -284,7 +286,7 @@ fun DeleteNoteConfirmDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
                 modifier = Modifier.testTag("confirm_delete_note_button")
             ) {
-                Text("Delete Note")
+                Text("Move to Trash")
             }
         },
         dismissButton = {

@@ -37,7 +37,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.OffWhiteBackground
 import com.example.ui.theme.WarmAmber
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -50,7 +49,7 @@ fun ComingSoonScreen(
     BackHandler { onBack() }
 
     Scaffold(
-        containerColor = OffWhiteBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {

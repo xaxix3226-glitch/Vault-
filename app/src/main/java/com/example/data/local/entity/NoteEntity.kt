@@ -27,7 +27,8 @@ data class NoteEntity(
     val title: String,
     val body: String,
     val attachmentsJson: String = "[]",
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val deletedAt: Long? = null
 ) {
     fun getAttachments(): List<NoteAttachment> = NoteAttachment.listFromJsonString(attachmentsJson)
 }

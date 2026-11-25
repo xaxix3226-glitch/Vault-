@@ -31,5 +31,40 @@ data class QuestionEntity(
     val answerImagePath: String? = null,
     val isFavourite: Boolean = false,
     val label: String? = null,
-    val marks: Int? = null
-)
+    val marks: Int? = null,
+    val timeTakenSeconds: Int? = null,
+    val lastAttemptAt: Long? = null,
+    val questionHash: String? = null,
+    val deletedAt: Long? = null,
+    val isRevisit: Boolean = false,
+    val practisedAt: Long? = null,
+    val paperYear: Int? = null,
+    val paperType: String? = null,
+    val sortIndex: Int = 0
+) {
+    fun formattedPaperTag(): String? = formatPaperTag(paperYear, paperType)
+
+    companion object {
+        val PAPER_TYPE_OPTIONS = listOf("1", "2", "3", "Other")
+
+        fun formatPaperTypeShort(paperType: String?): String? {
+            val clean = paperType?.trim()?.ifBlank { null } ?: return null
+            return when (clean) {
+                "1", "2", "3" -> "P$clean"
+                "Other" -> "Other"
+                else -> clean
+            }
+        }
+
+        fun formatPaperTag(paperYear: Int?, paperType: String?): String? {
+            val yearPart = paperYear?.takeIf { it in 1980..2100 }?.toString()
+            val paperPart = formatPaperTypeShort(paperType)
+            return when {
+                yearPart != null && paperPart != null -> "$yearPart - $paperPart"
+                yearPart != null -> yearPart
+                paperPart != null -> paperPart
+                else -> null
+            }
+        }
+    }
+}

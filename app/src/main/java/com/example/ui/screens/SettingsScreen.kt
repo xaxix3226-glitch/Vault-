@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,23 +28,32 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -48,31 +61,58 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Feedback
+import androidx.compose.material.icons.filled.Info
+import com.example.BuildConfig
+import com.example.data.util.AppThemeMode
+import com.example.data.util.BackupPrefsState
+import com.example.data.util.BackupRestoreMode
 import com.example.data.util.CompressionQuality
+import com.example.data.util.CrashRecoveryManager
+import com.example.data.util.PaperDisplayMode
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSummary
 import com.example.data.util.TimerPreferences
 import com.example.data.util.TimerSettings
 import com.example.ui.components.BackupDialog
+import com.example.ui.components.rememberBackupRestoreController
+import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.OffWhiteBackground
 import com.example.ui.theme.TealContainer
 import com.example.ui.theme.WarmAmber
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     storageSummary: StorageSummary,
     compressionQuality: CompressionQuality,
     timerPreferences: TimerPreferences = TimerPreferences(),
+    trashItemCount: Int = 0,
+    archivedSubjectCount: Int = 0,
+    appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    paperDisplayMode: PaperDisplayMode = PaperDisplayMode.NORMAL,
+    backupPrefs: BackupPrefsState = BackupPrefsState(),
+    onSelectAppThemeMode: (AppThemeMode) -> Unit = {},
+    onSelectPaperDisplayMode: (PaperDisplayMode) -> Unit = {},
     onStepMinutesPerMark: (Int) -> Unit = {},
     onSetTimerSound: (Boolean) -> Unit = {},
     onSetTimerVibration: (Boolean) -> Unit = {},
@@ -80,19 +120,69 @@ fun SettingsScreen(
     onRefreshStorage: () -> Unit,
     onBack: () -> Unit,
     onOpenStorageSettings: () -> Unit,
-    onExportBackup: (android.net.Uri, (Result<Int>) -> Unit) -> Unit,
-    onImportBackup: (android.net.Uri, (Result<Int>) -> Unit) -> Unit
+    onOpenTrash: () -> Unit = {},
+    onOpenArchived: () -> Unit = {},
+    onExportBackup: (Uri, (Result<Int>) -> Unit) -> Unit,
+    onImportBackup: (Uri, (Result<Int>) -> Unit) -> Unit,
+    onImportBackupWithMode: (Uri, BackupRestoreMode, (String, Float?) -> Unit, (Result<Int>) -> Unit) -> Unit = { uri, _, _, cb ->
+        onImportBackup(uri, cb)
+    },
+    onToggleAutoBackup: (Boolean) -> Unit = {},
+    onSelectBackupFolder: (Uri) -> Unit = {},
+    onRunBackupToFolder: ((Result<Int>) -> Unit) -> Unit = {},
+    onMarkUninstallWarningShown: () -> Unit = {}
 ) {
     BackHandler { onBack() }
+
+    val context = LocalContext.current
 
     LaunchedEffect(Unit) {
         onRefreshStorage()
     }
 
     var showBackupDialog by remember { mutableStateOf(false) }
+    var isBackingUpOrRestoring by remember { mutableStateOf(false) }
+    var backupFeedback by remember { mutableStateOf<String?>(null) }
+
+    val restoreController = rememberBackupRestoreController(
+        defaultMode = BackupRestoreMode.ADD_TO_EXISTING,
+        onImportBackupWithMode = onImportBackupWithMode,
+        onRestoreStatusMessage = { msg, _ -> backupFeedback = msg }
+    )
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            onSelectBackupFolder(treeUri)
+            onMarkUninstallWarningShown()
+            backupFeedback = "Backup folder updated."
+        }
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            isBackingUpOrRestoring = true
+            backupFeedback = "Exporting backup..."
+            onExportBackup(uri) { result ->
+                isBackingUpOrRestoring = false
+                result.fold(
+                    onSuccess = { count ->
+                        onMarkUninstallWarningShown()
+                        backupFeedback = "Backup complete ($count items saved)."
+                    },
+                    onFailure = { err ->
+                        backupFeedback = "Backup failed: ${err.localizedMessage}"
+                    }
+                )
+            }
+        }
+    }
 
     Scaffold(
-        containerColor = OffWhiteBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
@@ -128,6 +218,7 @@ fun SettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Storage Row
             item {
                 Card(
                     modifier = Modifier
@@ -149,13 +240,13 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .size(44.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(TealContainer),
+                                .background(MaterialTheme.colorScheme.primaryContainer),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Storage,
                                 contentDescription = null,
-                                tint = DeepTeal
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
                         Spacer(modifier = Modifier.width(14.dp))
@@ -165,8 +256,13 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
+                            val unlinkedSuffix = if (storageSummary.recoveredFiles.isNotEmpty()) {
+                                " • ${storageSummary.recoveredFiles.size} unlinked"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = "${StorageManager.formatBytes(storageSummary.totalBytes)} used • Quality: ${compressionQuality.label}",
+                                text = "${StorageManager.formatBytes(storageSummary.totalBytes)} used • Quality: ${compressionQuality.label}$unlinkedSuffix",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -176,6 +272,465 @@ fun SettingsScreen(
                             contentDescription = "Open Storage Settings",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+            }
+
+            // Trash Row (Settings > Trash)
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onOpenTrash() }
+                        .testTag("settings_trash_row"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(DangerRed.copy(alpha = 0.1f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = null,
+                                tint = DangerRed
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Trash",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (trashItemCount == 0) {
+                                    "Empty • Deleted items stay here safely"
+                                } else {
+                                    "$trashItemCount ${if (trashItemCount == 1) "item" else "items"} • Tap to restore or delete forever"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = "Open Trash",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Archived Subjects Row (Settings > Archived)
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onOpenArchived() }
+                        .testTag("settings_archived_row"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Archive,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Archived",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (archivedSubjectCount == 0) {
+                                    "No archived subjects"
+                                } else {
+                                    "$archivedSubjectCount ${if (archivedSubjectCount == 1) "subject" else "subjects"} hidden from Home"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = "Open Archived Subjects",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Settings > Appearance (Theme & Night Reading Paper Display)
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_appearance_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DarkMode,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Appearance",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "App theme and night reading paper display",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        Text(
+                            text = "App theme",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AppThemeMode.entries.forEach { mode ->
+                                val selected = appThemeMode == mode
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { onSelectAppThemeMode(mode) }
+                                        .testTag("theme_mode_${mode.name}")
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = mode.label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                        Text(
+                            text = "Paper display (question & memo viewer)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PaperDisplayMode.entries.forEach { mode ->
+                                val selected = paperDisplayMode == mode
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { onSelectPaperDisplayMode(mode) }
+                                        .testTag("paper_mode_${mode.name}")
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = mode.label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            text = "${paperDisplayMode.description} Applied at display time only; stored paper images never change.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("paper_mode_description")
+                        )
+                    }
+                }
+            }
+
+            // Settings > Backup Card (Automatic backup + folder + Back up now + Restore + Last backup)
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_backup_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(WarmAmber.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderZip,
+                                    contentDescription = null,
+                                    tint = WarmAmber
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Backup",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = backupPrefs.formattedLastBackup(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = DeepTeal,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.testTag("settings_last_backup_text")
+                                )
+                            }
+                            TextButton(
+                                onClick = { showBackupDialog = true },
+                                modifier = Modifier.testTag("settings_backup_row")
+                            ) {
+                                Text("Details", color = DeepTeal, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        TimerSwitchRow(
+                            title = "Automatic backup",
+                            subtitle = "Every 7 days or 10 new questions (keeps last 3 archives)",
+                            checked = backupPrefs.autoBackupEnabled,
+                            onCheckedChange = { enabled ->
+                                if (enabled && backupPrefs.folderUri.isNullOrBlank()) {
+                                    onToggleAutoBackup(true)
+                                    folderPickerLauncher.launch(null)
+                                } else {
+                                    onToggleAutoBackup(enabled)
+                                }
+                                onMarkUninstallWarningShown()
+                            },
+                            testTag = "settings_auto_backup_switch"
+                        )
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { folderPickerLauncher.launch(null) }
+                                .testTag("settings_pick_backup_folder")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Backup folder",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = backupPrefs.folderDisplayName ?: "Tap to choose backup folder",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (backupPrefs.folderDisplayName != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Tip: choose Google Drive or another cloud-synced folder so backups survive losing or switching your phone.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (isBackingUpOrRestoring) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(color = DeepTeal, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = backupFeedback ?: "Working...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = DeepTeal
+                                )
+                            }
+                        } else if (backupFeedback != null) {
+                            Text(
+                                text = backupFeedback ?: "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = DeepTeal,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (!backupPrefs.folderUri.isNullOrBlank()) {
+                                        isBackingUpOrRestoring = true
+                                        backupFeedback = "Backing up..."
+                                        onRunBackupToFolder { res ->
+                                            isBackingUpOrRestoring = false
+                                            res.fold(
+                                                onSuccess = { count ->
+                                                    onMarkUninstallWarningShown()
+                                                    backupFeedback = "Saved backup ($count items)."
+                                                    Toast.makeText(context, "Backup complete!", Toast.LENGTH_SHORT).show()
+                                                },
+                                                onFailure = { err ->
+                                                    backupFeedback = "Backup failed: ${err.localizedMessage}"
+                                                }
+                                            )
+                                        }
+                                    } else {
+                                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+                                        exportLauncher.launch("studyvault_backup_$stamp.zip")
+                                    }
+                                },
+                                enabled = !isBackingUpOrRestoring,
+                                colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(46.dp)
+                                    .testTag("settings_backup_now_button")
+                            ) {
+                                Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Back up now", fontWeight = FontWeight.Bold)
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    restoreController.launchRestorePicker()
+                                },
+                                enabled = !isBackingUpOrRestoring && !restoreController.isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(46.dp)
+                                    .testTag("settings_restore_backup_button")
+                            ) {
+                                Icon(Icons.Default.CloudDownload, contentDescription = null, tint = DeepTeal, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Restore", color = DeepTeal, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
                 }
             }
@@ -332,97 +887,94 @@ fun SettingsScreen(
                 }
             }
 
+            // Settings > About & Offline Guarantee
             item {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable { showBackupDialog = true }
-                        .testTag("settings_backup_row"),
+                        .testTag("settings_about_card"),
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(WarmAmber.copy(alpha = 0.14f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FolderZip,
-                                contentDescription = null,
-                                tint = WarmAmber
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "About StudyVault",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • 100% offline",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.testTag("settings_about_version")
+                                )
+                            }
                         }
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Backup & Restore",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "Export or restore a compact offline .zip archive",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = "Open Backup & Restore",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
 
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(DeepTeal.copy(alpha = 0.1f)),
-                            contentAlignment = Alignment.Center
-                        ) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        Row(verticalAlignment = Alignment.Top) {
                             Icon(
                                 imageVector = Icons.Default.Shield,
                                 contentDescription = null,
-                                tint = DeepTeal
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
                             )
-                        }
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "100% Offline Vault",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "All subjects, PDFs, notes, and question strands are stored privately on this device with zero internet access or accounts.",
+                                text = "Everything in StudyVault works 100% offline. No account, no internet, and no background uploads. All papers, memos, and notes stay in private app storage until you export or share them.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val intent = CrashRecoveryManager.buildFeedbackEmailIntent(context)
+                                runCatching { context.startActivity(intent) }.onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        "No email app found. You can write to ${CrashRecoveryManager.SUPPORT_EMAIL}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_send_feedback_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Feedback,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Send feedback", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -432,9 +984,15 @@ fun SettingsScreen(
 
     if (showBackupDialog) {
         BackupDialog(
+            backupPrefs = backupPrefs,
             onDismiss = { showBackupDialog = false },
             onExportBackup = onExportBackup,
-            onImportBackup = onImportBackup
+            onImportBackup = onImportBackup,
+            onImportBackupWithMode = onImportBackupWithMode,
+            onToggleAutoBackup = onToggleAutoBackup,
+            onSelectBackupFolder = onSelectBackupFolder,
+            onRunBackupToFolder = onRunBackupToFolder,
+            onMarkUninstallWarningShown = onMarkUninstallWarningShown
         )
     }
 }
