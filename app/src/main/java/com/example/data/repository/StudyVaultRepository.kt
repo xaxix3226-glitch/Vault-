@@ -9,6 +9,7 @@ import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.PaperEntity
+import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.QuestionAttemptEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.SubjectEntity
@@ -24,6 +25,7 @@ import com.example.data.util.RecompressionReport
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSettings
 import com.example.data.util.StorageSummary
+import com.example.data.util.TextNormalizationUtils
 import com.example.ui.theme.firstUnusedColor
 import com.example.ui.theme.pickFurthestUnusedColor
 import kotlinx.coroutines.flow.Flow
@@ -164,6 +166,14 @@ sealed interface TrashEntry {
         override val key: String get() = "doc_${document.id}"
     }
 
+    data class PaperFolderEntry(
+        val folder: PaperFolderEntity,
+        val paperCount: Int = 0
+    ) : TrashEntry {
+        override val deletedAt: Long get() = folder.deletedAt ?: 0L
+        override val key: String get() = "paper_folder_${folder.id}"
+    }
+
     data class FolderEntry(
         val folder: NoteFolderEntity
     ) : TrashEntry {
@@ -189,6 +199,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
     private val questionDao = database.questionDao()
     private val questionAttemptDao = database.questionAttemptDao()
     private val paperDao = database.paperDao()
+    private val paperFolderDao = database.paperFolderDao()
     private val statsDao = database.statsDao()
 
     // ---------------- Live Stats ----------------
@@ -307,6 +318,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
             topicDao.softDeleteTopicsForSubject(id, now)
             questionDao.softDeleteQuestionsForSubject(id, now)
             paperDao.softDeletePapersForSubject(id, now)
+            paperFolderDao.softDeleteFoldersForSubject(id, now)
             noteDao.softDeleteNotesForSubject(id, now)
             noteFolderDao.softDeleteFoldersForSubject(id, now)
             noteDocumentDao.softDeleteDocumentsForSubject(id, now)
@@ -473,14 +485,15 @@ class StudyVaultRepository(private val database: AppDatabase) {
         )
     }
 
-    suspend fun deletePdfAttachment(context: Context, noteId: Long, attachmentId: String) {
-        val note = noteDao.getNoteByIdSync(noteId) ?: return
+    suspend fun deletePdfAttachment(context: Context, noteId: Long, attachmentId: String): Boolean {
+        val note = noteDao.getNoteByIdSync(noteId) ?: return false
         val target = note.getAttachments().firstOrNull { it.id == attachmentId }
         val remaining = note.getAttachments().filterNot { it.id == attachmentId }
 
         if (remaining.isEmpty() && note.body.isBlank()) {
             // Move whole single-attachment note to Trash (keep files!)
             noteDao.softDeleteNoteById(noteId, System.currentTimeMillis())
+            return true
         } else {
             noteDao.updateNote(
                 note.copy(
@@ -495,6 +508,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
                     listOf(target.filePath)
                 )
             }
+            return false
         }
     }
 
@@ -671,7 +685,55 @@ class StudyVaultRepository(private val database: AppDatabase) {
         }
     }
 
-    // ---------------- Full Papers ----------------
+    // ---------------- Full Papers & Paper Folders ----------------
+    fun getPaperFoldersForSubject(subjectId: Long): Flow<List<PaperFolderEntity>> =
+        paperFolderDao.getFoldersForSubject(subjectId)
+
+    suspend fun getPaperFoldersForSubjectSync(subjectId: Long): List<PaperFolderEntity> =
+        paperFolderDao.getFoldersForSubjectSync(subjectId)
+
+    suspend fun createPaperFolder(subjectId: Long, name: String): Long {
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return 0L
+        return paperFolderDao.insertFolder(
+            PaperFolderEntity(
+                subjectId = subjectId,
+                name = trimmed,
+                createdAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun renamePaperFolder(folderId: Long, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isNotBlank()) {
+            paperFolderDao.renameFolder(folderId, trimmed)
+        }
+    }
+
+    suspend fun ensureDefaultPaperFolderForSubject(subjectId: Long): Long {
+        val existing = paperFolderDao.getFoldersForSubjectSync(subjectId)
+        if (existing.isNotEmpty()) return existing.first().id
+        return paperFolderDao.insertFolder(
+            PaperFolderEntity(
+                subjectId = subjectId,
+                name = "My papers",
+                createdAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    /**
+     * Soft-deletes a paper folder and all active papers inside it together.
+     */
+    suspend fun deletePaperFolder(folderId: Long) {
+        val now = System.currentTimeMillis()
+        database.withTransaction {
+            paperDao.softDeletePapersForFolder(folderId, now)
+            paperFolderDao.softDeleteFolderById(folderId, now)
+        }
+    }
+
     fun getPapersForSubject(subjectId: Long): Flow<List<PaperEntity>> =
         paperDao.getPapersForSubject(subjectId)
 
@@ -695,6 +757,38 @@ class StudyVaultRepository(private val database: AppDatabase) {
     suspend fun updatePaper(paper: PaperEntity) =
         paperDao.updatePaper(paper)
 
+    suspend fun renamePaper(paperId: Long, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isNotBlank()) {
+            paperDao.renamePaper(paperId, trimmed)
+        }
+    }
+
+    suspend fun movePaperToFolder(paperId: Long, targetFolderId: Long) {
+        paperDao.movePaperToFolder(paperId, targetFolderId)
+    }
+
+    suspend fun replacePaperMemo(
+        context: Context,
+        paperId: Long,
+        newMemoPath: String,
+        memoPageCount: Int,
+        memoSizeBytes: Long
+    ) {
+        val file = File(newMemoPath)
+        if (!file.exists() || file.length() <= 0L) {
+            throw IllegalStateException("Replacement memo PDF could not be found on disk.")
+        }
+        val oldMemoPath = database.withTransaction {
+            val existing = paperDao.getPaperByIdSync(paperId)?.memoPdfPath
+            paperDao.updatePaperMemo(paperId, newMemoPath, memoPageCount, memoSizeBytes)
+            existing
+        }
+        if (!oldMemoPath.isNullOrBlank() && oldMemoPath != newMemoPath) {
+            StorageManager.moveDocumentFilesToRecoveredIfUnreferenced(context, database, listOf(oldMemoPath))
+        }
+    }
+
     suspend fun recordPaperAttempt(paperId: Long, timeTakenSeconds: Int) {
         val now = System.currentTimeMillis()
         paperDao.recordPaperAttempt(paperId, timeTakenSeconds.coerceAtLeast(0), now)
@@ -717,7 +811,6 @@ class StudyVaultRepository(private val database: AppDatabase) {
         ) ?: return@runCatching 0L
 
         val (compressedFile, savedBytes) = result
-        val oldPath = paper.paperPdfPath
         val newHash = ImageProcessingUtils.computeFileSha256(compressedFile.absolutePath) ?: paper.sha256Hash
         database.withTransaction {
             // Keep pre-compressed original safely in Trash before pointing active row to compressed PDF
@@ -762,7 +855,9 @@ class StudyVaultRepository(private val database: AppDatabase) {
         subjectId: Long? = null,
         marks: Int? = null,
         paperYear: Int? = null,
-        paperType: String? = null
+        paperType: String? = null,
+        sourceText: String? = null,
+        answerSourceText: String? = null
     ): Long {
         // Verify non-null file paths exist and are non-empty before writing DB row
         if (!questionImagePath.isNullOrBlank()) {
@@ -796,7 +891,9 @@ class StudyVaultRepository(private val database: AppDatabase) {
                 questionHash = computedHash,
                 paperYear = paperYear?.takeIf { it in 1980..2100 },
                 paperType = paperType?.trim()?.ifBlank { null },
-                sortIndex = nextSortIndex
+                sortIndex = nextSortIndex,
+                sourceText = sourceText,
+                answerSourceText = answerSourceText
             )
             questionDao.insertQuestion(question)
         }
@@ -992,6 +1089,145 @@ class StudyVaultRepository(private val database: AppDatabase) {
         }
     }
 
+    /**
+     * Updates an edited text/math question and re-rendered WebP image(s).
+     * Moves any replaced image(s) into a soft-deleted Trash backup row so nothing is ever lost.
+     */
+    suspend fun updateTextQuestion(
+        questionId: Long,
+        newQuestionImagePath: String,
+        newAnswerImagePath: String?,
+        newSourceText: String,
+        newAnswerSourceText: String?
+    ) {
+        val qFile = File(newQuestionImagePath)
+        if (!qFile.exists() || qFile.length() <= 0L) {
+            throw IllegalStateException("Rendered question image file is missing or empty.")
+        }
+        if (!newAnswerImagePath.isNullOrBlank()) {
+            val aFile = File(newAnswerImagePath)
+            if (!aFile.exists() || aFile.length() <= 0L) {
+                throw IllegalStateException("Rendered answer image file is missing or empty.")
+            }
+        }
+        val newHash = ImageProcessingUtils.computeFileSha256(newQuestionImagePath)
+        database.withTransaction {
+            val existing = questionDao.getQuestionByIdSync(questionId)
+                ?: throw IllegalStateException("Question not found.")
+            val oldQChanged = !existing.questionImagePath.isNullOrBlank() &&
+                existing.questionImagePath != newQuestionImagePath
+            val oldAChanged = !existing.answerImagePath.isNullOrBlank() &&
+                existing.answerImagePath != newAnswerImagePath
+
+            if (oldQChanged || oldAChanged) {
+                val now = System.currentTimeMillis()
+                val resolvedSubjectId = if (existing.subjectId != 0L) {
+                    existing.subjectId
+                } else {
+                    topicDao.getTopicByIdSync(existing.topicId)?.subjectId ?: 0L
+                }
+                val baseLabel = existing.label?.ifBlank { null } ?: "Question"
+                questionDao.insertQuestion(
+                    QuestionEntity(
+                        subjectId = resolvedSubjectId,
+                        topicId = existing.topicId,
+                        questionImagePath = if (oldQChanged) existing.questionImagePath else null,
+                        answerImagePath = if (oldAChanged) existing.answerImagePath else null,
+                        isFavourite = false,
+                        label = "$baseLabel (Previous version)",
+                        marks = existing.marks,
+                        questionHash = if (oldQChanged) existing.questionHash else null,
+                        paperYear = existing.paperYear,
+                        paperType = existing.paperType,
+                        deletedAt = now,
+                        sourceText = if (oldQChanged) existing.sourceText else null,
+                        answerSourceText = if (oldAChanged) existing.answerSourceText else null,
+                        rendererVersion = existing.rendererVersion
+                    )
+                )
+            }
+
+            questionDao.updateTextQuestionContent(
+                id = questionId,
+                questionImagePath = newQuestionImagePath,
+                answerImagePath = newAnswerImagePath,
+                questionHash = newHash,
+                sourceText = newSourceText,
+                answerSourceText = newAnswerSourceText,
+                rendererVersion = QuestionEntity.CURRENT_TEXT_RENDERER_VERSION
+            )
+        }
+    }
+
+    /**
+     * Checks whether any non-deleted question in [topicId] has identical normalized sourceText.
+     */
+    suspend fun findDuplicateTextQuestionInTopic(
+        topicId: Long,
+        rawSourceText: String,
+        excludeQuestionId: Long? = null
+    ): QuestionEntity? {
+        val targetNorm = TextNormalizationUtils.normalizeForDuplicateCheck(rawSourceText)
+        if (targetNorm.isEmpty()) return null
+        val questions = questionDao.getQuestionsForTopicSync(topicId)
+        return questions.firstOrNull { q ->
+            q.id != excludeQuestionId &&
+                !q.sourceText.isNullOrBlank() &&
+                TextNormalizationUtils.normalizeForDuplicateCheck(q.sourceText) == targetNorm
+        }
+    }
+
+    /**
+     * Attaches (or replaces) a typed/pasted answer strand on an existing question.
+     * Any previously attached answer image moves safely to Trash.
+     */
+    suspend fun attachTextAnswerToQuestion(
+        questionId: Long,
+        newAnswerImagePath: String,
+        newAnswerSourceText: String
+    ) {
+        val aFile = File(newAnswerImagePath)
+        if (!aFile.exists() || aFile.length() <= 0L) {
+            throw IllegalStateException("Rendered answer image file is missing or empty.")
+        }
+        database.withTransaction {
+            val existing = questionDao.getQuestionByIdSync(questionId)
+                ?: throw IllegalStateException("Question not found.")
+            val oldAnswerPath = existing.answerImagePath
+            if (!oldAnswerPath.isNullOrBlank() && oldAnswerPath != newAnswerImagePath) {
+                val now = System.currentTimeMillis()
+                val resolvedSubjectId = if (existing.subjectId != 0L) {
+                    existing.subjectId
+                } else {
+                    topicDao.getTopicByIdSync(existing.topicId)?.subjectId ?: 0L
+                }
+                val baseLabel = existing.label?.ifBlank { null } ?: "Question"
+                questionDao.insertQuestion(
+                    QuestionEntity(
+                        subjectId = resolvedSubjectId,
+                        topicId = existing.topicId,
+                        questionImagePath = null,
+                        answerImagePath = oldAnswerPath,
+                        isFavourite = false,
+                        label = "$baseLabel (Previous answer)",
+                        marks = existing.marks,
+                        paperYear = existing.paperYear,
+                        paperType = existing.paperType,
+                        deletedAt = now,
+                        answerSourceText = existing.answerSourceText,
+                        rendererVersion = existing.rendererVersion
+                    )
+                )
+            }
+            questionDao.updateAnswerImageAndSourceText(
+                id = questionId,
+                imagePath = newAnswerImagePath,
+                answerSourceText = newAnswerSourceText,
+                rendererVersion = QuestionEntity.CURRENT_TEXT_RENDERER_VERSION
+            )
+        }
+    }
+
     suspend fun moveQuestionToTopic(id: Long, newTopicId: Long) {
         questionDao.moveQuestionToTopic(id, newTopicId)
     }
@@ -1035,10 +1271,15 @@ class StudyVaultRepository(private val database: AppDatabase) {
         }
     }
 
-    suspend fun findDuplicateQuestionInTopic(topicId: Long, candidateHash: String): QuestionEntity? {
+    suspend fun findDuplicateQuestionInTopic(
+        topicId: Long,
+        candidateHash: String,
+        excludeQuestionId: Long? = null
+    ): QuestionEntity? {
         if (candidateHash.isBlank() || topicId <= 0L) return null
         val questions = questionDao.getQuestionsForTopicSync(topicId)
         for (q in questions) {
+            if (excludeQuestionId != null && q.id == excludeQuestionId) continue
             val storedHash = q.questionHash
             if (!storedHash.isNullOrBlank()) {
                 if (storedHash.equals(candidateHash, ignoreCase = true)) {
@@ -1094,11 +1335,14 @@ class StudyVaultRepository(private val database: AppDatabase) {
         ) { delSubjects, delTopics, delQuestions, delNotes, delDocs ->
             arrayOf<Any>(delSubjects, delTopics, delQuestions, delNotes, delDocs)
         }
-        return combine(
-            deletedFlow,
+        val extraDeletedFlow = combine(
             noteFolderDao.getDeletedFolders(),
-            paperDao.getDeletedPapers()
-        ) { arr, delFolders, delPapers ->
+            paperDao.getDeletedPapers(),
+            paperFolderDao.getDeletedFolders()
+        ) { delFolders, delPapers, delPaperFolders ->
+            Triple(delFolders, delPapers, delPaperFolders)
+        }
+        return combine(deletedFlow, extraDeletedFlow) { arr, (delFolders, delPapers, delPaperFolders) ->
             @Suppress("UNCHECKED_CAST")
             val delSubjects = arr[0] as List<SubjectEntity>
             @Suppress("UNCHECKED_CAST")
@@ -1115,6 +1359,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
 
             val delSubjectIds = delSubjects.map { it.id }.toSet()
             val delTopicIds = delTopics.map { it.id }.toSet()
+            val delPaperFolderMap = delPaperFolders.associateBy { it.id }
 
             val entriesBySubject = linkedMapOf<Long, MutableList<TrashEntry>>()
 
@@ -1141,7 +1386,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
                 )
             }
 
-            // 2. Deleted topics under ACTIVE subjects (topics inside trashed subjects are represented by the SubjectEntry)
+            // 2. Deleted topics under ACTIVE subjects
             delTopics.filter { it.subjectId !in delSubjectIds }.forEach { topic ->
                 val qs = delQuestions.filter { it.topicId == topic.id }
                 val memos = qs.count { !it.answerImagePath.isNullOrBlank() }
@@ -1165,28 +1410,45 @@ class StudyVaultRepository(private val database: AppDatabase) {
                 }
             }
 
-            // 4. Deleted full papers under ACTIVE subjects
-            delPapers.filter { it.subjectId !in delSubjectIds }.forEach { paper ->
-                entriesBySubject.getOrPut(paper.subjectId) { mutableListOf() }.add(
-                    TrashEntry.PaperEntry(paper = paper)
+            // 4. Deleted Paper Folders under ACTIVE subjects
+            delPaperFolders.filter { it.subjectId !in delSubjectIds }.forEach { folder ->
+                val bundledPapersCount = delPapers.count { p ->
+                    p.folderId == folder.id && p.deletedAt == folder.deletedAt
+                }
+                entriesBySubject.getOrPut(folder.subjectId) { mutableListOf() }.add(
+                    TrashEntry.PaperFolderEntry(
+                        folder = folder,
+                        paperCount = bundledPapersCount
+                    )
                 )
             }
 
-            // 5. Deleted written notes under ACTIVE subjects
+            // 5. Deleted full papers under ACTIVE subjects (not bundled inside a trashed PaperFolder)
+            delPapers.filter { it.subjectId !in delSubjectIds }.forEach { paper ->
+                val trashedParentFolder = delPaperFolderMap[paper.folderId]
+                val bundledWithFolder = trashedParentFolder != null && trashedParentFolder.deletedAt == paper.deletedAt
+                if (!bundledWithFolder) {
+                    entriesBySubject.getOrPut(paper.subjectId) { mutableListOf() }.add(
+                        TrashEntry.PaperEntry(paper = paper)
+                    )
+                }
+            }
+
+            // 6. Deleted written notes under ACTIVE subjects
             delNotes.filter { it.subjectId !in delSubjectIds }.forEach { note ->
                 entriesBySubject.getOrPut(note.subjectId) { mutableListOf() }.add(
                     TrashEntry.NoteEntry(note = note)
                 )
             }
 
-            // 6. Deleted PDFs under ACTIVE subjects
+            // 7. Deleted PDFs under ACTIVE subjects
             delDocs.filter { it.subjectId !in delSubjectIds }.forEach { doc ->
                 entriesBySubject.getOrPut(doc.subjectId) { mutableListOf() }.add(
                     TrashEntry.DocumentEntry(document = doc)
                 )
             }
 
-            // 7. Deleted Note Folders under ACTIVE subjects
+            // 8. Deleted Note Folders under ACTIVE subjects
             delFolders.filter { it.subjectId !in delSubjectIds }.forEach { folder ->
                 entriesBySubject.getOrPut(folder.subjectId) { mutableListOf() }.add(
                     TrashEntry.FolderEntry(folder = folder)
@@ -1211,6 +1473,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
             subjectDao.restoreSubjectById(subjectId)
             topicDao.restoreTopicsForSubject(subjectId)
             questionDao.restoreQuestionsForSubject(subjectId)
+            paperFolderDao.restoreFoldersForSubject(subjectId)
             paperDao.restorePapersForSubject(subjectId)
             noteDao.restoreNotesForSubject(subjectId)
             noteFolderDao.restoreFoldersForSubject(subjectId)
@@ -1225,7 +1488,28 @@ class StudyVaultRepository(private val database: AppDatabase) {
             if (parentSubject?.deletedAt != null) {
                 subjectDao.restoreSubjectById(parentSubject.id)
             }
+            val parentFolder = paperFolderDao.getFolderByIdIncludingTrashSync(paper.folderId)
+            if (parentFolder?.deletedAt != null) {
+                paperFolderDao.restoreFolderById(parentFolder.id)
+            }
             paperDao.restorePaperById(paperId)
+        }
+    }
+
+    suspend fun restorePaperFolder(folderId: Long) {
+        database.withTransaction {
+            val folder = paperFolderDao.getFolderByIdIncludingTrashSync(folderId) ?: return@withTransaction
+            val parentSubject = subjectDao.getSubjectByIdIncludingTrashSync(folder.subjectId)
+            if (parentSubject?.deletedAt != null) {
+                subjectDao.restoreSubjectById(parentSubject.id)
+            }
+            val folderDeletedAt = folder.deletedAt
+            paperFolderDao.restoreFolderById(folderId)
+            if (folderDeletedAt != null) {
+                paperDao.restorePapersForFolderMatchingDeletedAt(folderId, folderDeletedAt)
+            } else {
+                paperDao.restorePapersForFolder(folderId)
+            }
         }
     }
 
@@ -1313,6 +1597,14 @@ class StudyVaultRepository(private val database: AppDatabase) {
         StorageManager.deletePaperFilesIfUnreferenced(database, candidatePaths)
     }
 
+    suspend fun deletePaperFolderForever(folderId: Long) {
+        val candidatePaths = paperDao.getAllPapersIncludingTrashSync()
+            .filter { it.folderId == folderId }
+            .flatMap { listOfNotNull(it.paperPdfPath, it.memoPdfPath, it.coverPath) }
+        paperFolderDao.deleteFolderById(folderId)
+        StorageManager.deletePaperFilesIfUnreferenced(database, candidatePaths)
+    }
+
     suspend fun deleteTopicForever(topicId: Long) {
         val candidatePaths = questionDao.getAllQuestionsIncludingTrashSync()
             .filter { it.topicId == topicId }
@@ -1380,6 +1672,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
         database.withTransaction {
             questionDao.deleteAllTrashedQuestions()
             paperDao.deleteAllTrashedPapers()
+            paperFolderDao.deleteAllTrashedFolders()
             noteDocumentDao.deleteAllTrashedDocuments()
             noteFolderDao.deleteAllTrashedFolders()
             noteDao.deleteAllTrashedNotes()

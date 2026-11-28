@@ -15,18 +15,7 @@ interface PaperDao {
         """
         SELECT * FROM papers
         WHERE subjectId = :subjectId AND deletedAt IS NULL
-        ORDER BY
-            CASE WHEN paperYear IS NULL THEN 1 ELSE 0 END ASC,
-            paperYear DESC,
-            CASE paperType
-                WHEN '1' THEN 1
-                WHEN '2' THEN 2
-                WHEN '3' THEN 3
-                WHEN 'Other' THEN 4
-                ELSE 5
-            END ASC,
-            addedAt DESC,
-            id DESC
+        ORDER BY addedAt ASC, id ASC
         """
     )
     fun getPapersForSubject(subjectId: Long): Flow<List<PaperEntity>>
@@ -35,21 +24,19 @@ interface PaperDao {
         """
         SELECT * FROM papers
         WHERE subjectId = :subjectId AND deletedAt IS NULL
-        ORDER BY
-            CASE WHEN paperYear IS NULL THEN 1 ELSE 0 END ASC,
-            paperYear DESC,
-            CASE paperType
-                WHEN '1' THEN 1
-                WHEN '2' THEN 2
-                WHEN '3' THEN 3
-                WHEN 'Other' THEN 4
-                ELSE 5
-            END ASC,
-            addedAt DESC,
-            id DESC
+        ORDER BY addedAt ASC, id ASC
         """
     )
     suspend fun getPapersForSubjectSync(subjectId: Long): List<PaperEntity>
+
+    @Query(
+        """
+        SELECT * FROM papers
+        WHERE folderId = :folderId AND deletedAt IS NULL
+        ORDER BY addedAt ASC, id ASC
+        """
+    )
+    fun getPapersForFolder(folderId: Long): Flow<List<PaperEntity>>
 
     @Query("SELECT COUNT(*) FROM papers WHERE subjectId = :subjectId AND deletedAt IS NULL")
     fun getPaperCountForSubject(subjectId: Long): Flow<Int>
@@ -66,7 +53,7 @@ interface PaperDao {
     @Query("SELECT * FROM papers WHERE id = :id LIMIT 1")
     suspend fun getPaperByIdIncludingTrashSync(id: Long): PaperEntity?
 
-    @Query("SELECT * FROM papers WHERE deletedAt IS NULL ORDER BY addedAt DESC, id DESC")
+    @Query("SELECT * FROM papers WHERE deletedAt IS NULL ORDER BY addedAt ASC, id ASC")
     suspend fun getAllActivePapersSync(): List<PaperEntity>
 
     @Query("SELECT * FROM papers ORDER BY id ASC")
@@ -84,6 +71,15 @@ interface PaperDao {
     @Update
     suspend fun updatePaper(paper: PaperEntity)
 
+    @Query("UPDATE papers SET name = :name WHERE id = :id")
+    suspend fun renamePaper(id: Long, name: String)
+
+    @Query("UPDATE papers SET folderId = :folderId WHERE id = :id")
+    suspend fun movePaperToFolder(id: Long, folderId: Long)
+
+    @Query("UPDATE papers SET memoPdfPath = :memoPdfPath, memoPageCount = :memoPageCount, memoSizeBytes = :memoSizeBytes WHERE id = :id")
+    suspend fun updatePaperMemo(id: Long, memoPdfPath: String?, memoPageCount: Int, memoSizeBytes: Long)
+
     @Query("UPDATE papers SET lastTimeTakenSeconds = :seconds, lastAttemptAt = :completedAt WHERE id = :id")
     suspend fun recordPaperAttempt(id: Long, seconds: Int, completedAt: Long)
 
@@ -96,11 +92,20 @@ interface PaperDao {
     @Query("UPDATE papers SET deletedAt = :deletedAt WHERE id = :id")
     suspend fun softDeletePaperById(id: Long, deletedAt: Long)
 
+    @Query("UPDATE papers SET deletedAt = :deletedAt WHERE folderId = :folderId AND deletedAt IS NULL")
+    suspend fun softDeletePapersForFolder(folderId: Long, deletedAt: Long)
+
     @Query("UPDATE papers SET deletedAt = :deletedAt WHERE subjectId = :subjectId AND deletedAt IS NULL")
     suspend fun softDeletePapersForSubject(subjectId: Long, deletedAt: Long)
 
     @Query("UPDATE papers SET deletedAt = NULL WHERE id = :id")
     suspend fun restorePaperById(id: Long)
+
+    @Query("UPDATE papers SET deletedAt = NULL WHERE folderId = :folderId AND deletedAt = :folderDeletedAt")
+    suspend fun restorePapersForFolderMatchingDeletedAt(folderId: Long, folderDeletedAt: Long)
+
+    @Query("UPDATE papers SET deletedAt = NULL WHERE folderId = :folderId AND deletedAt IS NOT NULL")
+    suspend fun restorePapersForFolder(folderId: Long)
 
     @Query("UPDATE papers SET deletedAt = NULL WHERE subjectId = :subjectId AND deletedAt IS NOT NULL")
     suspend fun restorePapersForSubject(subjectId: Long)

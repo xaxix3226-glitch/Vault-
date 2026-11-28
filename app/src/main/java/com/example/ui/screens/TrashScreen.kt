@@ -18,19 +18,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Category
-import androidx.compose.material.icons.filled.DeleteForever
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.HelpOutline
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.RestoreFromTrash
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -66,6 +56,7 @@ import com.example.data.repository.TrashEntry
 import com.example.data.repository.TrashSubjectGroup
 import com.example.data.util.StorageManager
 import com.example.ui.components.EmptyStateView
+import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
 import com.example.ui.theme.TealContainer
@@ -84,6 +75,7 @@ fun TrashScreen(
     onRestoreTopic: (Long) -> Unit,
     onRestoreQuestion: (Long) -> Unit,
     onRestorePaper: (Long) -> Unit = {},
+    onRestorePaperFolder: (Long) -> Unit = {},
     onRestoreNote: (Long) -> Unit,
     onRestoreDocument: (Long) -> Unit,
     onRestoreFolder: (Long) -> Unit,
@@ -91,6 +83,7 @@ fun TrashScreen(
     onDeleteTopicForever: (Long) -> Unit,
     onDeleteQuestionForever: (Long) -> Unit,
     onDeletePaperForever: (Long) -> Unit = {},
+    onDeletePaperFolderForever: (Long) -> Unit = {},
     onDeleteNoteForever: (Long) -> Unit,
     onDeleteDocumentForever: (Long) -> Unit,
     onDeleteFolderForever: (Long) -> Unit,
@@ -132,8 +125,8 @@ fun TrashScreen(
                         modifier = Modifier.testTag("trash_back_button")
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back to Settings"
+                            imageVector = AppIcons.Back,
+                            contentDescription = "Back"
                         )
                     }
                 },
@@ -167,10 +160,10 @@ fun TrashScreen(
                 contentAlignment = Alignment.Center
             ) {
                 EmptyStateView(
-                    icon = Icons.Default.DeleteOutline,
+                    icon = AppIcons.DeleteOutline,
                     title = "Trash is Empty",
                     message = "Deleted subjects, topics, questions, notes, and PDFs move here first so nothing is ever lost by mistake.",
-                    actionLabel = "Back to Settings",
+                    actionLabel = "Go back",
                     onActionClick = onBack
                 )
             }
@@ -235,6 +228,7 @@ fun TrashScreen(
                                     is TrashEntry.TopicEntry -> onRestoreTopic(entry.topic.id)
                                     is TrashEntry.QuestionEntry -> onRestoreQuestion(entry.question.id)
                                     is TrashEntry.PaperEntry -> onRestorePaper(entry.paper.id)
+                                    is TrashEntry.PaperFolderEntry -> onRestorePaperFolder(entry.folder.id)
                                     is TrashEntry.NoteEntry -> onRestoreNote(entry.note.id)
                                     is TrashEntry.DocumentEntry -> onRestoreDocument(entry.document.id)
                                     is TrashEntry.FolderEntry -> onRestoreFolder(entry.folder.id)
@@ -252,7 +246,7 @@ fun TrashScreen(
         val itemName = describeEntryTitle(entry)
         AlertDialog(
             onDismissRequest = { pendingDeleteForever = null },
-            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = DangerRed) },
+            icon = { Icon(AppIcons.Warning, contentDescription = null, tint = DangerRed) },
             title = { Text("Delete \"$itemName\" forever?") },
             text = {
                 Text(
@@ -269,6 +263,7 @@ fun TrashScreen(
                             is TrashEntry.TopicEntry -> onDeleteTopicForever(entry.topic.id)
                             is TrashEntry.QuestionEntry -> onDeleteQuestionForever(entry.question.id)
                             is TrashEntry.PaperEntry -> onDeletePaperForever(entry.paper.id)
+                            is TrashEntry.PaperFolderEntry -> onDeletePaperFolderForever(entry.folder.id)
                             is TrashEntry.NoteEntry -> onDeleteNoteForever(entry.note.id)
                             is TrashEntry.DocumentEntry -> onDeleteDocumentForever(entry.document.id)
                             is TrashEntry.FolderEntry -> onDeleteFolderForever(entry.folder.id)
@@ -276,13 +271,18 @@ fun TrashScreen(
                         pendingDeleteForever = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
-                    modifier = Modifier.testTag("confirm_delete_forever_button")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_delete_forever_button")
                 ) {
                     Text("Delete forever")
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = { pendingDeleteForever = null }) {
+                OutlinedButton(
+                    onClick = { pendingDeleteForever = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text("Keep in Trash")
                 }
             },
@@ -293,7 +293,7 @@ fun TrashScreen(
     if (confirmingEmptyTrash) {
         AlertDialog(
             onDismissRequest = { confirmingEmptyTrash = false },
-            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = DangerRed) },
+            icon = { Icon(AppIcons.Warning, contentDescription = null, tint = DangerRed) },
             title = { Text("Empty Trash?") },
             text = {
                 Text(
@@ -382,10 +382,12 @@ private fun TrashEntryCard(
                     onClick = onDeleteForever,
                     border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.5f)),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("trash_delete_forever_${entry.key}")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("trash_delete_forever_${entry.key}")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.DeleteForever,
+                        imageVector = AppIcons.DeleteForever,
                         contentDescription = null,
                         tint = DangerRed,
                         modifier = Modifier.size(16.dp)
@@ -398,10 +400,12 @@ private fun TrashEntryCard(
                     onClick = onRestore,
                     colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("trash_restore_${entry.key}")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("trash_restore_${entry.key}")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.RestoreFromTrash,
+                        imageVector = AppIcons.RestoreFromTrash,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
@@ -432,13 +436,14 @@ private fun TrashThumbnailOrIcon(entry: TrashEntry) {
         )
     } else {
         val (icon, bg, tint) = when (entry) {
-            is TrashEntry.SubjectEntry -> Triple(Icons.Default.Folder, TealContainer, DeepTeal)
-            is TrashEntry.TopicEntry -> Triple(Icons.Default.Category, TealContainer, DeepTeal)
-            is TrashEntry.QuestionEntry -> Triple(Icons.Default.HelpOutline, TealContainer, DeepTeal)
-            is TrashEntry.PaperEntry -> Triple(Icons.Default.PictureAsPdf, TealContainer, DeepTeal)
-            is TrashEntry.NoteEntry -> Triple(Icons.Default.Description, WarmAmber.copy(alpha = 0.16f), WarmAmber)
-            is TrashEntry.DocumentEntry -> Triple(Icons.Default.PictureAsPdf, DangerRed.copy(alpha = 0.12f), DangerRed)
-            is TrashEntry.FolderEntry -> Triple(Icons.Default.Folder, WarmAmber.copy(alpha = 0.16f), WarmAmber)
+            is TrashEntry.SubjectEntry -> Triple(AppIcons.Folder, TealContainer, DeepTeal)
+            is TrashEntry.TopicEntry -> Triple(AppIcons.FolderOpen, TealContainer, DeepTeal)
+            is TrashEntry.QuestionEntry -> Triple(AppIcons.Help, TealContainer, DeepTeal)
+            is TrashEntry.PaperEntry -> Triple(AppIcons.Pdf, TealContainer, DeepTeal)
+            is TrashEntry.PaperFolderEntry -> Triple(AppIcons.Folder, TealContainer, DeepTeal)
+            is TrashEntry.NoteEntry -> Triple(AppIcons.Document, WarmAmber.copy(alpha = 0.16f), WarmAmber)
+            is TrashEntry.DocumentEntry -> Triple(AppIcons.Pdf, DangerRed.copy(alpha = 0.12f), DangerRed)
+            is TrashEntry.FolderEntry -> Triple(AppIcons.Folder, WarmAmber.copy(alpha = 0.16f), WarmAmber)
         }
         Box(
             modifier = Modifier
@@ -457,6 +462,7 @@ private fun describeEntryTitle(entry: TrashEntry): String = when (entry) {
     is TrashEntry.TopicEntry -> "Topic: ${entry.topic.name}"
     is TrashEntry.QuestionEntry -> entry.question.label ?: "Question #${entry.question.id}"
     is TrashEntry.PaperEntry -> "Paper: ${entry.paper.name}"
+    is TrashEntry.PaperFolderEntry -> "Paper folder: ${entry.folder.name}"
     is TrashEntry.NoteEntry -> entry.note.title.ifBlank { "Untitled Note" }
     is TrashEntry.DocumentEntry -> entry.document.displayName
     is TrashEntry.FolderEntry -> "Folder: ${entry.folder.name}"
@@ -469,13 +475,14 @@ private fun describeEntrySubtitle(entry: TrashEntry): String = when (entry) {
         if (entry.noteCount > 0) add("${entry.noteCount} notes")
         if (entry.pdfCount > 0) add("${entry.pdfCount} PDFs")
         if (entry.paperCount > 0) add("${entry.paperCount} papers")
-    }.joinToString(" • ").ifEmpty { "Empty subject" }
+    }.joinToString(" · ").ifEmpty { "Empty subject" }
     is TrashEntry.TopicEntry -> "${entry.questionCount} ${if (entry.questionCount == 1) "question" else "questions"}" +
         if (entry.memoCount > 0) " (${entry.memoCount} memos)" else ""
     is TrashEntry.QuestionEntry -> "In ${entry.topicName}"
-    is TrashEntry.PaperEntry -> "${entry.paper.pageCount} p • ${StorageManager.formatBytes(entry.paper.paperSizeBytes + entry.paper.memoSizeBytes)}" +
+    is TrashEntry.PaperEntry -> "${entry.paper.pageCount} p · ${StorageManager.formatBytes(entry.paper.paperSizeBytes + entry.paper.memoSizeBytes)}" +
         if (entry.paper.hasMemo()) " (+ memo)" else ""
+    is TrashEntry.PaperFolderEntry -> "${entry.paperCount} ${if (entry.paperCount == 1) "paper" else "papers"}"
     is TrashEntry.NoteEntry -> "Written note"
-    is TrashEntry.DocumentEntry -> "${entry.document.pageCount} p • ${StorageManager.formatBytes(entry.document.sizeBytes)}"
+    is TrashEntry.DocumentEntry -> "${entry.document.pageCount} p · ${StorageManager.formatBytes(entry.document.sizeBytes)}"
     is TrashEntry.FolderEntry -> "Notes folder"
 }

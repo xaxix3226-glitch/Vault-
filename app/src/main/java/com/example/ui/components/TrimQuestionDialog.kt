@@ -83,7 +83,9 @@ fun EditQuestionHubDialog(
     questionLabel: String,
     hasQuestionImage: Boolean,
     hasAnswerImage: Boolean,
+    hasTextSource: Boolean = false,
     onDismiss: () -> Unit,
+    onEditText: (() -> Unit)? = null,
     onTrim: () -> Unit,
     onReplaceQuestion: () -> Unit,
     onReplaceAnswer: () -> Unit,
@@ -110,6 +112,19 @@ fun EditQuestionHubDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                if (hasTextSource && onEditText != null) {
+                    HubActionRow(
+                        icon = Icons.Default.Edit,
+                        title = "Edit text",
+                        subtitle = "Edit typed text & maths (previous version kept in Trash)",
+                        tint = DeepTeal,
+                        testTag = "edit_hub_edit_text",
+                        onClick = {
+                            onDismiss()
+                            onEditText()
+                        }
+                    )
+                }
                 if (hasQuestionImage) {
                     HubActionRow(
                         icon = Icons.Default.ContentCut,
@@ -137,7 +152,7 @@ fun EditQuestionHubDialog(
                 HubActionRow(
                     icon = Icons.Default.Lightbulb,
                     title = if (hasAnswerImage) "Replace answer" else "Add answer",
-                    subtitle = if (hasAnswerImage) "Re-crop the memo for this question" else "Attach a memo crop now",
+                    subtitle = if (hasAnswerImage) "Re-crop the memo for this question" else "Import pages or type/paste an answer",
                     tint = WarmAmber,
                     testTag = "edit_hub_replace_answer",
                     onClick = {

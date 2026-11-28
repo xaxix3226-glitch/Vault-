@@ -14,11 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.PictureAsPdf
+import com.example.ui.theme.AppIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -162,7 +158,7 @@ fun QuestionShareDialog(
                 if (hasQuestionImage) {
                     ShareOptionCard(
                         option = QuestionShareOption.QUESTION_IMAGE,
-                        icon = Icons.Default.Image,
+                        icon = AppIcons.Image,
                         tint = DeepTeal,
                         enabled = !isPreparingPdf,
                         testTag = "share_option_question_image",
@@ -173,7 +169,7 @@ fun QuestionShareDialog(
                 if (hasAnswerImage) {
                     ShareOptionCard(
                         option = QuestionShareOption.ANSWER_IMAGE,
-                        icon = Icons.Default.CheckCircle,
+                        icon = AppIcons.CheckCircle,
                         tint = MaterialTheme.colorScheme.secondary,
                         enabled = !isPreparingPdf,
                         testTag = "share_option_answer_image",
@@ -184,7 +180,7 @@ fun QuestionShareDialog(
                 if (hasQuestionImage || hasAnswerImage) {
                     ShareOptionCard(
                         option = QuestionShareOption.BOTH_AS_PDF,
-                        icon = Icons.Default.PictureAsPdf,
+                        icon = AppIcons.Pdf,
                         tint = DangerRed,
                         enabled = !isPreparingPdf,
                         testTag = "share_option_pdf",
@@ -261,7 +257,7 @@ private fun ShareOptionCard(
                 )
             }
             Icon(
-                imageVector = Icons.Default.ChevronRight,
+                imageVector = AppIcons.ChevronRight,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )

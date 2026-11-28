@@ -271,12 +271,21 @@ object BackupManager {
                 entryCount++
             }
 
-            // 2. Pack cropped images directory (STORED for .webp/.jpg/.png)
+            // 2. Pack cropped images & embedded media directories
             val imagesDir = File(context.filesDir, "question_vault")
             if (imagesDir.exists() && imagesDir.isDirectory) {
                 imagesDir.listFiles()?.forEach { imageFile ->
                     if (imageFile.isFile) {
                         addFileToZip(zipOut, imageFile, "images/${imageFile.name}")
+                        entryCount++
+                    }
+                }
+            }
+            val embeddedDir = File(context.filesDir, "embedded_media")
+            if (embeddedDir.exists() && embeddedDir.isDirectory) {
+                embeddedDir.listFiles()?.forEach { mediaFile ->
+                    if (mediaFile.isFile) {
+                        addFileToZip(zipOut, mediaFile, "embedded_media/${mediaFile.name}")
                         entryCount++
                     }
                 }
@@ -690,6 +699,7 @@ object BackupManager {
             shmFile.delete()
 
             val imagesDir = File(context.filesDir, "question_vault").apply { mkdirs() }
+            val embeddedDir = File(context.filesDir, "embedded_media").apply { mkdirs() }
             val noteAttachmentsDir = File(context.filesDir, "note_attachments").apply { mkdirs() }
             val noteCoversDir = File(context.filesDir, "note_covers").apply { mkdirs() }
             val papersDir = File(context.filesDir, "papers").apply { mkdirs() }
@@ -706,6 +716,8 @@ object BackupManager {
                             entryName == DATABASE_ENTRY_PATH -> liveDbFile
                             entryName.startsWith("images/") ->
                                 safeChildFile(imagesDir, entryName.substringAfter("images/"))
+                            entryName.startsWith("embedded_media/") ->
+                                safeChildFile(embeddedDir, entryName.substringAfter("embedded_media/"))
                             entryName.startsWith("note_attachments/") ->
                                 safeChildFile(noteAttachmentsDir, entryName.substringAfter("note_attachments/"))
                             entryName.startsWith("note_covers/") ->
@@ -764,6 +776,7 @@ object BackupManager {
     ): Int {
         onProgress("Copying study files...", 0.45f)
         val imagesDir = File(context.filesDir, "question_vault").apply { mkdirs() }
+        val embeddedDir = File(context.filesDir, "embedded_media").apply { mkdirs() }
         val noteAttachmentsDir = File(context.filesDir, "note_attachments").apply { mkdirs() }
         val noteCoversDir = File(context.filesDir, "note_covers").apply { mkdirs() }
         val papersDir = File(context.filesDir, "papers").apply { mkdirs() }
@@ -795,6 +808,20 @@ object BackupManager {
                                 }
                                 newlyCreatedFiles.add(dest)
                                 imageNameMap[rawName] = dest.absolutePath
+                                mergedCount++
+                            }
+                        }
+                        entryName.startsWith("embedded_media/") -> {
+                            val rawName = File(entryName.substringAfter("embedded_media/")).name
+                            if (rawName.isNotBlank()) {
+                                val dest = File(embeddedDir, rawName)
+                                if (!dest.exists()) {
+                                    FileOutputStream(dest).use { out ->
+                                        zipIn.copyTo(out)
+                                        out.fd.sync()
+                                    }
+                                    newlyCreatedFiles.add(dest)
+                                }
                                 mergedCount++
                             }
                         }
@@ -871,6 +898,8 @@ object BackupManager {
                 val subjectIdMap = mutableMapOf<Long, Long>()
                 val topicIdMap = mutableMapOf<Long, Long>()
                 val folderIdMap = mutableMapOf<Long, Long>()
+                val paperFolderIdMap = mutableMapOf<Long, Long>()
+                val defaultPaperFolderBySubject = mutableMapOf<Long, Long>()
                 val questionIdMap = mutableMapOf<Long, Long>()
 
                 val subjHasDeletedAt = hasColumn(stagedDb, "subjects", "deletedAt")
@@ -1039,6 +1068,9 @@ object BackupManager {
                     val yearIdx = c.getColumnIndex("paperYear")
                     val paperIdx = c.getColumnIndex("paperType")
                     val sortIndexIdx = c.getColumnIndex("sortIndex")
+                    val sourceTextIdx = c.getColumnIndex("sourceText")
+                    val answerSourceTextIdx = c.getColumnIndex("answerSourceText")
+                    val rendererVersionIdx = c.getColumnIndex("rendererVersion")
 
                     while (c.moveToNext()) {
                         val oldId = c.getLong(idIdx)
@@ -1068,10 +1100,36 @@ object BackupManager {
                             practisedAt = if (pracIdx >= 0 && !c.isNull(pracIdx)) c.getLong(pracIdx) else null,
                             paperYear = if (yearIdx >= 0 && !c.isNull(yearIdx)) c.getInt(yearIdx) else null,
                             paperType = if (paperIdx >= 0 && !c.isNull(paperIdx)) c.getString(paperIdx) else null,
-                            sortIndex = if (sortIndexIdx >= 0 && !c.isNull(sortIndexIdx)) c.getInt(sortIndexIdx) else 0
+                            sortIndex = if (sortIndexIdx >= 0 && !c.isNull(sortIndexIdx)) c.getInt(sortIndexIdx) else 0,
+                            sourceText = if (sourceTextIdx >= 0 && !c.isNull(sourceTextIdx)) c.getString(sourceTextIdx) else null,
+                            answerSourceText = if (answerSourceTextIdx >= 0 && !c.isNull(answerSourceTextIdx)) c.getString(answerSourceTextIdx) else null,
+                            rendererVersion = if (rendererVersionIdx >= 0 && !c.isNull(rendererVersionIdx)) c.getInt(rendererVersionIdx) else 1
                         )
                         questionIdMap[oldId] = newQId
                         mergedCount++
+                    }
+                }
+
+                if (tableExists(stagedDb, "paper_folders")) {
+                    val pfHasDeletedAt = hasColumn(stagedDb, "paper_folders", "deletedAt")
+                    val pfWhere = if (pfHasDeletedAt) "WHERE deletedAt IS NULL" else ""
+                    stagedDb.rawQuery("SELECT * FROM paper_folders $pfWhere ORDER BY id ASC", null).use { c ->
+                        val idIdx = c.getColumnIndexOrThrow("id")
+                        val subjIdx = c.getColumnIndexOrThrow("subjectId")
+                        val nameIdx = c.getColumnIndexOrThrow("name")
+                        val createdIdx = c.getColumnIndex("createdAt")
+                        while (c.moveToNext()) {
+                            val oldId = c.getLong(idIdx)
+                            val mappedSubjectId = subjectIdMap[c.getLong(subjIdx)] ?: continue
+                            val newId = insertPaperFolderSync(
+                                sqliteOpenHelper,
+                                subjectId = mappedSubjectId,
+                                name = c.getString(nameIdx),
+                                createdAt = if (createdIdx >= 0 && !c.isNull(createdIdx)) c.getLong(createdIdx) else stamp
+                            )
+                            paperFolderIdMap[oldId] = newId
+                            mergedCount++
+                        }
                     }
                 }
 
@@ -1080,6 +1138,7 @@ object BackupManager {
                     val pWhere = if (pHasDeletedAt) "WHERE deletedAt IS NULL" else ""
                     stagedDb.rawQuery("SELECT * FROM papers $pWhere ORDER BY id ASC", null).use { c ->
                         val subjIdx = c.getColumnIndexOrThrow("subjectId")
+                        val pFolderIdx = c.getColumnIndex("folderId")
                         val nameIdx = c.getColumnIndexOrThrow("name")
                         val yearIdx = c.getColumnIndex("paperYear")
                         val typeIdx = c.getColumnIndex("paperType")
@@ -1098,6 +1157,18 @@ object BackupManager {
                         val addedIdx = c.getColumnIndex("addedAt")
                         while (c.moveToNext()) {
                             val mappedSubjectId = subjectIdMap[c.getLong(subjIdx)] ?: continue
+                            val mappedFolderId = if (pFolderIdx >= 0 && !c.isNull(pFolderIdx)) {
+                                paperFolderIdMap[c.getLong(pFolderIdx)]
+                            } else {
+                                null
+                            } ?: defaultPaperFolderBySubject.getOrPut(mappedSubjectId) {
+                                insertPaperFolderSync(
+                                    sqliteOpenHelper,
+                                    subjectId = mappedSubjectId,
+                                    name = "My papers",
+                                    createdAt = stamp
+                                )
+                            }
                             val rawPdf = c.getString(pdfIdx)
                             val newPdf = paperFileNameMap[File(rawPdf).name] ?: rawPdf
                             val rawMemo = if (memoIdx >= 0 && !c.isNull(memoIdx)) c.getString(memoIdx) else null
@@ -1106,6 +1177,7 @@ object BackupManager {
                             val newCover = rawCover?.let { paperCoverNameMap[File(it).name] ?: it }
                             val cv = android.content.ContentValues().apply {
                                 put("subjectId", mappedSubjectId)
+                                put("folderId", mappedFolderId)
                                 put("name", c.getString(nameIdx))
                                 if (yearIdx >= 0 && !c.isNull(yearIdx)) put("paperYear", c.getInt(yearIdx))
                                 if (typeIdx >= 0 && !c.isNull(typeIdx)) put("paperType", c.getString(typeIdx))
@@ -1224,6 +1296,20 @@ object BackupManager {
         return db.insert("note_folders", SQLiteDatabase.CONFLICT_NONE, cv)
     }
 
+    private fun insertPaperFolderSync(
+        db: androidx.sqlite.db.SupportSQLiteDatabase,
+        subjectId: Long,
+        name: String,
+        createdAt: Long
+    ): Long {
+        val cv = android.content.ContentValues().apply {
+            put("subjectId", subjectId)
+            put("name", name)
+            put("createdAt", createdAt)
+        }
+        return db.insert("paper_folders", SQLiteDatabase.CONFLICT_NONE, cv)
+    }
+
     private fun insertNoteSync(
         db: androidx.sqlite.db.SupportSQLiteDatabase,
         subjectId: Long,
@@ -1294,7 +1380,10 @@ object BackupManager {
         practisedAt: Long?,
         paperYear: Int?,
         paperType: String?,
-        sortIndex: Int = 0
+        sortIndex: Int = 0,
+        sourceText: String? = null,
+        answerSourceText: String? = null,
+        rendererVersion: Int = 1
     ): Long {
         val cv = android.content.ContentValues().apply {
             put("subjectId", subjectId)
@@ -1312,6 +1401,9 @@ object BackupManager {
             if (paperYear != null) put("paperYear", paperYear)
             if (paperType != null) put("paperType", paperType)
             put("sortIndex", sortIndex)
+            if (sourceText != null) put("sourceText", sourceText)
+            if (answerSourceText != null) put("answerSourceText", answerSourceText)
+            put("rendererVersion", rendererVersion)
         }
         return db.insert("questions", SQLiteDatabase.CONFLICT_NONE, cv)
     }

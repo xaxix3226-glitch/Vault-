@@ -177,6 +177,43 @@ object NoteAttachmentManager {
         }
     }
 
+    /**
+     * Shares one or more PDF files together via FileProvider (used for paper + memo PDFs).
+     */
+    fun shareMultiplePdfAttachments(context: Context, filePaths: List<String>, title: String) {
+        try {
+            val uris = ArrayList<Uri>()
+            filePaths.forEach { path ->
+                val file = File(path)
+                if (file.exists()) {
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.provider",
+                        file
+                    )
+                    uris.add(uri)
+                }
+            }
+            if (uris.isEmpty()) return
+            if (uris.size == 1) {
+                sharePdfAttachment(context, filePaths.first { File(it).exists() }, title)
+                return
+            }
+            val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "application/pdf"
+                putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris)
+                putExtra(android.content.Intent.EXTRA_SUBJECT, title)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = android.content.Intent.createChooser(shareIntent, "Share $title").apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
     private const val NOTE_COVERS_DIR = "note_covers"
     const val COVER_WIDTH_PX = 400
 

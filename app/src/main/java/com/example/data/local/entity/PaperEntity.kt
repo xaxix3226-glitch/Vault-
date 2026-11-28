@@ -13,14 +13,24 @@ import androidx.room.PrimaryKey
             parentColumns = ["id"],
             childColumns = ["subjectId"],
             onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = PaperFolderEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["folderId"],
+            onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index(value = ["subjectId"])]
+    indices = [
+        Index(value = ["subjectId"]),
+        Index(value = ["folderId"])
+    ]
 )
 data class PaperEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
     val subjectId: Long,
+    val folderId: Long = 0,
     val name: String,
     val paperYear: Int? = null,
     val paperType: String? = null,

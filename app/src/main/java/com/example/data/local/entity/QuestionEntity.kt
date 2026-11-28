@@ -40,11 +40,17 @@ data class QuestionEntity(
     val practisedAt: Long? = null,
     val paperYear: Int? = null,
     val paperType: String? = null,
-    val sortIndex: Int = 0
+    val sortIndex: Int = 0,
+    val sourceText: String? = null,
+    val answerSourceText: String? = null,
+    val rendererVersion: Int = CURRENT_TEXT_RENDERER_VERSION
 ) {
     fun formattedPaperTag(): String? = formatPaperTag(paperYear, paperType)
 
+    fun isTextQuestion(): Boolean = !sourceText.isNullOrBlank() || !answerSourceText.isNullOrBlank()
+
     companion object {
+        const val CURRENT_TEXT_RENDERER_VERSION = 1
         val PAPER_TYPE_OPTIONS = listOf("1", "2", "3", "Other")
 
         fun formatPaperTypeShort(paperType: String?): String? {

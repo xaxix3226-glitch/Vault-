@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -97,7 +100,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import android.widget.Toast
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.filled.Share
@@ -115,6 +117,7 @@ import com.example.data.util.AppearanceSettings
 import com.example.data.util.DeviceCapabilityUtils
 import com.example.data.util.LocalPaperDisplayMode
 import com.example.data.util.LowStorageCheckResult
+import com.example.ui.theme.AppIcons
 import com.example.data.util.PersistedQuestionTimer
 import com.example.data.util.QuestionTimerStatus
 import com.example.data.util.TimerCompletionSummary
@@ -182,6 +185,8 @@ fun QuestionViewerScreen(
     onToggleRevisit: (QuestionEntity) -> Unit = {},
     onMarkAnswerRevealed: (QuestionEntity) -> Unit = {},
     onAttachAnswer: (questionId: Long) -> Unit = {},
+    onAttachTextAnswer: (questionId: Long) -> Unit = {},
+    onEditTextQuestion: (questionId: Long) -> Unit = {},
     onLowStorage: (LowStorageCheckResult) -> Unit = {}
 ) {
     BackHandler { onBack() }
@@ -350,6 +355,7 @@ fun QuestionViewerScreen(
     var editingLabel by remember { mutableStateOf(false) }
     var movingTopic by remember { mutableStateOf(false) }
     var confirmingDelete by remember { mutableStateOf(false) }
+    var addingAnswerQuestionId by remember { mutableStateOf<Long?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(currentQuestion.id) {
@@ -445,7 +451,8 @@ fun QuestionViewerScreen(
             if (qFile != null && qFile.exists()) {
                 InlineZoomableStrand(
                     imageFile = qFile,
-                    contentDescription = currentQuestion.label ?: "Question",
+                    contentDescription = currentQuestion.sourceText?.takeIf { it.isNotBlank() }
+                        ?: (currentQuestion.label ?: "Question"),
                     onOpenFullScreen = { zoomTarget = Pair(qFile, currentQuestion.label ?: "Question") },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -687,6 +694,63 @@ fun QuestionViewerScreen(
                                 },
                                 modifier = Modifier.testTag("viewer_menu_edit_marks")
                             )
+                            if (currentQuestion.isTextQuestion()) {
+                                val textCopyPayload = buildString {
+                                    append(currentQuestion.sourceText.orEmpty().trim())
+                                    currentQuestion.answerSourceText?.takeIf { it.isNotBlank() }?.let { ans ->
+                                        if (isNotEmpty()) append("\n\nAnswer:\n")
+                                        append(ans.trim())
+                                    }
+                                }
+                                if (textCopyPayload.isNotBlank()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Copy text") },
+                                        leadingIcon = {
+                                            Icon(AppIcons.Copy, contentDescription = null, tint = DeepTeal)
+                                        },
+                                        onClick = {
+                                            menuExpanded = false
+                                            val cm = context.getSystemService(ClipboardManager::class.java)
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Question", textCopyPayload))
+                                            Toast.makeText(context, "Text copied", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.testTag("viewer_menu_copy_text")
+                                    )
+                                }
+                                if (qFile != null && qFile.exists()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Share as image") },
+                                        leadingIcon = {
+                                            Icon(AppIcons.Image, contentDescription = null, tint = DeepTeal)
+                                        },
+                                        onClick = {
+                                            menuExpanded = false
+                                            com.example.data.util.QuestionShareManager
+                                                .buildRawImageShareIntent(context, qFile.absolutePath, "Share question image")
+                                                .onSuccess { intent ->
+                                                    runCatching { context.startActivity(intent) }.onFailure {
+                                                        Toast.makeText(context, "No app available to share image.", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                                .onFailure { err ->
+                                                    Toast.makeText(context, err.localizedMessage ?: "Unable to share image.", Toast.LENGTH_SHORT).show()
+                                                }
+                                        },
+                                        modifier = Modifier.testTag("viewer_menu_share_image")
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Edit text") },
+                                    leadingIcon = {
+                                        Icon(AppIcons.Edit, contentDescription = null, tint = DeepTeal)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onEditTextQuestion(currentQuestion.id)
+                                    },
+                                    modifier = Modifier.testTag("viewer_menu_edit_text")
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Edit label") },
                                 leadingIcon = {
@@ -718,7 +782,7 @@ fun QuestionViewerScreen(
                                 onClick = {
                                     menuExpanded = false
                                     if (hasNoAnswer) {
-                                        onAttachAnswer(currentQuestion.id)
+                                        addingAnswerQuestionId = currentQuestion.id
                                     } else {
                                         onReplaceAnswerCrop(currentQuestion.id)
                                     }
@@ -821,7 +885,8 @@ fun QuestionViewerScreen(
                     if (aFile != null && aFile.exists()) {
                         InlineZoomableStrand(
                             imageFile = aFile,
-                            contentDescription = "Answer & Solution",
+                            contentDescription = currentQuestion.answerSourceText?.takeIf { it.isNotBlank() }
+                                ?: "Answer & Solution",
                             onOpenFullScreen = { zoomTarget = Pair(aFile, "Answer • ${currentQuestion.label ?: ""}") },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -866,7 +931,7 @@ fun QuestionViewerScreen(
                                     if (isMissingAnswerFile) {
                                         onReplaceAnswerCrop(currentQuestion.id)
                                     } else {
-                                        onAttachAnswer(currentQuestion.id)
+                                        addingAnswerQuestionId = currentQuestion.id
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = WarmAmber),
@@ -1126,14 +1191,24 @@ fun QuestionViewerScreen(
             questionLabel = currentQuestion.label ?: "Question #${safeIndex + 1}",
             hasQuestionImage = hasQ,
             hasAnswerImage = hasA,
+            hasTextSource = currentQuestion.isTextQuestion(),
             onDismiss = { showEditHub = false },
+            onEditText = { onEditTextQuestion(currentQuestion.id) },
             onTrim = { showTrimDialog = true },
             onReplaceQuestion = { onReplaceQuestionCrop(currentQuestion.id) },
             onReplaceAnswer = {
                 if (hasA) onReplaceAnswerCrop(currentQuestion.id)
-                else onAttachAnswer(currentQuestion.id)
+                else addingAnswerQuestionId = currentQuestion.id
             },
             onEditLabelAndMarks = { editingLabelAndMarks = true }
+        )
+    }
+
+    addingAnswerQuestionId?.let { targetQId ->
+        com.example.ui.components.AddAnswerMethodDialog(
+            onDismiss = { addingAnswerQuestionId = null },
+            onImportPages = { onAttachAnswer(targetQId) },
+            onTypeOrPasteAnswer = { onAttachTextAnswer(targetQId) }
         )
     }
 

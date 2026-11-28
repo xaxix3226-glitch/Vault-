@@ -6,10 +6,13 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
@@ -24,6 +27,7 @@ import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DragHandle
@@ -40,17 +44,20 @@ import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Functions
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.OutlinedFlag
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureAsPdf
@@ -60,6 +67,7 @@ import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Settings
@@ -69,6 +77,8 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Unarchive
@@ -136,12 +146,20 @@ object AppIcons {
     val CloudUpload: ImageVector = Icons.Rounded.CloudUpload
     val Camera: ImageVector = Icons.Rounded.CameraAlt
     val Image: ImageVector = Icons.Rounded.Image
+    val AddPhoto: ImageVector = Icons.Rounded.AddPhotoAlternate
+    val BrokenImage: ImageVector = Icons.Rounded.BrokenImage
+    val OpenInFull: ImageVector = Icons.Rounded.OpenInFull
     val Share: ImageVector = Icons.Rounded.Share
     val Trim: ImageVector = Icons.Rounded.ContentCut
     val Crop: ImageVector = Icons.Rounded.Crop
     val Edit: ImageVector = Icons.Rounded.Edit
     val Move: ImageVector = Icons.Rounded.DriveFileMove
     val Undo: ImageVector = Icons.Rounded.Undo
+    val Redo: ImageVector = Icons.AutoMirrored.Rounded.Redo
+    val Science: ImageVector = Icons.Rounded.Science
+    val Functions: ImageVector = Icons.Rounded.Functions
+    val TableChart: ImageVector = Icons.Rounded.TableChart
+    val TextFields: ImageVector = Icons.Rounded.TextFields
     val Lock: ImageVector = Icons.Rounded.Lock
     val Copy: ImageVector = Icons.Rounded.ContentCopy
     val SelectAll: ImageVector = Icons.Rounded.SelectAll
@@ -152,6 +170,7 @@ object AppIcons {
     val Calendar: ImageVector = Icons.Rounded.CalendarToday
 
     val Delete: ImageVector = Icons.Rounded.Delete
+    val DeleteOutline: ImageVector = Icons.Rounded.DeleteOutline
     val DeleteForever: ImageVector = Icons.Rounded.DeleteForever
     val Restore: ImageVector = Icons.Rounded.Restore
     val RestoreFromTrash: ImageVector = Icons.Rounded.RestoreFromTrash
@@ -168,6 +187,7 @@ object AppIcons {
     val Warning: ImageVector = Icons.Rounded.WarningAmber
     val Error: ImageVector = Icons.Rounded.ErrorOutline
     val LightMode: ImageVector = Icons.Rounded.LightMode
+    val Lightbulb: ImageVector = Icons.Rounded.Lightbulb
     val DarkMode: ImageVector = Icons.Rounded.DarkMode
     val Notifications: ImageVector = Icons.Rounded.Notifications
     val NotificationsOff: ImageVector = Icons.Rounded.NotificationsOff

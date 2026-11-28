@@ -152,6 +152,67 @@ object QuestionShareManager {
         }
     }
 
+    fun isPdfFilePath(path: String?): Boolean =
+        !path.isNullOrBlank() && path.trim().lowercase().endsWith(".pdf")
+
+    private fun resolveShareablePdfPath(context: Context, path: String, baseName: String): Result<String> {
+        val srcFile = File(path)
+        if (!srcFile.exists() || srcFile.length() <= 0L) {
+            return Result.failure(IllegalStateException("File is missing on device."))
+        }
+        if (isPdfFilePath(path)) {
+            return Result.success(path)
+        }
+        val shareDir = File(context.cacheDir, SHARE_PDF_DIR).apply { mkdirs() }
+        val safeBase = baseName
+            .removeSuffix(".pdf")
+            .removeSuffix(".PDF")
+            .replace(Regex("[^A-Za-z0-9_\\-]"), "_")
+            .trim('_')
+            .ifBlank { "StudyVault_Paper" }
+            .take(40)
+        val outFile = File(shareDir, "${safeBase}_${System.currentTimeMillis()}.pdf")
+        val lowRam = DeviceCapabilityUtils.getProfile(context).lowRamMode
+        return MathTextStrandRenderer.writeImageStrandToPdf(srcFile, outFile, lowRam)
+            .map { it.absolutePath }
+    }
+
+    /**
+     * Shares a paper or memo whether stored as PDF or a rendered WebP strand.
+     */
+    fun sharePaperDocumentOrStrand(
+        context: Context,
+        filePath: String,
+        displayName: String
+    ) {
+        val pdfPath = resolveShareablePdfPath(context, filePath, displayName).getOrNull() ?: filePath
+        NoteAttachmentManager.sharePdfAttachment(
+            context = context,
+            filePath = pdfPath,
+            displayName = if (displayName.lowercase().endsWith(".pdf")) displayName else "$displayName.pdf"
+        )
+    }
+
+    /**
+     * Shares multiple paper/memo documents whether stored as PDF or rendered WebP strands.
+     */
+    fun sharePaperDocuments(
+        context: Context,
+        filePaths: List<String>,
+        title: String
+    ) {
+        val resolvedPaths = filePaths.mapIndexedNotNull { idx, p ->
+            resolveShareablePdfPath(context, p, "${title}_${idx + 1}").getOrNull()
+        }
+        if (resolvedPaths.isNotEmpty()) {
+            NoteAttachmentManager.shareMultiplePdfAttachments(
+                context = context,
+                filePaths = resolvedPaths,
+                title = title
+            )
+        }
+    }
+
     /**
      * Builds the exact ordered sequence of steps for topic-based PDF export.
      * Follows the exact in-app topic order and in-app question order inside each topic.
@@ -376,6 +437,29 @@ object QuestionShareManager {
         fun appendPdfFile(path: String) {
             val file = File(path)
             if (!file.exists() || file.length() <= 0L) return
+            if (!isPdfFilePath(path)) {
+                val profile = DeviceCapabilityUtils.getProfile(context)
+                val maxDim = if (options.quality == PdfExportQuality.SMALL) 1280 else options.quality.maxDim
+                val bmp = decodeBitmapForPdf(file, profile, maxDim) ?: return
+                try {
+                    val targetW = if (options.quality == PdfExportQuality.SMALL) 1040 else options.pageSize.widthPx
+                    val targetH = ((bmp.height.toFloat() / bmp.width.coerceAtLeast(1)) * targetW)
+                        .roundToInt().coerceAtLeast(240)
+                    val pageInfo = PdfDocument.PageInfo.Builder(targetW, targetH, pageNum++).create()
+                    val outPage = pdfDocument.startPage(pageInfo)
+                    outPage.canvas.drawColor(Color.WHITE)
+                    outPage.canvas.drawBitmap(
+                        bmp,
+                        Rect(0, 0, bmp.width, bmp.height),
+                        Rect(0, 0, targetW, targetH),
+                        paint
+                    )
+                    pdfDocument.finishPage(outPage)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+                return
+            }
             val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             pfd.use { fd ->
                 PdfRenderer(fd).use { renderer ->

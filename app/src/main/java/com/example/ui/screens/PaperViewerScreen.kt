@@ -98,8 +98,10 @@ import com.example.data.util.DeviceCapabilityUtils
 import com.example.data.util.LocalPaperDisplayMode
 import com.example.data.util.NoteAttachmentManager
 import com.example.data.util.PaperDisplayMode
+import com.example.data.util.QuestionShareManager
 import com.example.data.util.TimerPreferences
 import com.example.data.util.TimerSettings
+import com.example.ui.components.StrandImageDisplay
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DarkTeal
@@ -180,6 +182,7 @@ fun PaperViewerScreen(
             paper.paperPdfPath
         }
     }
+    val isPdfSource = remember(activePdfPath) { QuestionShareManager.isPdfFilePath(activePdfPath) }
 
     // Timer state
     val targetSeconds = remember(paper.totalMarks, timerPreferences.minutesPerMarkTenths) {
@@ -218,12 +221,16 @@ fun PaperViewerScreen(
 
     val lowMemoryProfile = remember(context) { DeviceCapabilityUtils.getProfile(context) }
     var session by remember(activePdfPath) { mutableStateOf<PdfDocumentSession?>(null) }
-    LaunchedEffect(activePdfPath, lowMemoryProfile.lowRamMode) {
-        session = withContext(Dispatchers.IO) {
-            DataModule.openPdfReaderSession(
-                file = File(activePdfPath),
-                lowRamMode = lowMemoryProfile.lowRamMode
-            )
+    LaunchedEffect(activePdfPath, isPdfSource, lowMemoryProfile.lowRamMode) {
+        session = if (isPdfSource) {
+            withContext(Dispatchers.IO) {
+                DataModule.openPdfReaderSession(
+                    file = File(activePdfPath),
+                    lowRamMode = lowMemoryProfile.lowRamMode
+                )
+            }
+        } else {
+            null
         }
     }
     DisposableEffect(activePdfPath) {
@@ -233,7 +240,7 @@ fun PaperViewerScreen(
     }
 
     val activeSession = session
-    val totalPages = activeSession?.pageCount ?: 0
+    val totalPages = if (!isPdfSource) 1 else (activeSession?.pageCount ?: 0)
     val startPage = remember(activeTab, totalPages, paper.id) {
         if (activeTab == PaperViewerTab.PAPER && totalPages > 0) {
             paper.lastPage.coerceIn(0, totalPages - 1)
@@ -289,7 +296,7 @@ fun PaperViewerScreen(
             val viewportHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(360f)
 
             when {
-                activeSession == null -> {
+                isPdfSource && activeSession == null -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             CircularProgressIndicator(color = DeepTeal)
@@ -302,7 +309,7 @@ fun PaperViewerScreen(
                     }
                 }
 
-                activeSession.errorType != null -> {
+                isPdfSource && activeSession?.errorType != null -> {
                     val err = activeSession.errorType
                     val isLocked = err is PdfOpenError.PasswordProtected
                     val errorMsg = when (err) {
@@ -362,13 +369,15 @@ fun PaperViewerScreen(
                         settledRenderWidthPx = DataModule.computeRenderWidthForZoom(viewportWidthPx, zoomScale)
                     }
 
-                    LaunchedEffect(currentPageIndex, settledRenderWidthPx, activeSession, lowMemoryProfile.enablePreloading) {
+                    LaunchedEffect(isPdfSource, currentPageIndex, settledRenderWidthPx, activeSession, lowMemoryProfile.enablePreloading) {
+                        val pdfSess = activeSession ?: return@LaunchedEffect
+                        if (!isPdfSource) return@LaunchedEffect
                         withContext(Dispatchers.IO) {
                             if (lowMemoryProfile.enablePreloading) {
-                                activeSession.evictDistantPages(currentPageIndex, keepRadius = 8)
-                                activeSession.prefetchAdjacentPages(currentPageIndex, settledRenderWidthPx, radius = 1)
+                                pdfSess.evictDistantPages(currentPageIndex, keepRadius = 8)
+                                pdfSess.prefetchAdjacentPages(currentPageIndex, settledRenderWidthPx, radius = 1)
                             } else {
-                                activeSession.evictDistantPages(currentPageIndex, keepRadius = 2)
+                                pdfSess.evictDistantPages(currentPageIndex, keepRadius = 2)
                             }
                         }
                     }
@@ -454,19 +463,34 @@ fun PaperViewerScreen(
                             contentPadding = PaddingValues(top = 84.dp, bottom = 104.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(
-                                count = totalPages,
-                                key = { "${activePdfPath}_$it" }
-                            ) { pageIdx ->
-                                PaperPdfPageItem(
-                                    session = activeSession,
-                                    pageIndex = pageIdx,
-                                    aspectRatio = activeSession.aspectRatios[pageIdx],
-                                    renderWidthPx = settledRenderWidthPx,
-                                    colorFilter = paperColorFilter,
-                                    sheetBackground = paperSheetBg,
-                                    warmScrim = paperWarmScrim
-                                )
+                            val pdfSess = activeSession
+                            if (isPdfSource && pdfSess != null) {
+                                items(
+                                    count = totalPages,
+                                    key = { "${activePdfPath}_$it" }
+                                ) { pageIdx ->
+                                    PaperPdfPageItem(
+                                        session = pdfSess,
+                                        pageIndex = pageIdx,
+                                        aspectRatio = pdfSess.aspectRatios[pageIdx],
+                                        renderWidthPx = settledRenderWidthPx,
+                                        colorFilter = paperColorFilter,
+                                        sheetBackground = paperSheetBg,
+                                        warmScrim = paperWarmScrim
+                                    )
+                                }
+                            } else {
+                                item(key = activePdfPath) {
+                                    StrandImageDisplay(
+                                        imageFile = File(activePdfPath),
+                                        contentDescription = if (activeTab == PaperViewerTab.MEMO) {
+                                            "${paper.name} memo"
+                                        } else {
+                                            paper.name
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
                             }
                         }
 
@@ -785,7 +809,7 @@ fun PaperViewerScreen(
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(50))
-                        .clickable(enabled = totalPages > 0) { showGoToPageDialog = true }
+                        .clickable(enabled = isPdfSource && totalPages > 1) { showGoToPageDialog = true }
                         .testTag("paper_page_pill")
                 ) {
                     Box(
@@ -818,7 +842,7 @@ fun PaperViewerScreen(
                         expanded = showMenu,
                         onDismissRequest = { showMenu = false }
                     ) {
-                        if (totalPages > 0) {
+                        if (isPdfSource && totalPages > 1) {
                             DropdownMenuItem(
                                 text = { Text("Jump to page") },
                                 leadingIcon = { Icon(AppIcons.Search, contentDescription = null, tint = DeepTeal) },
@@ -829,20 +853,20 @@ fun PaperViewerScreen(
                             )
                         }
                         DropdownMenuItem(
-                            text = { Text("Share question paper PDF") },
+                            text = { Text("Share question paper") },
                             leadingIcon = { Icon(AppIcons.Share, contentDescription = null, tint = DeepTeal) },
                             onClick = {
                                 showMenu = false
-                                NoteAttachmentManager.sharePdfAttachment(context, paper.paperPdfPath, "${paper.name}.pdf")
+                                QuestionShareManager.sharePaperDocumentOrStrand(context, paper.paperPdfPath, paper.name)
                             }
                         )
                         if (!paper.memoPdfPath.isNullOrBlank()) {
                             DropdownMenuItem(
-                                text = { Text("Share memo PDF") },
+                                text = { Text("Share memo") },
                                 leadingIcon = { Icon(AppIcons.Share, contentDescription = null, tint = DeepTeal) },
                                 onClick = {
                                     showMenu = false
-                                    NoteAttachmentManager.sharePdfAttachment(context, paper.memoPdfPath, "${paper.name} - Memo.pdf")
+                                    QuestionShareManager.sharePaperDocumentOrStrand(context, paper.memoPdfPath, "${paper.name} - Memo")
                                 }
                             )
                         }

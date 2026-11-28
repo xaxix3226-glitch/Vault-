@@ -17,6 +17,7 @@ import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.PaperEntity
+import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
@@ -36,11 +37,13 @@ import com.example.data.util.BackupPrefsState
 import com.example.data.util.BackupRestoreMode
 import com.example.data.util.CompressionQuality
 import com.example.data.util.DeviceCapabilityUtils
+import com.example.data.util.ImageProcessingUtils
 import com.example.data.util.ImageStorageManager
 import com.example.data.util.ImportSessionManager
 import com.example.data.util.InsufficientStorageException
 import com.example.data.util.LowMemoryProfile
 import com.example.data.util.LowStorageCheckResult
+import com.example.data.util.MathTextStrandRenderer
 import com.example.data.util.NoteAttachmentManager
 import com.example.data.util.PaperDisplayMode
 import com.example.data.util.PdfExportOptions
@@ -102,6 +105,53 @@ data class ContinueStudyInfo(
     val topicName: String,
     val scrollY: Int
 )
+
+sealed interface TrashUndoTarget {
+    data class Subject(val id: Long) : TrashUndoTarget
+    data class Topic(val id: Long) : TrashUndoTarget
+    data class Question(val id: Long) : TrashUndoTarget
+    data class Paper(val id: Long) : TrashUndoTarget
+    data class PaperFolder(val id: Long) : TrashUndoTarget
+    data class Note(val id: Long) : TrashUndoTarget
+    data class NoteDocument(val id: Long) : TrashUndoTarget
+    data class NoteFolder(val id: Long) : TrashUndoTarget
+}
+
+data class TrashPromptState(
+    val targets: List<TrashUndoTarget>,
+    val version: Long
+) {
+    val itemCount: Int get() = targets.size
+    val message: String
+        get() = if (targets.size <= 1) {
+            "Moved to Trash"
+        } else {
+            "${targets.size} items moved to Trash"
+        }
+}
+
+sealed interface PaperSlotSource {
+    data class PdfUri(
+        val uri: Uri,
+        val displayName: String,
+        val sizeBytes: Long
+    ) : PaperSlotSource
+
+    data class ImageUris(
+        val uris: List<Uri>,
+        val displayName: String,
+        val sizeBytes: Long
+    ) : PaperSlotSource
+
+    data class TextStrand(
+        val stagedWebpPath: String,
+        val stagedCoverPath: String?,
+        val rawText: String,
+        val autoDetectMath: Boolean,
+        val displayName: String,
+        val sizeBytes: Long
+    ) : PaperSlotSource
+}
 
 class StudyVaultViewModel(
     private val app: Application,
@@ -174,6 +224,13 @@ class StudyVaultViewModel(
             return true
         }
         return false
+    }
+
+    fun replaceCurrentWith(screen: StudyVaultScreen) {
+        val current = _backstack.value
+        val next = if (current.size > 1) current.dropLast(1) + screen else listOf(screen)
+        _backstack.value = next
+        savedStateHandle["nav_backstack_json"] = StudyVaultScreen.backstackToJsonString(next)
     }
 
     // ---------------- Appearance & Device Profile ----------------
@@ -262,7 +319,7 @@ class StudyVaultViewModel(
         }
     }
 
-    // ---------------- Trash State ----------------
+    // ---------------- Trash State & Global Trash Prompt ----------------
     val trashGroups: StateFlow<List<TrashSubjectGroup>> = repository.getTrashGroupedBySubject()
         .stateIn(
             scope = viewModelScope,
@@ -277,6 +334,42 @@ class StudyVaultViewModel(
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = 0
         )
+
+    private val _trashPromptState = MutableStateFlow<TrashPromptState?>(null)
+    val trashPromptState: StateFlow<TrashPromptState?> = _trashPromptState.asStateFlow()
+
+    private fun recordSoftDelete(targets: List<TrashUndoTarget>) {
+        if (targets.isEmpty()) return
+        val existing = _trashPromptState.value
+        val merged = if (existing != null) existing.targets + targets else targets
+        _trashPromptState.value = TrashPromptState(
+            targets = merged,
+            version = System.nanoTime()
+        )
+    }
+
+    fun dismissTrashPrompt() {
+        _trashPromptState.value = null
+    }
+
+    fun undoTrashPrompt() {
+        val current = _trashPromptState.value ?: return
+        _trashPromptState.value = null
+        viewModelScope.launch {
+            current.targets.asReversed().forEach { target ->
+                when (target) {
+                    is TrashUndoTarget.Subject -> repository.restoreSubject(target.id)
+                    is TrashUndoTarget.Topic -> repository.restoreTopic(target.id)
+                    is TrashUndoTarget.Question -> repository.restoreQuestion(target.id)
+                    is TrashUndoTarget.Paper -> repository.restorePaper(target.id)
+                    is TrashUndoTarget.PaperFolder -> repository.restorePaperFolder(target.id)
+                    is TrashUndoTarget.Note -> repository.restoreNote(target.id)
+                    is TrashUndoTarget.NoteDocument -> repository.restoreNoteDocument(target.id)
+                    is TrashUndoTarget.NoteFolder -> repository.restoreNoteFolder(target.id)
+                }
+            }
+        }
+    }
 
     // Current subject details for subject screens
     private val _selectedSubjectId = MutableStateFlow<Long?>(null)
@@ -447,6 +540,7 @@ class StudyVaultViewModel(
             withContext(Dispatchers.IO) {
                 repository.deleteNoteDocument(documentId)
             }
+            recordSoftDelete(listOf(TrashUndoTarget.NoteDocument(documentId)))
             refreshStorageStats()
             onRemoved()
         }
@@ -475,6 +569,7 @@ class StudyVaultViewModel(
     fun deleteSubject(subject: SubjectEntity) {
         viewModelScope.launch {
             repository.deleteSubject(subject)
+            recordSoftDelete(listOf(TrashUndoTarget.Subject(subject.id)))
             val currentScreen = _backstack.value.lastOrNull()
             if (currentScreen is StudyVaultScreen.SubjectHome && currentScreen.subjectId == subject.id) {
                 navigateBack()
@@ -540,6 +635,7 @@ class StudyVaultViewModel(
     fun deleteTopic(id: Long) {
         viewModelScope.launch {
             repository.deleteTopicById(id)
+            recordSoftDelete(listOf(TrashUndoTarget.Topic(id)))
         }
     }
 
@@ -569,6 +665,7 @@ class StudyVaultViewModel(
         if (questionIds.isEmpty()) return
         viewModelScope.launch {
             repository.deleteQuestionsByIds(questionIds)
+            recordSoftDelete(questionIds.map { TrashUndoTarget.Question(it) })
         }
     }
 
@@ -647,12 +744,106 @@ class StudyVaultViewModel(
         }
     }
 
-    // ---------------- Full Papers Actions ----------------
+    // ---------------- Full Papers & Folders Actions ----------------
+    private val _selectedPaperFolderBySubject = MutableStateFlow<Map<Long, Long>>(emptyMap())
+    val selectedPaperFolderBySubject: StateFlow<Map<Long, Long>> = _selectedPaperFolderBySubject.asStateFlow()
+
+    fun setSelectedPaperFolder(subjectId: Long, folderId: Long) {
+        _selectedPaperFolderBySubject.value = _selectedPaperFolderBySubject.value + (subjectId to folderId)
+    }
+
+    fun getPaperFoldersForSubject(subjectId: Long): Flow<List<PaperFolderEntity>> =
+        repository.getPaperFoldersForSubject(subjectId)
+
+    fun createPaperFolder(
+        subjectId: Long,
+        name: String,
+        selectAfterCreate: Boolean = true,
+        onCreated: (Long) -> Unit = {}
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val id = repository.createPaperFolder(subjectId, name)
+            if (id > 0L) {
+                if (selectAfterCreate) {
+                    setSelectedPaperFolder(subjectId, id)
+                }
+                onCreated(id)
+            }
+        }
+    }
+
+    fun renamePaperFolder(folderId: Long, newName: String) {
+        if (newName.isBlank()) return
+        viewModelScope.launch {
+            repository.renamePaperFolder(folderId, newName)
+        }
+    }
+
+    fun deletePaperFolder(folderId: Long) {
+        viewModelScope.launch {
+            repository.deletePaperFolder(folderId)
+            recordSoftDelete(listOf(TrashUndoTarget.PaperFolder(folderId)))
+        }
+    }
+
     fun getPapersForSubject(subjectId: Long): Flow<List<PaperEntity>> =
         repository.getPapersForSubject(subjectId)
 
     fun getPaperById(paperId: Long): Flow<PaperEntity?> =
         repository.getPaperById(paperId)
+
+    fun renamePaper(paperId: Long, newName: String) {
+        if (newName.isBlank()) return
+        viewModelScope.launch {
+            repository.renamePaper(paperId, newName)
+        }
+    }
+
+    fun movePaperToFolder(paperId: Long, targetFolderId: Long) {
+        viewModelScope.launch {
+            repository.movePaperToFolder(paperId, targetFolderId)
+        }
+    }
+
+    fun replacePaperMemo(
+        paperId: Long,
+        memoUri: Uri,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val spaceCheck = withContext(Dispatchers.IO) {
+                val est = StorageManager.estimateUriSizeBytes(app, listOf(memoUri))
+                StorageManager.checkFreeSpace(app, est)
+            }
+            if (!spaceCheck.hasEnoughSpace) {
+                _lowStorageWarning.value = spaceCheck
+                onResult(Result.failure(InsufficientStorageException(spaceCheck)))
+                return@launch
+            }
+
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val papersDir = StorageManager.getPapersDir(app)
+                    val coversDir = StorageManager.getPaperCoversDir(app)
+                    val prep = when (val m = NoteAttachmentManager.preparePdfDocumentImport(app, memoUri, papersDir, coversDir)) {
+                        is NoteAttachmentManager.PdfImportPreparation.Ready -> m.item
+                        is NoteAttachmentManager.PdfImportPreparation.Error -> throw IllegalStateException(m.message)
+                    }
+                    NoteAttachmentManager.deleteAttachmentFile(prep.coverPath)
+                    repository.replacePaperMemo(
+                        context = app,
+                        paperId = paperId,
+                        newMemoPath = prep.filePath,
+                        memoPageCount = prep.pageCount,
+                        memoSizeBytes = prep.sizeBytes
+                    )
+                }
+            }
+            res.onSuccess { refreshStorageStats() }
+            onResult(res)
+        }
+    }
 
     fun recordPaperAttempt(paperId: Long, timeTakenSeconds: Int) {
         viewModelScope.launch {
@@ -669,11 +860,13 @@ class StudyVaultViewModel(
     fun deletePaper(paperId: Long) {
         viewModelScope.launch {
             repository.deletePaper(paperId)
+            recordSoftDelete(listOf(TrashUndoTarget.Paper(paperId)))
         }
     }
 
     fun importFullPaper(
         subjectId: Long,
+        folderId: Long? = null,
         paperUri: Uri,
         memoUri: Uri?,
         name: String,
@@ -696,8 +889,16 @@ class StudyVaultViewModel(
                 return@launch
             }
 
+            var resolvedFolderId = folderId ?: 0L
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    val targetFolderId = if (folderId != null && folderId > 0L) {
+                        folderId
+                    } else {
+                        repository.ensureDefaultPaperFolderForSubject(subjectId)
+                    }
+                    resolvedFolderId = targetFolderId
+
                     val papersDir = StorageManager.getPapersDir(app)
                     val coversDir = StorageManager.getPaperCoversDir(app)
                     onProgress("Copying paper PDF...")
@@ -721,10 +922,15 @@ class StudyVaultViewModel(
                     } else null
 
                     val cleanName = name.trim().ifBlank {
-                        paperPrep.displayName.removeSuffix(".pdf")
+                        paperPrep.displayName
+                            .removeSuffix(".pdf")
+                            .removeSuffix(".PDF")
+                            .replace('_', ' ')
+                            .trim()
                     }
                     val entity = PaperEntity(
                         subjectId = subjectId,
+                        folderId = targetFolderId,
                         name = cleanName,
                         paperYear = paperYear?.takeIf { it in 1980..2100 },
                         paperType = paperType?.trim()?.ifBlank { null },
@@ -751,6 +957,181 @@ class StudyVaultViewModel(
             }
 
             result.onSuccess {
+                if (resolvedFolderId > 0L) {
+                    setSelectedPaperFolder(subjectId, resolvedFolderId)
+                }
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
+                refreshStorageStats()
+            }
+            onResult(result)
+        }
+    }
+
+    fun importFullPaperFromSources(
+        subjectId: Long,
+        folderId: Long? = null,
+        paperSource: PaperSlotSource,
+        memoSource: PaperSlotSource?,
+        name: String,
+        compressPdf: Boolean,
+        onProgress: (String) -> Unit = {},
+        onResult: (Result<Long>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val allUris = buildList {
+                when (paperSource) {
+                    is PaperSlotSource.PdfUri -> add(paperSource.uri)
+                    is PaperSlotSource.ImageUris -> addAll(paperSource.uris)
+                    is PaperSlotSource.TextStrand -> {}
+                }
+                when (memoSource) {
+                    is PaperSlotSource.PdfUri -> add(memoSource.uri)
+                    is PaperSlotSource.ImageUris -> addAll(memoSource.uris)
+                    is PaperSlotSource.TextStrand, null -> {}
+                }
+            }
+            val spaceCheck = withContext(Dispatchers.IO) {
+                val est = StorageManager.estimateUriSizeBytes(app, allUris).coerceAtLeast(512L * 1024L)
+                StorageManager.checkFreeSpace(app, est)
+            }
+            if (!spaceCheck.hasEnoughSpace) {
+                _lowStorageWarning.value = spaceCheck
+                onResult(Result.failure(InsufficientStorageException(spaceCheck)))
+                return@launch
+            }
+
+            var resolvedFolderId = folderId ?: 0L
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val targetFolderId = if (folderId != null && folderId > 0L) {
+                        folderId
+                    } else {
+                        repository.ensureDefaultPaperFolderForSubject(subjectId)
+                    }
+                    resolvedFolderId = targetFolderId
+
+                    val papersDir = StorageManager.getPapersDir(app)
+                    val coversDir = StorageManager.getPaperCoversDir(app)
+
+                    fun prepareSlot(
+                        src: PaperSlotSource,
+                        isMemo: Boolean
+                    ): NoteAttachmentManager.PreparedPdfImport {
+                        val roleLabel = if (isMemo) "memo" else "paper"
+                        return when (src) {
+                            is PaperSlotSource.PdfUri -> {
+                                onProgress("Copying $roleLabel PDF...")
+                                when (val p = NoteAttachmentManager.preparePdfDocumentImport(app, src.uri, papersDir, coversDir)) {
+                                    is NoteAttachmentManager.PdfImportPreparation.Ready -> p.item
+                                    is NoteAttachmentManager.PdfImportPreparation.Error -> throw IllegalStateException(p.message)
+                                }
+                            }
+                            is PaperSlotSource.ImageUris -> {
+                                onProgress("Building $roleLabel from images...")
+                                MathTextStrandRenderer.buildPdfFromImageUris(
+                                    context = app,
+                                    uris = src.uris,
+                                    targetDir = papersDir,
+                                    coversDir = coversDir,
+                                    filePrefix = if (isMemo) "memo_images" else "paper_images"
+                                ).getOrElse { throw it }
+                            }
+                            is PaperSlotSource.TextStrand -> {
+                                onProgress("Saving typed $roleLabel...")
+                                val staged = File(src.stagedWebpPath)
+                                if (!staged.exists() || staged.length() <= 0L) {
+                                    throw IllegalStateException("Typed $roleLabel render file was not found.")
+                                }
+                                if (!papersDir.exists()) papersDir.mkdirs()
+                                if (!coversDir.exists()) coversDir.mkdirs()
+                                val destFile = File(
+                                    papersDir,
+                                    "${if (isMemo) "memo_text" else "paper_text"}_${System.currentTimeMillis()}.webp"
+                                )
+                                staged.inputStream().use { input ->
+                                    java.io.FileOutputStream(destFile).use { output ->
+                                        input.copyTo(output)
+                                        output.fd.sync()
+                                    }
+                                }
+                                val destCoverPath = src.stagedCoverPath
+                                    ?.let { File(it) }
+                                    ?.takeIf { it.exists() && it.length() > 0L }
+                                    ?.let { coverSrc ->
+                                        val coverDest = File(coversDir, "cover_${destFile.name}")
+                                        coverSrc.inputStream().use { input ->
+                                            java.io.FileOutputStream(coverDest).use { output ->
+                                                input.copyTo(output)
+                                                output.fd.sync()
+                                            }
+                                        }
+                                        coverDest.absolutePath
+                                    }
+                                val hash = ImageProcessingUtils.computeFileSha256(destFile.absolutePath).orEmpty()
+                                NoteAttachmentManager.PreparedPdfImport(
+                                    displayName = src.displayName,
+                                    filePath = destFile.absolutePath,
+                                    coverPath = destCoverPath,
+                                    pageCount = 1,
+                                    sizeBytes = destFile.length(),
+                                    sha256Hash = hash
+                                )
+                            }
+                        }
+                    }
+
+                    val paperPrep = prepareSlot(paperSource, isMemo = false)
+                    val memoPrep = if (memoSource != null) {
+                        try {
+                            prepareSlot(memoSource, isMemo = true)
+                        } catch (t: Throwable) {
+                            NoteAttachmentManager.deleteAttachmentFile(paperPrep.filePath)
+                            NoteAttachmentManager.deleteAttachmentFile(paperPrep.coverPath)
+                            throw t
+                        }
+                    } else null
+
+                    val cleanName = name.trim().ifBlank {
+                        paperPrep.displayName
+                            .removeSuffix(".pdf")
+                            .removeSuffix(".PDF")
+                            .replace('_', ' ')
+                            .trim()
+                            .ifBlank { "Untitled paper" }
+                    }
+                    val entity = PaperEntity(
+                        subjectId = subjectId,
+                        folderId = targetFolderId,
+                        name = cleanName,
+                        paperYear = null,
+                        paperType = null,
+                        totalMarks = 150,
+                        paperPdfPath = paperPrep.filePath,
+                        memoPdfPath = memoPrep?.filePath,
+                        coverPath = paperPrep.coverPath,
+                        pageCount = paperPrep.pageCount,
+                        memoPageCount = memoPrep?.pageCount ?: 0,
+                        paperSizeBytes = paperPrep.sizeBytes,
+                        memoSizeBytes = memoPrep?.sizeBytes ?: 0L,
+                        sha256Hash = paperPrep.sha256Hash
+                    )
+                    val paperId = repository.insertPaper(entity)
+
+                    if (compressPdf && QuestionShareManager.isPdfFilePath(paperPrep.filePath)) {
+                        onProgress("Compressing paper PDF...")
+                        repository.compressPaperPdf(app, paperId) { done, total ->
+                            onProgress("Compressing page $done of $total...")
+                        }
+                    }
+                    paperId
+                }
+            }
+
+            result.onSuccess {
+                if (resolvedFolderId > 0L) {
+                    setSelectedPaperFolder(subjectId, resolvedFolderId)
+                }
                 _hasAnyData.value = true
                 _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
                 refreshStorageStats()
@@ -799,6 +1180,7 @@ class StudyVaultViewModel(
     fun deleteNote(id: Long) {
         viewModelScope.launch {
             repository.deleteNoteById(id)
+            recordSoftDelete(listOf(TrashUndoTarget.Note(id)))
         }
     }
 
@@ -810,7 +1192,10 @@ class StudyVaultViewModel(
 
     fun deletePdfAttachment(noteId: Long, attachmentId: String) {
         viewModelScope.launch {
-            repository.deletePdfAttachment(app, noteId, attachmentId)
+            val movedWholeNoteToTrash = repository.deletePdfAttachment(app, noteId, attachmentId)
+            if (movedWholeNoteToTrash) {
+                recordSoftDelete(listOf(TrashUndoTarget.Note(noteId)))
+            }
         }
     }
 
@@ -838,6 +1223,7 @@ class StudyVaultViewModel(
     fun deleteNoteFolder(folderId: Long) {
         viewModelScope.launch {
             repository.deleteNoteFolder(folderId)
+            recordSoftDelete(listOf(TrashUndoTarget.NoteFolder(folderId)))
         }
     }
 
@@ -988,6 +1374,7 @@ class StudyVaultViewModel(
             withContext(Dispatchers.IO) {
                 repository.deleteNoteDocument(documentId)
             }
+            recordSoftDelete(listOf(TrashUndoTarget.NoteDocument(documentId)))
         }
     }
 
@@ -1164,6 +1551,7 @@ class StudyVaultViewModel(
     fun deleteQuestion(question: QuestionEntity) {
         viewModelScope.launch {
             repository.deleteQuestion(question)
+            recordSoftDelete(listOf(TrashUndoTarget.Question(question.id)))
         }
     }
 
@@ -1203,7 +1591,9 @@ class StudyVaultViewModel(
         subjectId: Long? = null,
         marks: Int? = null,
         paperYear: Int? = null,
-        paperType: String? = null
+        paperType: String? = null,
+        sourceText: String? = null,
+        answerSourceText: String? = null
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val qId = repository.insertQuestion(
@@ -1215,7 +1605,9 @@ class StudyVaultViewModel(
                 subjectId = subjectId,
                 marks = marks,
                 paperYear = paperYear,
-                paperType = paperType
+                paperType = paperType,
+                sourceText = sourceText,
+                answerSourceText = answerSourceText
             )
             withContext(Dispatchers.Main) {
                 if (marks != null) {
@@ -1229,6 +1621,50 @@ class StudyVaultViewModel(
             }
             qId
         }
+    }
+
+    suspend fun getQuestionByIdSync(id: Long): QuestionEntity? = withContext(Dispatchers.IO) {
+        repository.getQuestionByIdSync(id)
+    }
+
+    suspend fun updateTextQuestionSafe(
+        questionId: Long,
+        newQuestionImagePath: String,
+        newAnswerImagePath: String?,
+        newSourceText: String,
+        newAnswerSourceText: String?
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            repository.updateTextQuestion(
+                questionId = questionId,
+                newQuestionImagePath = newQuestionImagePath,
+                newAnswerImagePath = newAnswerImagePath,
+                newSourceText = newSourceText,
+                newAnswerSourceText = newAnswerSourceText
+            )
+        }
+    }
+
+    suspend fun attachTextAnswerSafe(
+        questionId: Long,
+        newAnswerImagePath: String,
+        newAnswerSourceText: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            repository.attachTextAnswerToQuestion(
+                questionId = questionId,
+                newAnswerImagePath = newAnswerImagePath,
+                newAnswerSourceText = newAnswerSourceText
+            )
+        }
+    }
+
+    suspend fun findDuplicateTextQuestionInTopic(
+        topicId: Long,
+        rawSourceText: String,
+        excludeQuestionId: Long? = null
+    ): QuestionEntity? = withContext(Dispatchers.IO) {
+        repository.findDuplicateTextQuestionInTopic(topicId, rawSourceText, excludeQuestionId)
     }
 
     suspend fun replaceCropSafe(id: Long, newImagePath: String, isAnswer: Boolean): Result<Unit> =
@@ -1283,8 +1719,12 @@ class StudyVaultViewModel(
         return repository.isCropDuplicateInSubject(subjectId, candidateHash)
     }
 
-    suspend fun findDuplicateQuestionInTopic(topicId: Long, candidateHash: String): QuestionEntity? {
-        return repository.findDuplicateQuestionInTopic(topicId, candidateHash)
+    suspend fun findDuplicateQuestionInTopic(
+        topicId: Long,
+        candidateHash: String,
+        excludeQuestionId: Long? = null
+    ): QuestionEntity? {
+        return repository.findDuplicateQuestionInTopic(topicId, candidateHash, excludeQuestionId)
     }
 
     // ---------------- Trash Actions ----------------
@@ -1294,6 +1734,10 @@ class StudyVaultViewModel(
 
     fun restorePaper(paperId: Long) {
         viewModelScope.launch { repository.restorePaper(paperId) }
+    }
+
+    fun restorePaperFolder(folderId: Long) {
+        viewModelScope.launch { repository.restorePaperFolder(folderId) }
     }
 
     fun restoreTopic(topicId: Long) {
@@ -1340,6 +1784,13 @@ class StudyVaultViewModel(
     fun deletePaperForever(paperId: Long) {
         viewModelScope.launch {
             repository.deletePaperForever(paperId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deletePaperFolderForever(folderId: Long) {
+        viewModelScope.launch {
+            repository.deletePaperFolderForever(folderId)
             refreshStorageStats()
         }
     }

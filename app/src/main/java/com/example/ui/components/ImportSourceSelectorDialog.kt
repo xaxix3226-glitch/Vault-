@@ -69,6 +69,8 @@ fun ImportSourceSelectorDialog(
     slotTitle: String = "Document",
     onDismiss: () -> Unit,
     onDocumentsSelected: (uris: List<Uri>, isPdf: Boolean) -> Unit,
+    onTypeOrPaste: (() -> Unit)? = null,
+    typeOrPasteSubtitle: String = "Type or paste exam text & maths",
     onImportError: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -192,7 +194,11 @@ fun ImportSourceSelectorDialog(
                     )
                     Text(
                         text = if (currentStep == ImportSourceStep.MAIN_CHOICE) {
-                            "Choose PDF or Images"
+                            if (onTypeOrPaste != null) {
+                                "Choose PDF, Images, or Type or paste"
+                            } else {
+                                "Choose PDF or Images"
+                            }
                         } else {
                             "Select from gallery or take a photo"
                         },
@@ -231,6 +237,17 @@ fun ImportSourceSelectorDialog(
                         },
                         testTag = "source_images"
                     )
+
+                    if (onTypeOrPaste != null) {
+                        ImportSourceOption(
+                            title = "Type or paste",
+                            subtitle = typeOrPasteSubtitle,
+                            icon = com.example.ui.theme.AppIcons.Edit,
+                            iconTint = Color(0xFF0F766E),
+                            onClick = onTypeOrPaste,
+                            testTag = "source_type_paste"
+                        )
+                    }
                 } else {
                     ImportSourceOption(
                         title = "Pick from Gallery",

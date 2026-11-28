@@ -77,6 +77,7 @@ data class LowStorageCheckResult(
 object StorageManager {
 
     private const val VAULT_DIR_NAME = "question_vault"
+    private const val EMBEDDED_MEDIA_DIR_NAME = "embedded_media"
     private const val PAPERS_DIR_NAME = "papers"
     private const val PAPER_COVERS_DIR_NAME = "paper_covers"
     private const val NOTES_DIR_NAME = "note_attachments"
@@ -86,6 +87,84 @@ object StorageManager {
     fun getVaultDir(context: Context): File {
         return File(context.filesDir, VAULT_DIR_NAME).apply {
             if (!exists()) mkdirs()
+        }
+    }
+
+    fun getEmbeddedMediaDir(context: Context): File {
+        return File(context.filesDir, EMBEDDED_MEDIA_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    /**
+     * Copies and normalizes a user-selected or captured image into private embedded_media storage
+     * immediately so deleting the original gallery photo never breaks the saved question/paper.
+     */
+    fun copyImageUriToEmbeddedMedia(context: Context, sourceUri: Uri): Result<File> {
+        return try {
+            val mediaDir = getEmbeddedMediaDir(context)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(sourceUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return Result.failure(IllegalArgumentException("Could not read selected image."))
+            }
+
+            val profile = DeviceCapabilityUtils.getProfile(context)
+            val maxDim = StorageSettings.TARGET_MAX_WIDTH_PX
+            var sampleSize = 1
+            while ((bounds.outWidth / (sampleSize * 2)) >= maxDim ||
+                (bounds.outHeight / (sampleSize * 2)) >= maxDim * 2
+            ) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = profile.preferredBitmapConfig
+            }
+            val decoded = context.contentResolver.openInputStream(sourceUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return Result.failure(IllegalStateException("Unable to decode selected image."))
+
+            val rotated = try {
+                val deg = ImageProcessingUtils.getExifOrientationDegrees(context, sourceUri)
+                ImageProcessingUtils.rotateBitmap(decoded, deg)
+            } catch (_: Throwable) {
+                decoded
+            }
+            if (rotated !== decoded && !decoded.isRecycled) decoded.recycle()
+
+            val scaled = ImageProcessingUtils.downscaleWidthIfLarger(rotated, maxDim)
+            if (scaled !== rotated && !rotated.isRecycled) rotated.recycle()
+
+            val outFile = File(
+                mediaDir,
+                "emb_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.webp"
+            )
+            try {
+                val quality = StorageSettings.getQuality(context).webpQuality.coerceIn(82, 92)
+                val bytes = ImageProcessingUtils.compressToWebPBytes(
+                    bitmap = scaled,
+                    quality = quality,
+                    optimizeGrayscale = false
+                )
+                FileOutputStream(outFile).use { fos ->
+                    fos.write(bytes)
+                    fos.fd.sync()
+                }
+            } finally {
+                if (!scaled.isRecycled) scaled.recycle()
+            }
+
+            if (!outFile.exists() || outFile.length() <= 0L) {
+                runCatching { outFile.delete() }
+                return Result.failure(IllegalStateException("Failed saving embedded image."))
+            }
+            Result.success(outFile)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -180,7 +259,8 @@ object StorageManager {
     }
 
     fun estimateVaultBackupBytes(context: Context): Long {
-        val vaultBytes = folderSize(File(context.filesDir, VAULT_DIR_NAME))
+        val vaultBytes = folderSize(File(context.filesDir, VAULT_DIR_NAME)) +
+            folderSize(File(context.filesDir, EMBEDDED_MEDIA_DIR_NAME))
         val papersBytes = folderSize(File(context.filesDir, PAPERS_DIR_NAME)) +
             folderSize(File(context.filesDir, PAPER_COVERS_DIR_NAME))
         val notesBytes = folderSize(File(context.filesDir, NOTES_DIR_NAME))
@@ -370,6 +450,11 @@ object StorageManager {
             note.getAttachments().forEach { att ->
                 if (att.filePath.isNotBlank()) referenced.add(att.filePath)
             }
+        }
+        db.paperDao().getAllPapersIncludingTrashSync().forEach { paper ->
+            if (paper.paperPdfPath.isNotBlank()) referenced.add(paper.paperPdfPath)
+            paper.memoPdfPath?.let { if (it.isNotBlank()) referenced.add(it) }
+            paper.coverPath?.let { if (it.isNotBlank()) referenced.add(it) }
         }
         var moved = 0
         clean.forEach { path ->

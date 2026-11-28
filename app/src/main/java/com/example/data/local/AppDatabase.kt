@@ -10,6 +10,7 @@ import com.example.data.local.dao.NoteDao
 import com.example.data.local.dao.NoteDocumentDao
 import com.example.data.local.dao.NoteFolderDao
 import com.example.data.local.dao.PaperDao
+import com.example.data.local.dao.PaperFolderDao
 import com.example.data.local.dao.QuestionAttemptDao
 import com.example.data.local.dao.QuestionDao
 import com.example.data.local.dao.QuizResultDao
@@ -21,6 +22,7 @@ import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.PaperEntity
+import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.QuestionAttemptEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.QuizResultEntity
@@ -39,9 +41,10 @@ import com.example.ui.theme.SubjectColorPalette
         QuestionEntity::class,
         QuestionAttemptEntity::class,
         QuizResultEntity::class,
-        PaperEntity::class
+        PaperEntity::class,
+        PaperFolderEntity::class
     ],
-    version = 13,
+    version = 16,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -55,6 +58,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun quizResultDao(): QuizResultDao
     abstract fun statsDao(): StatsDao
     abstract fun paperDao(): PaperDao
+    abstract fun paperFolderDao(): PaperFolderDao
 
     companion object {
         @Volatile
@@ -305,7 +309,104 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        const val DATABASE_VERSION = 13
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `paper_folders` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `subjectId` INTEGER NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `deletedAt` INTEGER DEFAULT NULL,
+                        FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_paper_folders_subjectId` ON `paper_folders` (`subjectId`)")
+
+                val subjectIdsWithPapers = mutableListOf<Long>()
+                db.query("SELECT DISTINCT `subjectId` FROM `papers` ORDER BY `subjectId` ASC").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        subjectIdsWithPapers.add(cursor.getLong(0))
+                    }
+                }
+                val now = System.currentTimeMillis()
+                for (subjectId in subjectIdsWithPapers) {
+                    db.execSQL(
+                        "INSERT INTO `paper_folders` (`subjectId`, `name`, `createdAt`, `deletedAt`) VALUES (?, ?, ?, NULL)",
+                        arrayOf<Any>(subjectId, "My papers", now)
+                    )
+                }
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `papers_new` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `subjectId` INTEGER NOT NULL,
+                        `folderId` INTEGER NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `paperYear` INTEGER DEFAULT NULL,
+                        `paperType` TEXT DEFAULT NULL,
+                        `totalMarks` INTEGER NOT NULL,
+                        `paperPdfPath` TEXT NOT NULL,
+                        `memoPdfPath` TEXT DEFAULT NULL,
+                        `coverPath` TEXT DEFAULT NULL,
+                        `pageCount` INTEGER NOT NULL,
+                        `memoPageCount` INTEGER NOT NULL,
+                        `paperSizeBytes` INTEGER NOT NULL,
+                        `memoSizeBytes` INTEGER NOT NULL,
+                        `sha256Hash` TEXT NOT NULL,
+                        `lastTimeTakenSeconds` INTEGER DEFAULT NULL,
+                        `lastAttemptAt` INTEGER DEFAULT NULL,
+                        `lastPage` INTEGER NOT NULL,
+                        `addedAt` INTEGER NOT NULL,
+                        `deletedAt` INTEGER DEFAULT NULL,
+                        FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`folderId`) REFERENCES `paper_folders`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    INSERT INTO `papers_new` (
+                        `id`, `subjectId`, `folderId`, `name`, `paperYear`, `paperType`, `totalMarks`,
+                        `paperPdfPath`, `memoPdfPath`, `coverPath`, `pageCount`, `memoPageCount`,
+                        `paperSizeBytes`, `memoSizeBytes`, `sha256Hash`, `lastTimeTakenSeconds`,
+                        `lastAttemptAt`, `lastPage`, `addedAt`, `deletedAt`
+                    )
+                    SELECT
+                        p.`id`, p.`subjectId`, pf.`id`, p.`name`, p.`paperYear`, p.`paperType`, p.`totalMarks`,
+                        p.`paperPdfPath`, p.`memoPdfPath`, p.`coverPath`, p.`pageCount`, p.`memoPageCount`,
+                        p.`paperSizeBytes`, p.`memoSizeBytes`, p.`sha256Hash`, p.`lastTimeTakenSeconds`,
+                        p.`lastAttemptAt`, p.`lastPage`, p.`addedAt`, p.`deletedAt`
+                    FROM `papers` p
+                    INNER JOIN `paper_folders` pf ON pf.`subjectId` = p.`subjectId`
+                    """.trimIndent()
+                )
+
+                db.execSQL("DROP TABLE `papers`")
+                db.execSQL("ALTER TABLE `papers_new` RENAME TO `papers`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_papers_subjectId` ON `papers` (`subjectId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_papers_folderId` ON `papers` (`folderId`)")
+            }
+        }
+
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE questions ADD COLUMN sourceText TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE questions ADD COLUMN answerSourceText TEXT DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE questions ADD COLUMN rendererVersion INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
+        const val DATABASE_VERSION = 16
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -331,7 +432,10 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_9_10,
                         MIGRATION_10_11,
                         MIGRATION_11_12,
-                        MIGRATION_12_13
+                        MIGRATION_12_13,
+                        MIGRATION_13_14,
+                        MIGRATION_14_15,
+                        MIGRATION_15_16
                     )
                     .build()
                 INSTANCE = instance

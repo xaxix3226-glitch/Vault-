@@ -202,7 +202,8 @@ fun DocumentViewerScreen(
     onSessionSaved: () -> Unit = {},
     onSessionFinishedOrDiscarded: () -> Unit = {},
     onSaveDestination: (subjectId: Long, topicId: Long) -> Unit = { _, _ -> },
-    onLowStorage: (LowStorageCheckResult) -> Unit = {}
+    onLowStorage: (LowStorageCheckResult) -> Unit = {},
+    onOpenTypeOrPaste: ((topicId: Long) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2088,6 +2089,13 @@ fun DocumentViewerScreen(
                 showSourceSelector = false
                 loadUris(uris, isPdfHint = isPdf, forMemo = sourceSelectorIsForMemo)
             },
+            onTypeOrPaste = if (!sourceSelectorIsForMemo && replaceQuestionId == null && onOpenTypeOrPaste != null && currentTopicId > 0L) {
+                {
+                    showSourceSelector = false
+                    onSaveDestination(subjectId, currentTopicId)
+                    onOpenTypeOrPaste(currentTopicId)
+                }
+            } else null,
             onImportError = { msg ->
                 showSourceSelector = false
                 errorMessage = msg

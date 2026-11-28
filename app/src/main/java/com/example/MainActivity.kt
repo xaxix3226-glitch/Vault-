@@ -12,21 +12,30 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Restore
@@ -37,11 +46,16 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -53,11 +67,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.AppDatabase
@@ -86,14 +104,18 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StorageSettingsScreen
 import com.example.ui.screens.SubjectHomeScreen
 import com.example.ui.screens.SubjectSearchScreen
+import com.example.ui.screens.TextQuestionEditorScreen
 import com.example.ui.screens.TrashScreen
 import com.example.ui.screens.WelcomeOnboardingScreen
+import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
 import com.example.ui.theme.StudyVaultTheme
 import com.example.ui.theme.WarmAmber
 import com.example.ui.viewmodel.StudyVaultViewModel
+import com.example.ui.viewmodel.TrashPromptState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -337,6 +359,8 @@ private fun StudyVaultAppContent(
     val paperDisplayMode by viewModel.paperDisplayMode.collectAsStateWithLifecycle()
     val archivedSubjects by viewModel.archivedSubjects.collectAsStateWithLifecycle()
     val archivedSubjectCount by viewModel.archivedSubjectCount.collectAsStateWithLifecycle()
+    val trashPromptState by viewModel.trashPromptState.collectAsStateWithLifecycle()
+    val selectedPaperFolders by viewModel.selectedPaperFolderBySubject.collectAsStateWithLifecycle()
 
     var pendingCrashReport by remember {
         mutableStateOf(CrashRecoveryManager.getPendingCrashReport(app))
@@ -419,6 +443,7 @@ private fun StudyVaultAppContent(
             is StudyVaultScreen.QuestionViewer -> currentScreen.subjectId
             is StudyVaultScreen.Favourites -> currentScreen.subjectId
             is StudyVaultScreen.ImportEngine -> currentScreen.subjectId
+            is StudyVaultScreen.TextQuestionEditor -> currentScreen.subjectId
             else -> null
         }
         viewModel.setSelectedSubjectId(subjectId)
@@ -442,6 +467,7 @@ private fun StudyVaultAppContent(
             is StudyVaultScreen.Notes -> "Notes (#${currentScreen.subjectId})"
             is StudyVaultScreen.PdfNoteViewer -> "PDF Viewer: ${currentScreen.displayName}"
             is StudyVaultScreen.ImportEngine -> "Import Paper (#${currentScreen.subjectId})"
+            is StudyVaultScreen.TextQuestionEditor -> "Type or Paste (#${currentScreen.subjectId})"
         }
         CrashRecoveryManager.setCurrentScreenSummary(app, summary)
     }
@@ -551,12 +577,14 @@ private fun StudyVaultAppContent(
                 return@Surface
             }
 
-            AnimatedContent(
-                targetState = currentScreen,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
-                label = "ScreenTransition"
-            ) { screen ->
-                when (screen) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                AnimatedContent(
+                    targetState = currentScreen,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "ScreenTransition",
+                    modifier = Modifier.fillMaxSize()
+                ) { screen ->
+                    when (screen) {
             is StudyVaultScreen.Home -> {
                 MainHomeScreen(
                     stats = stats,
@@ -741,6 +769,7 @@ private fun StudyVaultAppContent(
                     onRestoreTopic = { viewModel.restoreTopic(it) },
                     onRestoreQuestion = { viewModel.restoreQuestion(it) },
                     onRestorePaper = { viewModel.restorePaper(it) },
+                    onRestorePaperFolder = { viewModel.restorePaperFolder(it) },
                     onRestoreNote = { viewModel.restoreNote(it) },
                     onRestoreDocument = { viewModel.restoreNoteDocument(it) },
                     onRestoreFolder = { viewModel.restoreNoteFolder(it) },
@@ -748,6 +777,7 @@ private fun StudyVaultAppContent(
                     onDeleteTopicForever = { viewModel.deleteTopicForever(it) },
                     onDeleteQuestionForever = { viewModel.deleteQuestionForever(it) },
                     onDeletePaperForever = { viewModel.deletePaperForever(it) },
+                    onDeletePaperFolderForever = { viewModel.deletePaperFolderForever(it) },
                     onDeleteNoteForever = { viewModel.deleteNoteForever(it) },
                     onDeleteDocumentForever = { viewModel.deleteNoteDocumentForever(it) },
                     onDeleteFolderForever = { viewModel.deleteNoteFolderForever(it) },
@@ -832,14 +862,28 @@ private fun StudyVaultAppContent(
             }
 
             is StudyVaultScreen.Papers -> {
+                val folders by viewModel.getPaperFoldersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
                 val papers by viewModel.getPapersForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
-                val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
 
                 PapersScreen(
                     subject = activeSubject,
+                    folders = folders,
                     papers = papers,
-                    timerPreferences = timerPrefs,
+                    selectedFolderId = selectedPaperFolders[screen.subjectId],
+                    onSelectFolder = { folderId ->
+                        viewModel.setSelectedPaperFolder(screen.subjectId, folderId)
+                    },
+                    onCreateFolder = { name ->
+                        viewModel.createPaperFolder(screen.subjectId, name)
+                    },
+                    onRenameFolder = { folderId, newName ->
+                        viewModel.renamePaperFolder(folderId, newName)
+                    },
+                    onDeleteFolder = { folder ->
+                        viewModel.deletePaperFolder(folder.id)
+                    },
                     onBack = { viewModel.navigateBack() },
                     onPaperClick = { paper ->
                         viewModel.navigateTo(
@@ -849,34 +893,53 @@ private fun StudyVaultAppContent(
                             )
                         )
                     },
-                    onAddPaper = {
-                        viewModel.navigateTo(StudyVaultScreen.AddPaper(screen.subjectId))
+                    onAddPaper = { activeFolderId ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.AddPaper(
+                                subjectId = screen.subjectId,
+                                initialFolderId = activeFolderId
+                            )
+                        )
+                    },
+                    onRenamePaper = { paper, newName ->
+                        viewModel.renamePaper(paper.id, newName)
+                    },
+                    onMovePaperToFolder = { paper, targetFolderId ->
+                        viewModel.movePaperToFolder(paper.id, targetFolderId)
+                    },
+                    onReplaceMemo = { paperId, memoUri, onResult ->
+                        viewModel.replacePaperMemo(paperId, memoUri, onResult)
                     },
                     onDeletePaper = { paper ->
                         viewModel.deletePaper(paper.id)
-                    },
-                    onExportPdf = {
-                        viewModel.navigateTo(StudyVaultScreen.ExportPdf(screen.subjectId))
                     }
                 )
             }
 
             is StudyVaultScreen.AddPaper -> {
-                val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
+                val folders by viewModel.getPaperFoldersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
 
                 AddPaperScreen(
                     subject = activeSubject,
-                    timerPreferences = timerPrefs,
+                    folders = folders,
+                    initialFolderId = screen.initialFolderId ?: selectedPaperFolders[screen.subjectId],
                     onBack = { viewModel.navigateBack() },
-                    onImportPaper = { paperUri, memoUri, name, year, type, marks, compress, onProgress, onResult ->
-                        viewModel.importFullPaper(
+                    onCreateFolder = { name, onCreated ->
+                        viewModel.createPaperFolder(
                             subjectId = screen.subjectId,
-                            paperUri = paperUri,
-                            memoUri = memoUri,
                             name = name,
-                            paperYear = year,
-                            paperType = type,
-                            totalMarks = marks,
+                            selectAfterCreate = true,
+                            onCreated = onCreated
+                        )
+                    },
+                    onImportPaper = { folderId, paperSource, memoSource, name, compress, onProgress, onResult ->
+                        viewModel.importFullPaperFromSources(
+                            subjectId = screen.subjectId,
+                            folderId = folderId,
+                            paperSource = paperSource,
+                            memoSource = memoSource,
+                            name = name,
                             compressPdf = compress,
                             onProgress = onProgress,
                             onResult = onResult
@@ -884,6 +947,9 @@ private fun StudyVaultAppContent(
                     },
                     onSavedSuccess = { _ ->
                         viewModel.navigateBack()
+                    },
+                    onLowStorage = { checkResult ->
+                        viewModel.reportLowStorageWarning(checkResult)
                     }
                 )
             }
@@ -1026,6 +1092,24 @@ private fun StudyVaultAppContent(
                                 subjectId = screen.subjectId,
                                 replaceQuestionId = qId,
                                 isReplacingAnswer = true
+                            )
+                        )
+                    },
+                    onAttachTextAnswer = { qId ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.TextQuestionEditor(
+                                subjectId = screen.subjectId,
+                                topicId = screen.topicId,
+                                addAnswerOnlyQuestionId = qId
+                            )
+                        )
+                    },
+                    onEditTextQuestion = { qId ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.TextQuestionEditor(
+                                subjectId = screen.subjectId,
+                                topicId = screen.topicId,
+                                editQuestionId = qId
                             )
                         )
                     },
@@ -1188,6 +1272,24 @@ private fun StudyVaultAppContent(
                                 subjectId = screen.subjectId,
                                 replaceQuestionId = questionId,
                                 isReplacingAnswer = true
+                            )
+                        )
+                    },
+                    onAttachTextAnswer = { qId ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.TextQuestionEditor(
+                                subjectId = screen.subjectId,
+                                topicId = screen.topicId,
+                                addAnswerOnlyQuestionId = qId
+                            )
+                        )
+                    },
+                    onEditTextQuestion = { qId ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.TextQuestionEditor(
+                                subjectId = screen.subjectId,
+                                topicId = screen.topicId,
+                                editQuestionId = qId
                             )
                         )
                     },
@@ -1407,11 +1509,268 @@ private fun StudyVaultAppContent(
                     },
                     onLowStorage = { checkResult ->
                         viewModel.reportLowStorageWarning(checkResult)
+                    },
+                    onOpenTypeOrPaste = { chosenTopicId ->
+                        viewModel.replaceCurrentWith(
+                            StudyVaultScreen.TextQuestionEditor(
+                                subjectId = screen.subjectId,
+                                topicId = chosenTopicId
+                            )
+                        )
                     }
+                )
+            }
+
+            is StudyVaultScreen.TextQuestionEditor -> {
+                val topics by viewModel.getTopicsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val editorSubject = activeSubject?.takeIf { it.id == screen.subjectId }
+                    ?: subjects.firstOrNull { it.id == screen.subjectId }
+
+                val needsTargetLoad = screen.editQuestionId != null || screen.addAnswerOnlyQuestionId != null
+                var loadedTargetQuestion by remember(screen.editQuestionId, screen.addAnswerOnlyQuestionId) {
+                    mutableStateOf<com.example.data.local.entity.QuestionEntity?>(null)
+                }
+                var targetLoaded by remember(screen.editQuestionId, screen.addAnswerOnlyQuestionId) {
+                    mutableStateOf(!needsTargetLoad)
+                }
+
+                LaunchedEffect(screen.editQuestionId, screen.addAnswerOnlyQuestionId) {
+                    val targetId = screen.addAnswerOnlyQuestionId ?: screen.editQuestionId
+                    if (targetId != null) {
+                        loadedTargetQuestion = viewModel.getQuestionByIdSync(targetId)
+                        targetLoaded = true
+                    }
+                }
+
+                if (!targetLoaded) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = DeepTeal)
+                    }
+                } else {
+                    TextQuestionEditorScreen(
+                        subjectId = screen.subjectId,
+                        subject = editorSubject,
+                        topics = topics,
+                        initialTopicId = screen.topicId,
+                        editQuestion = if (screen.addAnswerOnlyQuestionId == null && screen.editQuestionId != null) {
+                            loadedTargetQuestion
+                        } else null,
+                        addAnswerOnlyQuestion = if (screen.addAnswerOnlyQuestionId != null) {
+                            loadedTargetQuestion
+                        } else null,
+                        onBack = { viewModel.navigateBack() },
+                        onAddNewTopic = { targetSubjectId, name, onAdded ->
+                            viewModel.addTopic(targetSubjectId, name, onAdded = onAdded)
+                        },
+                        onSaveNewTextQuestion = { savedSubjectId, topicId, qPath, aPath, srcText, ansSrcText ->
+                            viewModel.saveCroppedQuestionSafe(
+                                topicId = topicId,
+                                questionImagePath = qPath,
+                                answerImagePath = aPath,
+                                label = null,
+                                subjectId = savedSubjectId,
+                                sourceText = srcText,
+                                answerSourceText = ansSrcText
+                            )
+                        },
+                        onUpdateTextQuestion = { qId, newQPath, newAPath, newSrcText, newAnsSrcText ->
+                            viewModel.updateTextQuestionSafe(
+                                questionId = qId,
+                                newQuestionImagePath = newQPath,
+                                newAnswerImagePath = newAPath,
+                                newSourceText = newSrcText,
+                                newAnswerSourceText = newAnsSrcText
+                            )
+                        },
+                        onAttachTextAnswer = { qId, newAPath, newAnsSrcText ->
+                            viewModel.attachTextAnswerSafe(
+                                questionId = qId,
+                                newAnswerImagePath = newAPath,
+                                newAnswerSourceText = newAnsSrcText
+                            )
+                        },
+                        onLowStorage = { checkResult ->
+                            viewModel.reportLowStorageWarning(checkResult)
+                        },
+                        onCheckDuplicateText = { targetTopicId, rawSourceText, excludeQId ->
+                            viewModel.findDuplicateTextQuestionInTopic(
+                                topicId = targetTopicId,
+                                rawSourceText = rawSourceText,
+                                excludeQuestionId = excludeQId
+                            )
+                        },
+                        onCheckDuplicateImageHash = { targetTopicId, candidateHash, excludeQId ->
+                            viewModel.findDuplicateQuestionInTopic(
+                                topicId = targetTopicId,
+                                candidateHash = candidateHash,
+                                excludeQuestionId = excludeQId
+                            )
+                        }
+                    )
+                }
+            }
+                }
+                }
+
+                val bottomClearance = when (currentScreen) {
+                    is StudyVaultScreen.Home,
+                    is StudyVaultScreen.PracticeProblems,
+                    is StudyVaultScreen.Papers,
+                    is StudyVaultScreen.AddPaper,
+                    is StudyVaultScreen.Notes,
+                    is StudyVaultScreen.PaperViewer,
+                    is StudyVaultScreen.PdfNoteViewer,
+                    is StudyVaultScreen.QuestionViewer,
+                    is StudyVaultScreen.ExportPdf,
+                    is StudyVaultScreen.ImportEngine -> 84.dp
+                    else -> 16.dp
+                }
+
+                GlobalTrashPromptHost(
+                    prompt = trashPromptState,
+                    showOpenTrashAction = currentScreen !is StudyVaultScreen.Trash,
+                    bottomClearance = bottomClearance,
+                    onUndo = { viewModel.undoTrashPrompt() },
+                    onOpenTrash = {
+                        viewModel.dismissTrashPrompt()
+                        if (currentScreen !is StudyVaultScreen.Trash) {
+                            viewModel.navigateTo(StudyVaultScreen.Trash)
+                        }
+                    },
+                    onDismiss = { viewModel.dismissTrashPrompt() },
+                    modifier = Modifier.align(Alignment.BottomCenter)
                 )
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GlobalTrashPromptHost(
+    prompt: TrashPromptState?,
+    showOpenTrashAction: Boolean,
+    bottomClearance: androidx.compose.ui.unit.Dp,
+    onUndo: () -> Unit,
+    onOpenTrash: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LaunchedEffect(prompt?.version) {
+        if (prompt != null) {
+            delay(6000L)
+            onDismiss()
+        }
+    }
+
+    AnimatedVisibility(
+        visible = prompt != null,
+        enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+        exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+        modifier = modifier
+            .widthIn(max = 560.dp)
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, bottom = bottomClearance)
+    ) {
+        if (prompt != null) {
+            androidx.compose.runtime.key(prompt.version) {
+                val dismissState = rememberSwipeToDismissBoxState(
+                    confirmValueChange = { value ->
+                        if (value == SwipeToDismissBoxValue.StartToEnd ||
+                            value == SwipeToDismissBoxValue.EndToStart
+                        ) {
+                            onDismiss()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                )
+
+                SwipeToDismissBox(
+                    state = dismissState,
+                    backgroundContent = {},
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF192725),
+                        shadowElevation = 8.dp,
+                        tonalElevation = 4.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("global_trash_prompt_bar")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.DeleteOutline,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = prompt.message,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onUndo,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("global_trash_undo_button")
+                            ) {
+                                Text(
+                                    text = "Undo",
+                                    color = Color(0xFF4FD1C5),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                            }
+                            if (showOpenTrashAction) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xFF243835),
+                                    border = BorderStroke(1.dp, Color(0xFF3E5955)),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(onClick = onOpenTrash)
+                                        .testTag("global_trash_open_button")
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    ) {
+                                        Text(
+                                            text = "Open Trash",
+                                            color = Color(0xFFF59E0B),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

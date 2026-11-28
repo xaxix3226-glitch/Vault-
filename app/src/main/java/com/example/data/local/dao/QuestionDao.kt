@@ -195,6 +195,29 @@ interface QuestionDao {
     @Query("UPDATE questions SET answerImagePath = :imagePath WHERE id = :id")
     suspend fun updateAnswerImagePath(id: Long, imagePath: String)
 
+    @Query("UPDATE questions SET answerImagePath = :imagePath, answerSourceText = :answerSourceText, rendererVersion = :rendererVersion WHERE id = :id")
+    suspend fun updateAnswerImageAndSourceText(
+        id: Long,
+        imagePath: String?,
+        answerSourceText: String?,
+        rendererVersion: Int = QuestionEntity.CURRENT_TEXT_RENDERER_VERSION
+    )
+
+    @Query(
+        "UPDATE questions SET questionImagePath = :questionImagePath, answerImagePath = :answerImagePath, " +
+            "questionHash = :questionHash, sourceText = :sourceText, answerSourceText = :answerSourceText, " +
+            "rendererVersion = :rendererVersion WHERE id = :id"
+    )
+    suspend fun updateTextQuestionContent(
+        id: Long,
+        questionImagePath: String?,
+        answerImagePath: String?,
+        questionHash: String?,
+        sourceText: String?,
+        answerSourceText: String?,
+        rendererVersion: Int = QuestionEntity.CURRENT_TEXT_RENDERER_VERSION
+    )
+
     @Query("UPDATE questions SET topicId = :newTopicId WHERE id = :id")
     suspend fun moveQuestionToTopic(id: Long, newTopicId: Long)
 
