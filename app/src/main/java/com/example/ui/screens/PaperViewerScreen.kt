@@ -310,13 +310,12 @@ fun PaperViewerScreen(
                 }
 
                 isPdfSource && activeSession?.errorType != null -> {
-                    val err = activeSession.errorType
+                    val err = activeSession.errorType ?: PdfOpenError.Corrupted("Unable to open PDF.")
                     val isLocked = err is PdfOpenError.PasswordProtected
                     val errorMsg = when (err) {
                         is PdfOpenError.PasswordProtected ->
                             "This PDF is password-protected and cannot be opened in StudyVault."
                         is PdfOpenError.Corrupted -> err.detail
-                        null -> "Unable to open PDF."
                     }
                     Box(
                         modifier = Modifier

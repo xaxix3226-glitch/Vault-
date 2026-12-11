@@ -2,8 +2,11 @@ package com.example.data.repository
 
 import android.content.Context
 import androidx.room.withTransaction
+import com.example.data.ai.AiImportStorageManager
 import com.example.data.local.AppDatabase
 import com.example.data.local.dao.QuestionWithTopicInfo
+import com.example.data.local.entity.AiImportJobEntity
+import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.local.entity.NoteAttachment
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
@@ -180,6 +183,16 @@ sealed interface TrashEntry {
         override val deletedAt: Long get() = folder.deletedAt ?: 0L
         override val key: String get() = "folder_${folder.id}"
     }
+
+    data class AiJobEntry(
+        val job: AiImportJobEntity,
+        val topicName: String,
+        val paperCount: Int,
+        val resultCount: Int
+    ) : TrashEntry {
+        override val deletedAt: Long get() = job.deletedAt ?: 0L
+        override val key: String get() = "ai_job_${job.id}"
+    }
 }
 
 data class TrashSubjectGroup(
@@ -201,6 +214,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
     private val paperDao = database.paperDao()
     private val paperFolderDao = database.paperFolderDao()
     private val statsDao = database.statsDao()
+    private val aiImportDao = database.aiImportDao()
 
     // ---------------- Live Stats ----------------
     val liveStats: Flow<StudyVaultStats> = combine(
@@ -248,7 +262,8 @@ class StudyVaultRepository(private val database: AppDatabase) {
             questionDao.getAllQuestionsIncludingTrashSync().isNotEmpty() ||
             noteDao.getAllNotesIncludingTrashSync().isNotEmpty() ||
             noteDocumentDao.getAllDocumentsIncludingTrashSync().isNotEmpty() ||
-            paperDao.getAllPapersIncludingTrashSync().isNotEmpty()
+            paperDao.getAllPapersIncludingTrashSync().isNotEmpty() ||
+            aiImportDao.getAllJobsIncludingTrashSync().isNotEmpty()
     }
 
     // ---------------- Subjects ----------------
@@ -322,6 +337,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
             noteDao.softDeleteNotesForSubject(id, now)
             noteFolderDao.softDeleteFoldersForSubject(id, now)
             noteDocumentDao.softDeleteDocumentsForSubject(id, now)
+            aiImportDao.softDeleteJobsForSubject(id, now)
         }
     }
 
@@ -1338,11 +1354,12 @@ class StudyVaultRepository(private val database: AppDatabase) {
         val extraDeletedFlow = combine(
             noteFolderDao.getDeletedFolders(),
             paperDao.getDeletedPapers(),
-            paperFolderDao.getDeletedFolders()
-        ) { delFolders, delPapers, delPaperFolders ->
-            Triple(delFolders, delPapers, delPaperFolders)
+            paperFolderDao.getDeletedFolders(),
+            aiImportDao.getDeletedJobs()
+        ) { delFolders, delPapers, delPaperFolders, delAiJobs ->
+            arrayOf<Any>(delFolders, delPapers, delPaperFolders, delAiJobs)
         }
-        return combine(deletedFlow, extraDeletedFlow) { arr, (delFolders, delPapers, delPaperFolders) ->
+        return combine(deletedFlow, extraDeletedFlow) { arr, extraArr ->
             @Suppress("UNCHECKED_CAST")
             val delSubjects = arr[0] as List<SubjectEntity>
             @Suppress("UNCHECKED_CAST")
@@ -1353,6 +1370,14 @@ class StudyVaultRepository(private val database: AppDatabase) {
             val delNotes = arr[3] as List<NoteEntity>
             @Suppress("UNCHECKED_CAST")
             val delDocs = arr[4] as List<NoteDocumentEntity>
+            @Suppress("UNCHECKED_CAST")
+            val delFolders = extraArr[0] as List<NoteFolderEntity>
+            @Suppress("UNCHECKED_CAST")
+            val delPapers = extraArr[1] as List<PaperEntity>
+            @Suppress("UNCHECKED_CAST")
+            val delPaperFolders = extraArr[2] as List<PaperFolderEntity>
+            @Suppress("UNCHECKED_CAST")
+            val delAiJobs = extraArr[3] as List<AiImportJobEntity>
 
             val allSubjectsMap = subjectDao.getAllSubjectsIncludingTrashSync().associateBy { it.id }
             val allTopicsMap = topicDao.getAllTopicsIncludingTrashSync().associateBy { it.id }
@@ -1455,6 +1480,22 @@ class StudyVaultRepository(private val database: AppDatabase) {
                 )
             }
 
+            // 9. Cleared AI import jobs under ACTIVE subjects
+            delAiJobs.filter { it.subjectId !in delSubjectIds }.forEach { job ->
+                val topicName = allTopicsMap[job.topicId]?.name ?: "Topic"
+                val papers = aiImportDao.getPapersForJobSync(job.id)
+                val results = aiImportDao.getAllResultsForJobSync(job.id)
+                    .count { it.status != AiImportResultEntity.STATUS_DISMISSED }
+                entriesBySubject.getOrPut(job.subjectId) { mutableListOf() }.add(
+                    TrashEntry.AiJobEntry(
+                        job = job,
+                        topicName = topicName,
+                        paperCount = papers.size.coerceAtLeast(job.totalPapers),
+                        resultCount = results
+                    )
+                )
+            }
+
             entriesBySubject.map { (subjectId, entries) ->
                 val subj = allSubjectsMap[subjectId]
                 TrashSubjectGroup(
@@ -1478,6 +1519,22 @@ class StudyVaultRepository(private val database: AppDatabase) {
             noteDao.restoreNotesForSubject(subjectId)
             noteFolderDao.restoreFoldersForSubject(subjectId)
             noteDocumentDao.restoreDocumentsForSubject(subjectId)
+            aiImportDao.restoreJobsForSubject(subjectId)
+        }
+    }
+
+    suspend fun restoreAiJob(jobId: Long) {
+        database.withTransaction {
+            val job = aiImportDao.getJobByIdIncludingTrashSync(jobId) ?: return@withTransaction
+            val parentSubject = subjectDao.getSubjectByIdIncludingTrashSync(job.subjectId)
+            if (parentSubject?.deletedAt != null) {
+                subjectDao.restoreSubjectById(parentSubject.id)
+            }
+            val parentTopic = topicDao.getTopicByIdIncludingTrashSync(job.topicId)
+            if (parentTopic?.deletedAt != null) {
+                topicDao.restoreTopicById(parentTopic.id)
+            }
+            aiImportDao.restoreJobById(jobId)
         }
     }
 
@@ -1628,11 +1685,13 @@ class StudyVaultRepository(private val database: AppDatabase) {
         val docPaths = docs.flatMap { listOfNotNull(it.filePath, it.coverPath) }
         val papers = paperDao.getAllPapersIncludingTrashSync().filter { it.subjectId == subjectId }
         val paperPaths = papers.flatMap { listOfNotNull(it.paperPdfPath, it.memoPdfPath, it.coverPath) }
+        val aiJobs = aiImportDao.getAllJobsIncludingTrashSync().filter { it.subjectId == subjectId }
 
         subjectDao.deleteSubjectById(subjectId)
 
         StorageManager.deletePathsIfUnreferenced(database, candidateQuestionPaths + topicQuestionPaths)
         StorageManager.deleteDocumentFilesIfUnreferenced(database, noteAttPaths + docPaths + paperPaths)
+        aiJobs.forEach { AiImportStorageManager.deleteJobDir(context, it.id) }
         docs.forEach { PdfPrefsManager.deleteDocumentPrefs(context, "doc_${it.id}") }
         notes.forEach { n ->
             n.getAttachments().forEach { PdfPrefsManager.deleteDocumentPrefs(context, it.id) }
@@ -1658,11 +1717,17 @@ class StudyVaultRepository(private val database: AppDatabase) {
         noteFolderDao.deleteFolderById(folderId)
     }
 
+    suspend fun deleteAiJobForever(context: Context, jobId: Long) {
+        aiImportDao.deleteJobById(jobId)
+        AiImportStorageManager.deleteJobDir(context, jobId)
+    }
+
     suspend fun emptyTrash(context: Context) {
         val trashedQuestions = questionDao.getAllQuestionsIncludingTrashSync().filter { it.deletedAt != null }
         val trashedNotes = noteDao.getAllNotesIncludingTrashSync().filter { it.deletedAt != null }
         val trashedDocs = noteDocumentDao.getAllDocumentsIncludingTrashSync().filter { it.deletedAt != null }
         val trashedPapers = paperDao.getAllPapersIncludingTrashSync().filter { it.deletedAt != null }
+        val trashedAiJobs = aiImportDao.getAllJobsIncludingTrashSync().filter { it.deletedAt != null }
 
         val qPaths = trashedQuestions.flatMap { listOfNotNull(it.questionImagePath, it.answerImagePath) }
         val docPaths = trashedDocs.flatMap { listOfNotNull(it.filePath, it.coverPath) } +
@@ -1670,6 +1735,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
             trashedPapers.flatMap { listOfNotNull(it.paperPdfPath, it.memoPdfPath, it.coverPath) }
 
         database.withTransaction {
+            aiImportDao.deleteAllTrashedJobs()
             questionDao.deleteAllTrashedQuestions()
             paperDao.deleteAllTrashedPapers()
             paperFolderDao.deleteAllTrashedFolders()
@@ -1682,6 +1748,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
 
         StorageManager.deletePathsIfUnreferenced(database, qPaths)
         StorageManager.deleteDocumentFilesIfUnreferenced(database, docPaths)
+        trashedAiJobs.forEach { AiImportStorageManager.deleteJobDir(context, it.id) }
         trashedDocs.forEach { PdfPrefsManager.deleteDocumentPrefs(context, "doc_${it.id}") }
         trashedNotes.forEach { n ->
             n.getAttachments().forEach { PdfPrefsManager.deleteDocumentPrefs(context, it.id) }

@@ -11,7 +11,19 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.example.data.DataModule
+import com.example.data.ai.AcceptAiResultOutcome
+import com.example.data.ai.AiAcceptProgress
+import com.example.data.ai.AiImportQueueManager
+import com.example.data.ai.AiKeyStoreManager
+import com.example.data.ai.AiSettingsState
+import com.example.data.ai.BulkAcceptReport
+import com.example.data.ai.GeminiModelOption
+import com.example.data.ai.GeminiModelsResult
+import com.example.data.ai.StagedPaperDraftInput
 import com.example.data.local.dao.QuestionWithTopicInfo
+import com.example.data.local.entity.AiImportJobEntity
+import com.example.data.local.entity.AiImportPaperEntity
+import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.local.entity.NoteAttachment
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
@@ -23,6 +35,7 @@ import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
 import com.example.data.repository.QuestionTrimUndoState
 import com.example.data.repository.StudyVaultRepository
+import com.example.ui.components.AiKeyTestUiState
 import com.example.data.repository.StudyVaultStats
 import com.example.data.repository.SubjectDeleteImpact
 import com.example.data.repository.SubjectStudyMeta
@@ -115,6 +128,7 @@ sealed interface TrashUndoTarget {
     data class Note(val id: Long) : TrashUndoTarget
     data class NoteDocument(val id: Long) : TrashUndoTarget
     data class NoteFolder(val id: Long) : TrashUndoTarget
+    data class AiJob(val id: Long) : TrashUndoTarget
 }
 
 data class TrashPromptState(
@@ -193,6 +207,7 @@ class StudyVaultViewModel(
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            AiKeyStoreManager.refreshState(app)
             repository.runStartupCleanup(app)
             _activeImportSession.value = ImportSessionManager.getActiveSession(app)
             val hasData = repository.hasAnyDataIncludingTrash()
@@ -366,6 +381,7 @@ class StudyVaultViewModel(
                     is TrashUndoTarget.Note -> repository.restoreNote(target.id)
                     is TrashUndoTarget.NoteDocument -> repository.restoreNoteDocument(target.id)
                     is TrashUndoTarget.NoteFolder -> repository.restoreNoteFolder(target.id)
+                    is TrashUndoTarget.AiJob -> repository.restoreAiJob(target.id)
                 }
             }
         }
@@ -1727,6 +1743,337 @@ class StudyVaultViewModel(
         return repository.findDuplicateQuestionInTopic(topicId, candidateHash, excludeQuestionId)
     }
 
+    // ---------------- Optional Online "Import with AI" Actions ----------------
+    private val aiRepository by lazy { DataModule.provideAiImportRepository(app) }
+
+    val aiSettingsState: StateFlow<AiSettingsState> = AiKeyStoreManager.settingsState
+
+    private val _aiKeyTestState = MutableStateFlow<AiKeyTestUiState>(AiKeyTestUiState.Idle)
+    val aiKeyTestState: StateFlow<AiKeyTestUiState> = _aiKeyTestState.asStateFlow()
+
+    private val _focusAiImportInSettings = MutableStateFlow(false)
+    val focusAiImportInSettings: StateFlow<Boolean> = _focusAiImportInSettings.asStateFlow()
+
+    private val _addedAiJobBannerSubjectId = MutableStateFlow<Long?>(null)
+    val addedAiJobBannerSubjectId: StateFlow<Long?> = _addedAiJobBannerSubjectId.asStateFlow()
+
+    private val _aiAcceptProgress = MutableStateFlow(AiAcceptProgress())
+    val aiAcceptProgress: StateFlow<AiAcceptProgress> = _aiAcceptProgress.asStateFlow()
+
+    fun showAddedAiJobBanner(subjectId: Long) {
+        _addedAiJobBannerSubjectId.value = subjectId
+    }
+
+    fun dismissAddedAiJobBanner() {
+        _addedAiJobBannerSubjectId.value = null
+    }
+
+    fun openSettingsAtAiImport() {
+        _focusAiImportInSettings.value = true
+        navigateTo(StudyVaultScreen.Settings)
+    }
+
+    fun consumeFocusAiImportInSettings() {
+        _focusAiImportInSettings.value = false
+    }
+
+    fun getAiKeyPlaintext(): String = AiKeyStoreManager.getApiKey(app)
+
+    fun saveAiKey(key: String) {
+        AiKeyStoreManager.saveApiKey(app, key)
+        if (key.isBlank()) {
+            _aiKeyTestState.value = AiKeyTestUiState.Idle
+        } else {
+            viewModelScope.launch {
+                aiRepository.resumeAllKeyPausedJobs(enqueueWorker = true)
+            }
+        }
+    }
+
+    fun removeAiKey() {
+        AiKeyStoreManager.removeApiKey(app)
+        _aiKeyTestState.value = AiKeyTestUiState.Idle
+    }
+
+    fun testAiKey(key: String) {
+        val clean = key.trim()
+        if (clean.isEmpty()) {
+            _aiKeyTestState.value = AiKeyTestUiState.Failure("Enter your Gemini API key first.")
+            return
+        }
+        AiKeyStoreManager.saveApiKey(app, clean)
+        _aiKeyTestState.value = AiKeyTestUiState.Testing
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                aiRepository.getGeminiClient().testKeyAndListModels(clean)
+            }
+            _aiKeyTestState.value = when (result) {
+                is GeminiModelsResult.Success -> {
+                    AiKeyStoreManager.saveAvailableModels(app, result.models, keepSelectionIfPresent = true)
+                    aiRepository.resumeAllKeyPausedJobs(enqueueWorker = true)
+                    AiKeyTestUiState.Success(result.models.size)
+                }
+                is GeminiModelsResult.InvalidKey -> AiKeyTestUiState.Failure(result.reason)
+                is GeminiModelsResult.QuotaReached -> AiKeyTestUiState.Failure(result.reason)
+                is GeminiModelsResult.NoInternet -> AiKeyTestUiState.Failure(result.reason)
+                is GeminiModelsResult.Error -> AiKeyTestUiState.Failure(result.reason)
+            }
+        }
+    }
+
+    fun selectAiModel(model: GeminiModelOption) {
+        AiKeyStoreManager.selectModel(app, model)
+    }
+
+    fun setAiWifiOnly(enabled: Boolean) {
+        AiKeyStoreManager.setWifiOnly(app, enabled)
+        AiImportQueueManager.rescheduleForNetworkPreferenceChange(app)
+    }
+
+    fun setAiCutQuestionsAutomatically(enabled: Boolean) {
+        AiKeyStoreManager.setCutQuestionsAutomatically(app, enabled)
+    }
+
+    fun dismissAiModelNotice() {
+        AiKeyStoreManager.clearModelAutoSwitchNotice(app)
+    }
+
+    fun acceptAiPrivacyConsent() {
+        AiKeyStoreManager.setConsentAccepted(app, true)
+    }
+
+    fun markAiNotificationPermissionAsked() {
+        AiKeyStoreManager.setNotificationPermissionAsked(app, true)
+    }
+
+    val activeAiQueueCount: StateFlow<Int> = aiRepository.getRunnableJobCount()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = 0
+        )
+
+    fun getAiJobsForSubject(subjectId: Long): Flow<List<AiImportJobEntity>> =
+        aiRepository.getJobsForSubject(subjectId)
+
+    fun getAiJobById(jobId: Long): Flow<AiImportJobEntity?> =
+        aiRepository.getJobById(jobId)
+
+    fun getAiPapersForSubject(subjectId: Long): Flow<List<AiImportPaperEntity>> =
+        aiRepository.getPapersForSubject(subjectId)
+
+    fun getAiPapersForJob(jobId: Long): Flow<List<AiImportPaperEntity>> =
+        aiRepository.getPapersForJob(jobId)
+
+    fun getAiPendingResultsForSubject(subjectId: Long): Flow<List<AiImportResultEntity>> =
+        aiRepository.getPendingResultsForSubject(subjectId)
+
+    fun getAiPendingResultsForJob(jobId: Long): Flow<List<AiImportResultEntity>> =
+        aiRepository.getPendingResultsForJob(jobId)
+
+    fun getAiDismissedResultsForSubject(subjectId: Long): Flow<List<AiImportResultEntity>> =
+        aiRepository.getDismissedResultsForSubject(subjectId)
+
+    fun getAiDismissedResultsForJob(jobId: Long): Flow<List<AiImportResultEntity>> =
+        aiRepository.getDismissedResultsForJob(jobId)
+
+    fun getAiAllResultsForSubject(subjectId: Long): Flow<List<AiImportResultEntity>> =
+        aiRepository.getAllResultsForSubject(subjectId)
+
+    fun getAiPendingResultCountForSubject(subjectId: Long): Flow<Int> =
+        aiRepository.getPendingResultCountForSubject(subjectId)
+
+    fun startAiImportJob(
+        subjectId: Long,
+        topicId: Long,
+        promptText: String,
+        draftPapers: List<StagedPaperDraftInput>,
+        onResult: (Result<Long>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = aiRepository.createAndStartJob(
+                subjectId = subjectId,
+                topicId = topicId,
+                promptText = promptText,
+                draftPapers = draftPapers,
+                enqueueWorker = true
+            )
+            onResult(res)
+        }
+    }
+
+    fun pauseAiJob(jobId: Long) {
+        viewModelScope.launch {
+            aiRepository.pauseJob(jobId)
+        }
+    }
+
+    fun cancelAiJob(jobId: Long) {
+        viewModelScope.launch {
+            aiRepository.cancelJob(jobId)
+        }
+    }
+
+    fun resumeAiJob(jobId: Long) {
+        viewModelScope.launch {
+            aiRepository.resumeJob(jobId, enqueueWorker = true)
+        }
+    }
+
+    fun tryDailyPausedAiJobsNow() {
+        viewModelScope.launch {
+            aiRepository.tryDailyLimitJobsNow(enqueueWorker = true)
+        }
+    }
+
+    fun clearAiJobToTrash(jobId: Long) {
+        viewModelScope.launch {
+            aiRepository.clearJobToTrash(jobId)
+            recordSoftDelete(listOf(TrashUndoTarget.AiJob(jobId)))
+        }
+    }
+
+    fun retryFailedAiPaper(paperId: Long) {
+        viewModelScope.launch {
+            aiRepository.retryFailedPaper(paperId, enqueueWorker = true)
+        }
+    }
+
+    fun openAiJobInboxFromNotification(subjectId: Long, jobId: Long) {
+        if (subjectId <= 0L || jobId <= 0L) return
+        setSelectedSubjectId(subjectId)
+        val nextStack = listOf(
+            StudyVaultScreen.Home,
+            StudyVaultScreen.SubjectHome(subjectId),
+            StudyVaultScreen.AiJobs(subjectId),
+            StudyVaultScreen.AiImportInbox(subjectId = subjectId, jobId = jobId)
+        )
+        _backstack.value = nextStack
+        savedStateHandle["nav_backstack_json"] = StudyVaultScreen.backstackToJsonString(nextStack)
+    }
+
+    fun acceptAiResult(
+        resultId: Long,
+        allowDuplicate: Boolean,
+        onOutcome: (AcceptAiResultOutcome) -> Unit
+    ) {
+        viewModelScope.launch {
+            val outcome = aiRepository.acceptResult(
+                resultId = resultId,
+                allowDuplicate = allowDuplicate,
+                onProgress = { _aiAcceptProgress.value = it }
+            )
+            if (outcome is AcceptAiResultOutcome.Saved) {
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.recordQuestionAdded(app)
+                refreshStorageStats()
+            }
+            onOutcome(outcome)
+        }
+    }
+
+    fun acceptAllHighConfidenceAiResults(
+        subjectId: Long,
+        jobId: Long? = null,
+        onReport: (BulkAcceptReport) -> Unit
+    ) {
+        viewModelScope.launch {
+            val report = aiRepository.acceptAllHighConfidence(
+                subjectId = subjectId,
+                jobId = jobId,
+                onProgress = { _aiAcceptProgress.value = it }
+            )
+            if (report.acceptedCount > 0) {
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.recordQuestionAdded(app)
+                refreshStorageStats()
+            }
+            onReport(report)
+        }
+    }
+
+    suspend fun ensureAiResultLowResPreview(resultId: Long, forMemo: Boolean): String? {
+        return aiRepository.ensureLowResCutPreviewCached(resultId, forMemo)
+    }
+
+    fun updateAiResultPages(
+        resultId: Long,
+        qFrom: Int,
+        qTo: Int,
+        memoFrom: Int?,
+        memoTo: Int?,
+        onDone: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            onDone(aiRepository.updateResultPages(resultId, qFrom, qTo, memoFrom, memoTo))
+        }
+    }
+
+    fun updateAiResultTrim(
+        resultId: Long,
+        qTop: Float,
+        qBot: Float,
+        mTop: Float,
+        mBot: Float
+    ) {
+        viewModelScope.launch {
+            aiRepository.updateResultTrim(resultId, qTop, qBot, mTop, mBot)
+        }
+    }
+
+    fun renderAiResultPreview(
+        resultId: Long,
+        forMemo: Boolean,
+        onReady: (Result<String>) -> Unit
+    ) {
+        viewModelScope.launch {
+            onReady(aiRepository.renderResultStrandPreview(resultId, forMemo))
+        }
+    }
+
+    suspend fun getAiResultAndPaperForReview(resultId: Long): Pair<AiImportResultEntity, AiImportPaperEntity>? {
+        return withContext(Dispatchers.IO) {
+            val res = aiRepository.getResultByIdSync(resultId) ?: return@withContext null
+            val paper = aiRepository.getPaperByIdSync(res.paperItemId) ?: return@withContext null
+            res to paper
+        }
+    }
+
+    suspend fun markAiResultAcceptedFromReview(resultId: Long, savedQuestionId: Long) {
+        aiRepository.markResultAcceptedFromManualReview(resultId, savedQuestionId)
+        withContext(Dispatchers.Main) {
+            _hasAnyData.value = true
+            _backupPrefs.value = BackupPreferences.recordQuestionAdded(app)
+        }
+        refreshStorageStats()
+    }
+
+    fun dismissAiResult(resultId: Long) {
+        viewModelScope.launch {
+            aiRepository.dismissResult(resultId)
+        }
+    }
+
+    fun restoreAiResult(resultId: Long) {
+        viewModelScope.launch {
+            aiRepository.restoreDismissedResult(resultId)
+        }
+    }
+
+    fun deleteDismissedAiResult(resultId: Long) {
+        viewModelScope.launch {
+            aiRepository.deleteDismissedResultPermanently(resultId)
+            refreshStorageStats()
+        }
+    }
+
+    fun clearAllDismissedAiResults(subjectId: Long, jobId: Long? = null) {
+        viewModelScope.launch {
+            aiRepository.clearAllDismissedForSubject(subjectId, jobId = jobId)
+            refreshStorageStats()
+        }
+    }
+
     // ---------------- Trash Actions ----------------
     fun restoreSubject(subjectId: Long) {
         viewModelScope.launch { repository.restoreSubject(subjectId) }
@@ -1758,6 +2105,10 @@ class StudyVaultViewModel(
 
     fun restoreNoteFolder(folderId: Long) {
         viewModelScope.launch { repository.restoreNoteFolder(folderId) }
+    }
+
+    fun restoreAiJob(jobId: Long) {
+        viewModelScope.launch { repository.restoreAiJob(jobId) }
     }
 
     fun deleteSubjectForever(subjectId: Long) {
@@ -1812,6 +2163,13 @@ class StudyVaultViewModel(
     fun deleteNoteFolderForever(folderId: Long) {
         viewModelScope.launch {
             repository.deleteNoteFolderForever(folderId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteAiJobForever(jobId: Long) {
+        viewModelScope.launch {
+            repository.deleteAiJobForever(app, jobId)
             refreshStorageStats()
         }
     }

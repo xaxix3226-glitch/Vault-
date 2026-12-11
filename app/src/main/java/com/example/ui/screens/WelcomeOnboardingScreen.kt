@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.data.ai.AiKeyStoreManager
 import com.example.data.util.BackupRestoreMode
 import com.example.ui.components.rememberBackupRestoreController
 import com.example.ui.theme.DeepTeal
@@ -285,6 +286,14 @@ fun WelcomeOnboardingScreen(
             }
 
             Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = AiKeyStoreManager.TERMS_PERMISSION_TEXT,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("welcome_terms_permission_text")
+            )
+            Spacer(modifier = Modifier.height(4.dp))
         }
     }
 }

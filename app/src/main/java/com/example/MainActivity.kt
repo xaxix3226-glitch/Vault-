@@ -78,7 +78,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.ai.AiImportNotificationManager
 import com.example.data.local.AppDatabase
+import com.example.data.local.entity.AiImportJobEntity
+import com.example.data.local.entity.AiImportPaperEntity
 import com.example.data.util.AppThemeMode
 import com.example.data.util.AppearanceSettings
 import com.example.data.util.BackupManager
@@ -88,6 +91,10 @@ import com.example.timer.ExamTimerNotificationManager
 import com.example.ui.components.LowStorageWarningDialog
 import com.example.ui.navigation.StudyVaultScreen
 import com.example.ui.screens.AddPaperScreen
+import com.example.ui.screens.AiImportFlowScreen
+import com.example.ui.screens.AiImportInboxScreen
+import com.example.ui.screens.AiJobsScreen
+import com.example.ui.screens.AiReviewInitData
 import com.example.ui.screens.ArchivedSubjectsScreen
 import com.example.ui.screens.DocumentViewerScreen
 import com.example.ui.screens.ExportPdfScreen
@@ -123,6 +130,7 @@ class MainActivity : ComponentActivity() {
 
     private val sharedUrisState = mutableStateOf<List<Uri>?>(null)
     private val pendingNotificationQuestionIdState = mutableStateOf<Long?>(null)
+    private val pendingAiNotificationTargetState = mutableStateOf<Pair<Long, Long>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -138,7 +146,9 @@ class MainActivity : ComponentActivity() {
                         sharedUris = sharedUrisState.value,
                         onSharedUrisHandled = { sharedUrisState.value = null },
                         pendingNotificationQuestionId = pendingNotificationQuestionIdState.value,
-                        onNotificationQuestionHandled = { pendingNotificationQuestionIdState.value = null }
+                        onNotificationQuestionHandled = { pendingNotificationQuestionIdState.value = null },
+                        pendingAiNotificationTarget = pendingAiNotificationTargetState.value,
+                        onAiNotificationHandled = { pendingAiNotificationTargetState.value = null }
                     )
                 }
             }
@@ -157,6 +167,13 @@ class MainActivity : ComponentActivity() {
         if (notifQuestionId > 0L) {
             pendingNotificationQuestionIdState.value = notifQuestionId
             intent.removeExtra(ExamTimerNotificationManager.EXTRA_OPEN_QUESTION_ID)
+        }
+        val aiSubjectId = intent.getLongExtra(AiImportNotificationManager.EXTRA_OPEN_AI_SUBJECT_ID, -1L)
+        val aiJobId = intent.getLongExtra(AiImportNotificationManager.EXTRA_OPEN_AI_JOB_ID, -1L)
+        if (aiSubjectId > 0L && aiJobId > 0L) {
+            pendingAiNotificationTargetState.value = aiSubjectId to aiJobId
+            intent.removeExtra(AiImportNotificationManager.EXTRA_OPEN_AI_SUBJECT_ID)
+            intent.removeExtra(AiImportNotificationManager.EXTRA_OPEN_AI_JOB_ID)
         }
         when (intent.action) {
             Intent.ACTION_SEND -> {
@@ -192,7 +209,9 @@ fun StudyVaultApp(
     sharedUris: List<Uri>? = null,
     onSharedUrisHandled: () -> Unit = {},
     pendingNotificationQuestionId: Long? = null,
-    onNotificationQuestionHandled: () -> Unit = {}
+    onNotificationQuestionHandled: () -> Unit = {},
+    pendingAiNotificationTarget: Pair<Long, Long>? = null,
+    onAiNotificationHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as Application
@@ -323,7 +342,9 @@ fun StudyVaultApp(
                 sharedUris = sharedUris,
                 onSharedUrisHandled = onSharedUrisHandled,
                 pendingNotificationQuestionId = pendingNotificationQuestionId,
-                onNotificationQuestionHandled = onNotificationQuestionHandled
+                onNotificationQuestionHandled = onNotificationQuestionHandled,
+                pendingAiNotificationTarget = pendingAiNotificationTarget,
+                onAiNotificationHandled = onAiNotificationHandled
             )
         }
     }
@@ -335,7 +356,9 @@ private fun StudyVaultAppContent(
     sharedUris: List<Uri>?,
     onSharedUrisHandled: () -> Unit,
     pendingNotificationQuestionId: Long?,
-    onNotificationQuestionHandled: () -> Unit
+    onNotificationQuestionHandled: () -> Unit,
+    pendingAiNotificationTarget: Pair<Long, Long>?,
+    onAiNotificationHandled: () -> Unit
 ) {
     val context = LocalContext.current
     val viewModel: StudyVaultViewModel = viewModel(
@@ -361,6 +384,7 @@ private fun StudyVaultAppContent(
     val archivedSubjectCount by viewModel.archivedSubjectCount.collectAsStateWithLifecycle()
     val trashPromptState by viewModel.trashPromptState.collectAsStateWithLifecycle()
     val selectedPaperFolders by viewModel.selectedPaperFolderBySubject.collectAsStateWithLifecycle()
+    val aiSettings by viewModel.aiSettingsState.collectAsStateWithLifecycle()
 
     var pendingCrashReport by remember {
         mutableStateOf(CrashRecoveryManager.getPendingCrashReport(app))
@@ -409,6 +433,17 @@ private fun StudyVaultAppContent(
         }
     }
 
+    LaunchedEffect(pendingAiNotificationTarget) {
+        val target = pendingAiNotificationTarget
+        if (target != null && target.first > 0L && target.second > 0L) {
+            if (!welcomeCompleted) {
+                viewModel.completeWelcomeOnboarding()
+            }
+            viewModel.openAiJobInboxFromNotification(target.first, target.second)
+            onAiNotificationHandled()
+        }
+    }
+
     // Handle incoming shared PDF or Images from other apps
     LaunchedEffect(sharedUris, subjects) {
         if (!sharedUris.isNullOrEmpty()) {
@@ -444,6 +479,9 @@ private fun StudyVaultAppContent(
             is StudyVaultScreen.Favourites -> currentScreen.subjectId
             is StudyVaultScreen.ImportEngine -> currentScreen.subjectId
             is StudyVaultScreen.TextQuestionEditor -> currentScreen.subjectId
+            is StudyVaultScreen.AiImportSetup -> currentScreen.subjectId
+            is StudyVaultScreen.AiJobs -> currentScreen.subjectId
+            is StudyVaultScreen.AiImportInbox -> currentScreen.subjectId
             else -> null
         }
         viewModel.setSelectedSubjectId(subjectId)
@@ -468,6 +506,9 @@ private fun StudyVaultAppContent(
             is StudyVaultScreen.PdfNoteViewer -> "PDF Viewer: ${currentScreen.displayName}"
             is StudyVaultScreen.ImportEngine -> "Import Paper (#${currentScreen.subjectId})"
             is StudyVaultScreen.TextQuestionEditor -> "Type or Paste (#${currentScreen.subjectId})"
+            is StudyVaultScreen.AiImportSetup -> "Import with AI (#${currentScreen.subjectId})"
+            is StudyVaultScreen.AiJobs -> "AI jobs (#${currentScreen.subjectId})"
+            is StudyVaultScreen.AiImportInbox -> "AI Review Inbox (#${currentScreen.subjectId})"
         }
         CrashRecoveryManager.setCurrentScreenSummary(app, summary)
     }
@@ -679,6 +720,11 @@ private fun StudyVaultAppContent(
                 val compressionQuality by viewModel.compressionQuality.collectAsStateWithLifecycle()
                 val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
                 val trashCount by viewModel.trashItemCount.collectAsStateWithLifecycle()
+                val aiKeyTestState by viewModel.aiKeyTestState.collectAsStateWithLifecycle()
+                val focusAiImport by viewModel.focusAiImportInSettings.collectAsStateWithLifecycle()
+                val initialAiKeyText = remember(aiSettings.hasApiKey) {
+                    viewModel.getAiKeyPlaintext()
+                }
 
                 SettingsScreen(
                     storageSummary = storageSummary,
@@ -726,7 +772,19 @@ private fun StudyVaultAppContent(
                     },
                     onMarkUninstallWarningShown = {
                         viewModel.markUninstallWarningShown()
-                    }
+                    },
+                    aiSettings = aiSettings,
+                    initialAiKeyText = initialAiKeyText,
+                    aiKeyTestState = aiKeyTestState,
+                    focusAiImport = focusAiImport,
+                    onConsumeFocusAiImport = { viewModel.consumeFocusAiImportInSettings() },
+                    onSaveAiKey = { viewModel.saveAiKey(it) },
+                    onTestAiKey = { viewModel.testAiKey(it) },
+                    onSelectAiModel = { viewModel.selectAiModel(it) },
+                    onToggleAiWifiOnly = { viewModel.setAiWifiOnly(it) },
+                    onToggleAiCutAutomatically = { viewModel.setAiCutQuestionsAutomatically(it) },
+                    onRemoveAiKey = { viewModel.removeAiKey() },
+                    onDismissAiModelNotice = { viewModel.dismissAiModelNotice() }
                 )
             }
 
@@ -773,6 +831,7 @@ private fun StudyVaultAppContent(
                     onRestoreNote = { viewModel.restoreNote(it) },
                     onRestoreDocument = { viewModel.restoreNoteDocument(it) },
                     onRestoreFolder = { viewModel.restoreNoteFolder(it) },
+                    onRestoreAiJob = { viewModel.restoreAiJob(it) },
                     onDeleteSubjectForever = { viewModel.deleteSubjectForever(it) },
                     onDeleteTopicForever = { viewModel.deleteTopicForever(it) },
                     onDeleteQuestionForever = { viewModel.deleteQuestionForever(it) },
@@ -781,6 +840,7 @@ private fun StudyVaultAppContent(
                     onDeleteNoteForever = { viewModel.deleteNoteForever(it) },
                     onDeleteDocumentForever = { viewModel.deleteNoteDocumentForever(it) },
                     onDeleteFolderForever = { viewModel.deleteNoteFolderForever(it) },
+                    onDeleteAiJobForever = { viewModel.deleteAiJobForever(it) },
                     onEmptyTrash = { viewModel.emptyTrash() }
                 )
             }
@@ -794,6 +854,65 @@ private fun StudyVaultAppContent(
             }
 
             is StudyVaultScreen.SubjectHome -> {
+                val pendingAiInboxCount by viewModel.getAiPendingResultCountForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = 0)
+                val subjectAiJobs by viewModel.getAiJobsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val subjectAiPapers by viewModel.getAiPapersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val addedAiBannerSubjectId by viewModel.addedAiJobBannerSubjectId.collectAsStateWithLifecycle()
+
+                val showAiJobsRow = remember(subjectAiJobs, subjectAiPapers, pendingAiInboxCount) {
+                    if (pendingAiInboxCount > 0) {
+                        true
+                    } else {
+                        val hasFailedPaper = subjectAiPapers.any { it.status == AiImportPaperEntity.STATUS_FAILED }
+                        val hasNonTerminalJob = subjectAiJobs.any { job ->
+                            job.status == AiImportJobEntity.STATUS_QUEUED ||
+                                job.status == AiImportJobEntity.STATUS_RUNNING ||
+                                job.status == AiImportJobEntity.STATUS_PAUSED_USER ||
+                                job.status == AiImportJobEntity.STATUS_PAUSED_DAILY ||
+                                job.status == AiImportJobEntity.STATUS_PAUSED_NETWORK ||
+                                job.status == AiImportJobEntity.STATUS_PAUSED_KEY ||
+                                job.status == AiImportJobEntity.STATUS_PAUSED_QUOTA
+                        }
+                        hasNonTerminalJob || hasFailedPaper
+                    }
+                }
+
+                val aiJobsSummary = remember(subjectAiJobs, subjectAiPapers, pendingAiInboxCount) {
+                    val runningCount = subjectAiJobs.count { it.status == AiImportJobEntity.STATUS_RUNNING }
+                    val queuedCount = subjectAiJobs.count { it.status == AiImportJobEntity.STATUS_QUEUED }
+                    val pausedCount = subjectAiJobs.count {
+                        it.status == AiImportJobEntity.STATUS_PAUSED_USER ||
+                            it.status == AiImportJobEntity.STATUS_PAUSED_DAILY ||
+                            it.status == AiImportJobEntity.STATUS_PAUSED_NETWORK ||
+                            it.status == AiImportJobEntity.STATUS_PAUSED_KEY ||
+                            it.status == AiImportJobEntity.STATUS_PAUSED_QUOTA
+                    }
+                    val failedCount = subjectAiPapers.count { it.status == AiImportPaperEntity.STATUS_FAILED }
+                    val parts = buildList {
+                        when {
+                            runningCount > 0 -> add("$runningCount running")
+                            queuedCount > 0 -> add("$queuedCount queued")
+                            pausedCount > 0 -> add("$pausedCount paused")
+                            failedCount > 0 -> add("Needs attention")
+                        }
+                        if (pendingAiInboxCount > 0) {
+                            add("$pendingAiInboxCount ${if (pendingAiInboxCount == 1) "result" else "results"} to review")
+                        }
+                    }
+                    parts.joinToString(" · ").ifBlank { null }
+                }
+
+                val showAddedBanner = addedAiBannerSubjectId == screen.subjectId
+                LaunchedEffect(showAddedBanner) {
+                    if (showAddedBanner) {
+                        delay(10_000L)
+                        viewModel.dismissAddedAiJobBanner()
+                    }
+                }
+
                 SubjectHomeScreen(
                     subject = activeSubject,
                     studyMeta = subjectStudyMeta,
@@ -812,6 +931,24 @@ private fun StudyVaultAppContent(
                     },
                     onNavigateToImportPaper = {
                         viewModel.navigateTo(StudyVaultScreen.ImportEngine(subjectId = screen.subjectId))
+                    },
+                    hasAiApiKey = aiSettings.hasApiKey,
+                    pendingAiInboxCount = pendingAiInboxCount,
+                    aiJobsSummary = aiJobsSummary,
+                    showAiJobsRow = showAiJobsRow,
+                    showAddedToAiJobsBanner = showAddedBanner,
+                    onDismissAddedToAiJobsBanner = { viewModel.dismissAddedAiJobBanner() },
+                    onNavigateToAiImport = {
+                        viewModel.navigateTo(StudyVaultScreen.AiImportSetup(subjectId = screen.subjectId))
+                    },
+                    onNavigateToAiJobs = {
+                        viewModel.navigateTo(StudyVaultScreen.AiJobs(subjectId = screen.subjectId))
+                    },
+                    onNavigateToAiInbox = {
+                        viewModel.navigateTo(StudyVaultScreen.AiJobs(subjectId = screen.subjectId))
+                    },
+                    onNavigateToAiSettings = {
+                        viewModel.openSettingsAtAiImport()
                     },
                     onAddTopicClick = {
                         viewModel.navigateTo(StudyVaultScreen.PracticeProblems(screen.subjectId))
@@ -1449,76 +1586,109 @@ private fun StudyVaultAppContent(
                 val importSubject = activeSubject?.takeIf { it.id == screen.subjectId }
                     ?: subjects.firstOrNull { it.id == screen.subjectId }
 
-                DocumentViewerScreen(
-                    subjectId = screen.subjectId,
-                    subject = importSubject,
-                    topics = topics,
-                    existingQuestionsInSubject = subjectQuestions,
-                    targetTopicId = screen.targetTopicId,
-                    initialDocUri = screen.initialDocUri?.let { Uri.parse(it) },
-                    initialDocUris = screen.initialDocUris?.map { Uri.parse(it) },
-                    replaceQuestionId = screen.replaceQuestionId,
-                    isReplacingAnswer = screen.isReplacingAnswer,
-                    initialSession = if (screen.resumeSessionId != null) activeImportSession else null,
-                    targetQuestionLabel = if (screen.replaceQuestionId != null) {
-                        subjectQuestions.firstOrNull { it.id == screen.replaceQuestionId }?.label
-                    } else null,
-                    allSubjects = subjects,
-                    getTopicsForSubject = { sId -> viewModel.getTopicsForSubject(sId) },
-                    onBack = { viewModel.navigateBack() },
-                    onSaveQuestion = { savedSubjectId, topicId, qCropPath, aCropPath, label, marks, paperYear, paperType ->
-                        viewModel.saveCroppedQuestionSafe(
-                            topicId = topicId,
-                            questionImagePath = qCropPath,
-                            answerImagePath = aCropPath,
-                            label = label,
-                            subjectId = savedSubjectId,
-                            marks = marks,
-                            paperYear = paperYear,
-                            paperType = paperType
-                        )
-                    },
-                    onReplaceCrop = { qId, cropPath, isAnswer ->
-                        viewModel.replaceCropSafe(qId, cropPath, isAnswer)
-                    },
-                    onAddNewTopic = { targetSubjectId, name, onAdded ->
-                        viewModel.addTopic(targetSubjectId, name, onAdded = onAdded)
-                    },
-                    onCheckDuplicate = { sId, hash ->
-                        viewModel.isCropDuplicate(sId, hash)
-                    },
-                    onCheckTopicDuplicate = { topicId, hash ->
-                        viewModel.findDuplicateQuestionInTopic(topicId, hash)
-                    },
-                    onViewExistingQuestion = { sId, tId, qId ->
-                        viewModel.navigateTo(
-                            StudyVaultScreen.QuestionViewer(
-                                title = topics.firstOrNull { it.id == tId }?.name ?: "Topic",
-                                subjectId = sId,
-                                topicId = tId,
-                                tappedQuestionId = qId,
-                                questionIds = emptyList(),
-                                initialIndex = 0
-                            )
-                        )
-                    },
-                    onSessionSaved = { viewModel.refreshActiveImportSession() },
-                    onSessionFinishedOrDiscarded = { viewModel.refreshActiveImportSession() },
-                    onSaveDestination = { sId, tId ->
-                        viewModel.saveLastUsedDestination(sId, tId)
-                    },
-                    onLowStorage = { checkResult ->
-                        viewModel.reportLowStorageWarning(checkResult)
-                    },
-                    onOpenTypeOrPaste = { chosenTopicId ->
-                        viewModel.replaceCurrentWith(
-                            StudyVaultScreen.TextQuestionEditor(
-                                subjectId = screen.subjectId,
-                                topicId = chosenTopicId
-                            )
-                        )
+                val aiReviewId = screen.aiReviewResultId
+                var aiReviewData by remember(aiReviewId) { mutableStateOf<AiReviewInitData?>(null) }
+                var aiReviewLoaded by remember(aiReviewId) { mutableStateOf(aiReviewId == null) }
+
+                LaunchedEffect(aiReviewId) {
+                    if (aiReviewId != null) {
+                        aiReviewLoaded = false
+                        val pair = viewModel.getAiResultAndPaperForReview(aiReviewId)
+                        aiReviewData = pair?.let { AiReviewInitData(it.first, it.second) }
+                        aiReviewLoaded = true
+                    } else {
+                        aiReviewData = null
+                        aiReviewLoaded = true
                     }
-                )
+                }
+
+                if (!aiReviewLoaded) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = DeepTeal)
+                    }
+                } else if (aiReviewId != null && aiReviewData == null) {
+                    LaunchedEffect(aiReviewId) {
+                        viewModel.navigateBack()
+                    }
+                } else {
+                    DocumentViewerScreen(
+                        subjectId = screen.subjectId,
+                        subject = importSubject,
+                        topics = topics,
+                        existingQuestionsInSubject = subjectQuestions,
+                        targetTopicId = screen.targetTopicId,
+                        initialDocUri = screen.initialDocUri?.let { Uri.parse(it) },
+                        initialDocUris = screen.initialDocUris?.map { Uri.parse(it) },
+                        replaceQuestionId = screen.replaceQuestionId,
+                        isReplacingAnswer = screen.isReplacingAnswer,
+                        initialSession = if (screen.resumeSessionId != null) activeImportSession else null,
+                        targetQuestionLabel = if (screen.replaceQuestionId != null) {
+                            subjectQuestions.firstOrNull { it.id == screen.replaceQuestionId }?.label
+                        } else null,
+                        allSubjects = subjects,
+                        getTopicsForSubject = { sId -> viewModel.getTopicsForSubject(sId) },
+                        aiReviewData = aiReviewData,
+                        onAiReviewAccepted = { resId, savedQId ->
+                            viewModel.markAiResultAcceptedFromReview(resId, savedQId)
+                        },
+                        onBack = { viewModel.navigateBack() },
+                        onSaveQuestion = { savedSubjectId, topicId, qCropPath, aCropPath, label, marks, paperYear, paperType ->
+                            viewModel.saveCroppedQuestionSafe(
+                                topicId = topicId,
+                                questionImagePath = qCropPath,
+                                answerImagePath = aCropPath,
+                                label = label,
+                                subjectId = savedSubjectId,
+                                marks = marks,
+                                paperYear = paperYear,
+                                paperType = paperType
+                            )
+                        },
+                        onReplaceCrop = { qId, cropPath, isAnswer ->
+                            viewModel.replaceCropSafe(qId, cropPath, isAnswer)
+                        },
+                        onAddNewTopic = { targetSubjectId, name, onAdded ->
+                            viewModel.addTopic(targetSubjectId, name, onAdded = onAdded)
+                        },
+                        onCheckDuplicate = { sId, hash ->
+                            viewModel.isCropDuplicate(sId, hash)
+                        },
+                        onCheckTopicDuplicate = { topicId, hash ->
+                            viewModel.findDuplicateQuestionInTopic(topicId, hash)
+                        },
+                        onViewExistingQuestion = { sId, tId, qId ->
+                            viewModel.navigateTo(
+                                StudyVaultScreen.QuestionViewer(
+                                    title = topics.firstOrNull { it.id == tId }?.name ?: "Topic",
+                                    subjectId = sId,
+                                    topicId = tId,
+                                    tappedQuestionId = qId,
+                                    questionIds = emptyList(),
+                                    initialIndex = 0
+                                )
+                            )
+                        },
+                        onSessionSaved = { viewModel.refreshActiveImportSession() },
+                        onSessionFinishedOrDiscarded = { viewModel.refreshActiveImportSession() },
+                        onSaveDestination = { sId, tId ->
+                            viewModel.saveLastUsedDestination(sId, tId)
+                        },
+                        onLowStorage = { checkResult ->
+                            viewModel.reportLowStorageWarning(checkResult)
+                        },
+                        onOpenTypeOrPaste = { chosenTopicId ->
+                            viewModel.replaceCurrentWith(
+                                StudyVaultScreen.TextQuestionEditor(
+                                    subjectId = screen.subjectId,
+                                    topicId = chosenTopicId
+                                )
+                            )
+                        }
+                    )
+                }
             }
 
             is StudyVaultScreen.TextQuestionEditor -> {
@@ -1612,6 +1782,146 @@ private fun StudyVaultAppContent(
                         }
                     )
                 }
+            }
+
+            is StudyVaultScreen.AiImportSetup -> {
+                val setupSubject = activeSubject ?: subjects.firstOrNull { it.id == screen.subjectId }
+                val topics by viewModel.getTopicsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val activeAiQueueCount by viewModel.activeAiQueueCount.collectAsStateWithLifecycle()
+
+                AiImportFlowScreen(
+                    subjectId = screen.subjectId,
+                    subject = setupSubject,
+                    topics = topics,
+                    initialTopicId = screen.targetTopicId,
+                    aiSettings = aiSettings,
+                    activeQueueCount = activeAiQueueCount,
+                    onBack = { viewModel.navigateBack() },
+                    onAddNewTopic = { targetSubjectId, name, onAdded ->
+                        viewModel.addTopic(targetSubjectId, name, onAdded = onAdded)
+                    },
+                    onAcceptPrivacyConsent = { viewModel.acceptAiPrivacyConsent() },
+                    onMarkNotificationPermissionAsked = { viewModel.markAiNotificationPermissionAsked() },
+                    onStartJob = { sId, tId, prompt, drafts, cb ->
+                        viewModel.startAiImportJob(sId, tId, prompt, drafts, cb)
+                    },
+                    onJobGenerated = { _ ->
+                        viewModel.showAddedAiJobBanner(screen.subjectId)
+                        viewModel.navigateBack()
+                    }
+                )
+            }
+
+            is StudyVaultScreen.AiJobs -> {
+                val jobsSubject = activeSubject ?: subjects.firstOrNull { it.id == screen.subjectId }
+                val jobs by viewModel.getAiJobsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val papersForSubject by viewModel.getAiPapersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val allResultsForSubject by viewModel.getAiAllResultsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val topics by viewModel.getTopicsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+
+                AiJobsScreen(
+                    subjectName = jobsSubject?.name ?: "Subject",
+                    jobs = jobs,
+                    papersForSubject = papersForSubject,
+                    resultsForSubject = allResultsForSubject,
+                    topics = topics,
+                    onBack = { viewModel.navigateBack() },
+                    onNewAiJob = {
+                        viewModel.navigateTo(StudyVaultScreen.AiImportSetup(subjectId = screen.subjectId))
+                    },
+                    onPauseJob = { viewModel.pauseAiJob(it) },
+                    onResumeJob = { viewModel.resumeAiJob(it) },
+                    onTryNowDailyPaused = { viewModel.tryDailyPausedAiJobsNow() },
+                    onOpenSettings = { viewModel.openSettingsAtAiImport() },
+                    onCancelJob = { viewModel.cancelAiJob(it) },
+                    onReviewJobResults = { targetJobId ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.AiImportInbox(
+                                subjectId = screen.subjectId,
+                                jobId = targetJobId
+                            )
+                        )
+                    },
+                    onRetryPaper = { viewModel.retryFailedAiPaper(it) },
+                    onClearFinishedJob = { viewModel.clearAiJobToTrash(it) }
+                )
+            }
+
+            is StudyVaultScreen.AiImportInbox -> {
+                val inboxSubject = activeSubject ?: subjects.firstOrNull { it.id == screen.subjectId }
+                val targetJobId = screen.jobId
+                val jobEntity by (if (targetJobId != null) {
+                    viewModel.getAiJobById(targetJobId)
+                } else {
+                    kotlinx.coroutines.flow.flowOf(null)
+                }).collectAsStateWithLifecycle(initialValue = null)
+
+                val pendingResults by (if (targetJobId != null) {
+                    viewModel.getAiPendingResultsForJob(targetJobId)
+                } else {
+                    viewModel.getAiPendingResultsForSubject(screen.subjectId)
+                }).collectAsStateWithLifecycle(initialValue = emptyList())
+
+                val dismissedResults by (if (targetJobId != null) {
+                    viewModel.getAiDismissedResultsForJob(targetJobId)
+                } else {
+                    viewModel.getAiDismissedResultsForSubject(screen.subjectId)
+                }).collectAsStateWithLifecycle(initialValue = emptyList())
+
+                val papersList by (if (targetJobId != null) {
+                    viewModel.getAiPapersForJob(targetJobId)
+                } else {
+                    viewModel.getAiPapersForSubject(screen.subjectId)
+                }).collectAsStateWithLifecycle(initialValue = emptyList())
+
+                val papersById = remember(papersList) { papersList.associateBy { it.id } }
+
+                val inboxTopics by viewModel.getTopicsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val topicNameSubtitle = remember(inboxTopics, jobEntity, pendingResults) {
+                    val targetTopicId = jobEntity?.topicId ?: pendingResults.firstOrNull()?.topicId
+                    inboxTopics.firstOrNull { it.id == targetTopicId }?.name
+                }
+
+                val acceptProgress by viewModel.aiAcceptProgress.collectAsStateWithLifecycle()
+
+                AiImportInboxScreen(
+                    subjectName = inboxSubject?.name ?: "Subject",
+                    jobPromptSubtitle = jobEntity?.promptText,
+                    topicNameSubtitle = topicNameSubtitle,
+                    pendingResults = pendingResults,
+                    dismissedResults = dismissedResults,
+                    papersById = papersById,
+                    acceptProgress = acceptProgress,
+                    onEnsureLowResPreview = { resId, forMemo ->
+                        viewModel.ensureAiResultLowResPreview(resId, forMemo)
+                    },
+                    onBack = { viewModel.navigateBack() },
+                    onAcceptResult = { resId, allowDup, onOutcome ->
+                        viewModel.acceptAiResult(resId, allowDup, onOutcome)
+                    },
+                    onAcceptAllHighConfidence = { onReport ->
+                        viewModel.acceptAllHighConfidenceAiResults(screen.subjectId, targetJobId, onReport)
+                    },
+                    onReviewResult = { res ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.ImportEngine(
+                                subjectId = res.subjectId,
+                                targetTopicId = res.topicId,
+                                aiReviewResultId = res.id
+                            )
+                        )
+                    },
+                    onDismissResult = { viewModel.dismissAiResult(it) },
+                    onRestoreResult = { viewModel.restoreAiResult(it) },
+                    onDeleteDismissedForever = { viewModel.deleteDismissedAiResult(it) },
+                    onClearAllDismissed = { viewModel.clearAllDismissedAiResults(screen.subjectId, targetJobId) }
+                )
             }
                 }
                 }

@@ -140,10 +140,10 @@ class DocumentRenderer(private val context: Context) {
                 Log.e(TAG, "PDF is password protected: ${pdfFile.name}", e)
                 close()
                 DocumentLoadResult.PasswordProtected
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to render PDF: ${pdfFile.name}", e)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to render PDF: ${pdfFile.name}", t)
                 close()
-                DocumentLoadResult.Error("Could not open PDF: ${e.localizedMessage ?: "Invalid or corrupted PDF file."}")
+                DocumentLoadResult.Error("Could not open PDF: ${t.localizedMessage ?: "Invalid or corrupted PDF file."}")
             }
         }
     }
@@ -355,12 +355,40 @@ class DocumentRenderer(private val context: Context) {
         }
     }
 
-    private fun renderPdfPage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
+    /**
+     * Renders a single page at ~[targetWidthPx] (default 1500px) for one-page-at-a-time OCR.
+     * Never populates the viewer caches; caller must recycle the returned Bitmap after use.
+     */
+    fun renderPageForOcr(pageIndex: Int, targetWidthPx: Int = 1500): Bitmap? {
+        if (pageIndex < 0 || pageIndex >= pageCount) return null
+        return if (isPdf) {
+            renderPdfPage(
+                pageIndex = pageIndex,
+                targetWidthPx = targetWidthPx,
+                maxAllowedWidthPx = targetWidthPx.coerceAtLeast(StorageSettings.TARGET_MAX_WIDTH_PX)
+            )
+        } else {
+            val raw = renderImagePage(pageIndex, maxDimension = targetWidthPx) ?: return null
+            if (raw.width > targetWidthPx) {
+                val downscaled = ImageProcessingUtils.downscaleWidthIfLarger(raw, targetWidthPx)
+                if (downscaled !== raw && !raw.isRecycled) raw.recycle()
+                downscaled
+            } else {
+                raw
+            }
+        }
+    }
+
+    private fun renderPdfPage(
+        pageIndex: Int,
+        targetWidthPx: Int,
+        maxAllowedWidthPx: Int = StorageSettings.TARGET_MAX_WIDTH_PX
+    ): Bitmap? {
         return synchronized(pdfLock) {
             val renderer = pdfRenderer ?: return@synchronized null
             try {
                 val page = renderer.openPage(pageIndex)
-                val safeW = targetWidthPx.coerceAtMost(StorageSettings.TARGET_MAX_WIDTH_PX).coerceAtLeast(1)
+                val safeW = targetWidthPx.coerceAtMost(maxAllowedWidthPx).coerceAtLeast(1)
                 val ratio = safeW.toFloat() / page.width.coerceAtLeast(1).toFloat()
                 val targetHeight = (page.height * ratio).roundToInt().coerceAtLeast(1)
 

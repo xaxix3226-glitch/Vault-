@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -80,6 +81,9 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.Info
 import com.example.BuildConfig
+import com.example.data.ai.AiKeyStoreManager
+import com.example.data.ai.AiSettingsState
+import com.example.data.ai.GeminiModelOption
 import com.example.data.util.AppThemeMode
 import com.example.data.util.BackupPrefsState
 import com.example.data.util.BackupRestoreMode
@@ -90,10 +94,16 @@ import com.example.data.util.StorageManager
 import com.example.data.util.StorageSummary
 import com.example.data.util.TimerPreferences
 import com.example.data.util.TimerSettings
+import com.example.ui.components.AiImportSettingsCard
+import com.example.ui.components.AiKeyTestUiState
 import com.example.ui.components.BackupDialog
 import com.example.ui.components.rememberBackupRestoreController
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
+import com.example.ui.theme.LightTeal
 import com.example.ui.theme.TealContainer
 import com.example.ui.theme.WarmAmber
 import java.text.SimpleDateFormat
@@ -130,14 +140,41 @@ fun SettingsScreen(
     onToggleAutoBackup: (Boolean) -> Unit = {},
     onSelectBackupFolder: (Uri) -> Unit = {},
     onRunBackupToFolder: ((Result<Int>) -> Unit) -> Unit = {},
-    onMarkUninstallWarningShown: () -> Unit = {}
+    onMarkUninstallWarningShown: () -> Unit = {},
+    aiSettings: AiSettingsState = AiSettingsState(),
+    initialAiKeyText: String = "",
+    aiKeyTestState: AiKeyTestUiState = AiKeyTestUiState.Idle,
+    focusAiImport: Boolean = false,
+    onConsumeFocusAiImport: () -> Unit = {},
+    onSaveAiKey: (String) -> Unit = {},
+    onTestAiKey: (String) -> Unit = {},
+    onSelectAiModel: (GeminiModelOption) -> Unit = {},
+    onToggleAiWifiOnly: (Boolean) -> Unit = {},
+    onToggleAiCutAutomatically: (Boolean) -> Unit = {},
+    onRemoveAiKey: () -> Unit = {},
+    onDismissAiModelNotice: () -> Unit = {}
 ) {
-    BackHandler { onBack() }
+    var showAiImportScreen by remember { mutableStateOf(focusAiImport) }
+    BackHandler {
+        if (showAiImportScreen) {
+            showAiImportScreen = false
+        } else {
+            onBack()
+        }
+    }
 
     val context = LocalContext.current
+    val listState = rememberLazyListState()
 
     LaunchedEffect(Unit) {
         onRefreshStorage()
+    }
+
+    LaunchedEffect(focusAiImport) {
+        if (focusAiImport) {
+            showAiImportScreen = true
+            onConsumeFocusAiImport()
+        }
     }
 
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -181,6 +218,67 @@ fun SettingsScreen(
         }
     }
 
+    if (showAiImportScreen) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "AI import",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Settings",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = { showAiImportScreen = false },
+                            modifier = Modifier.testTag("settings_ai_import_back_button")
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Back,
+                                contentDescription = "Back to Settings"
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    )
+                )
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(16.dp)
+            ) {
+                AiImportSettingsCard(
+                    aiSettings = aiSettings,
+                    initialKeyText = initialAiKeyText,
+                    keyTestState = aiKeyTestState,
+                    onSaveKey = onSaveAiKey,
+                    onTestKey = onTestAiKey,
+                    onSelectModel = onSelectAiModel,
+                    onToggleWifiOnly = onToggleAiWifiOnly,
+                    onToggleCutAutomatically = onToggleAiCutAutomatically,
+                    onRemoveKey = onRemoveAiKey,
+                    onDismissModelSwitchedNotice = onDismissAiModelNotice
+                )
+            }
+        }
+        return
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -211,6 +309,7 @@ fun SettingsScreen(
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
@@ -887,6 +986,64 @@ fun SettingsScreen(
                 }
             }
 
+            // Settings > AI import (opens dedicated AI import settings view)
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { showAiImportScreen = true }
+                        .testTag("settings_ai_import_row"),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(LightTeal),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.AiSparkle,
+                                contentDescription = null,
+                                tint = DeepTeal
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "AI import",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (aiSettings.hasApiKey) {
+                                    "Gemini key saved (${aiSettings.maskedKeyHint})"
+                                } else {
+                                    "Gemini key, model, and import options"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (aiSettings.hasApiKey) DeepTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (aiSettings.hasApiKey) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                        Icon(
+                            imageVector = AppIcons.ChevronRight,
+                            contentDescription = "Open AI import settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             // Settings > About & Offline Guarantee
             item {
                 Card(
@@ -925,7 +1082,7 @@ fun SettingsScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • 100% offline",
+                                    text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • Offline study vault",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.SemiBold,
@@ -944,11 +1101,19 @@ fun SettingsScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Everything in StudyVault works 100% offline. No account, no internet, and no background uploads. All papers, memos, and notes stay in private app storage until you export or share them.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Everything in StudyVault works 100% offline except optional Import with AI when you choose to run it with your own Gemini key. All papers, memos, and notes stay in private app storage until you export or share them.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = AiKeyStoreManager.TERMS_PERMISSION_TEXT,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
 
                         OutlinedButton(

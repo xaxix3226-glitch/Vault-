@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.data.local.dao.AiImportDao
 import com.example.data.local.dao.NoteDao
 import com.example.data.local.dao.NoteDocumentDao
 import com.example.data.local.dao.NoteFolderDao
@@ -17,6 +18,10 @@ import com.example.data.local.dao.QuizResultDao
 import com.example.data.local.dao.StatsDao
 import com.example.data.local.dao.SubjectDao
 import com.example.data.local.dao.TopicDao
+import com.example.data.local.entity.AiCachedDocumentEntity
+import com.example.data.local.entity.AiImportJobEntity
+import com.example.data.local.entity.AiImportPaperEntity
+import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.local.entity.NoteAttachment
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
@@ -42,9 +47,13 @@ import com.example.ui.theme.SubjectColorPalette
         QuestionAttemptEntity::class,
         QuizResultEntity::class,
         PaperEntity::class,
-        PaperFolderEntity::class
+        PaperFolderEntity::class,
+        AiImportJobEntity::class,
+        AiImportPaperEntity::class,
+        AiImportResultEntity::class,
+        AiCachedDocumentEntity::class
     ],
-    version = 16,
+    version = 21,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -59,6 +68,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun statsDao(): StatsDao
     abstract fun paperDao(): PaperDao
     abstract fun paperFolderDao(): PaperFolderDao
+    abstract fun aiImportDao(): AiImportDao
 
     companion object {
         @Volatile
@@ -406,7 +416,177 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        const val DATABASE_VERSION = 16
+        val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_import_jobs` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `subjectId` INTEGER NOT NULL,
+                        `topicId` INTEGER NOT NULL,
+                        `promptText` TEXT NOT NULL,
+                        `modelId` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `statusMessage` TEXT DEFAULT NULL,
+                        `totalPapers` INTEGER NOT NULL,
+                        `completedPapers` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isCancelled` INTEGER NOT NULL,
+                        FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`topicId`) REFERENCES `topics`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_import_jobs_subjectId` ON `ai_import_jobs` (`subjectId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_import_jobs_topicId` ON `ai_import_jobs` (`topicId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_import_papers` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `jobId` INTEGER NOT NULL,
+                        `sortOrder` INTEGER NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `questionPathsJson` TEXT NOT NULL,
+                        `questionIsPdf` INTEGER NOT NULL,
+                        `questionPageCount` INTEGER NOT NULL,
+                        `memoPathsJson` TEXT DEFAULT NULL,
+                        `memoDisplayName` TEXT DEFAULT NULL,
+                        `memoIsPdf` INTEGER NOT NULL,
+                        `memoPageCount` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `errorMessage` TEXT DEFAULT NULL,
+                        `notes` TEXT DEFAULT NULL,
+                        `retryCount` INTEGER NOT NULL,
+                        FOREIGN KEY(`jobId`) REFERENCES `ai_import_jobs`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_import_papers_jobId` ON `ai_import_papers` (`jobId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_import_results` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `jobId` INTEGER NOT NULL,
+                        `paperItemId` INTEGER NOT NULL,
+                        `subjectId` INTEGER NOT NULL,
+                        `topicId` INTEGER NOT NULL,
+                        `paperName` TEXT NOT NULL,
+                        `questionLabel` TEXT NOT NULL,
+                        `topicGuess` TEXT NOT NULL,
+                        `qFromPage` INTEGER NOT NULL,
+                        `qToPage` INTEGER NOT NULL,
+                        `memoFromPage` INTEGER DEFAULT NULL,
+                        `memoToPage` INTEGER DEFAULT NULL,
+                        `confidence` TEXT NOT NULL,
+                        `reason` TEXT NOT NULL,
+                        `needsCheck` INTEGER NOT NULL,
+                        `checkMessage` TEXT DEFAULT NULL,
+                        `status` TEXT NOT NULL,
+                        `trimTop` REAL NOT NULL,
+                        `trimBottom` REAL NOT NULL,
+                        `memoTrimTop` REAL NOT NULL,
+                        `memoTrimBottom` REAL NOT NULL,
+                        `savedQuestionId` INTEGER DEFAULT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`jobId`) REFERENCES `ai_import_jobs`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`paperItemId`) REFERENCES `ai_import_papers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_import_results_jobId` ON `ai_import_results` (`jobId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_import_results_paperItemId` ON `ai_import_results` (`paperItemId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_import_results_subjectId` ON `ai_import_results` (`subjectId`)")
+            }
+        }
+
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qStartLine` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qStartYPercent` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qNextLine` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qEndYPercent` REAL NOT NULL DEFAULT 100.0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qStartYFraction` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qEndYFraction` REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoStartLine` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoStartYPercent` REAL DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoNextLine` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoEndYPercent` REAL DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoStartYFraction` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoEndYFraction` REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `hasPageError` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `isCutUncertain` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qCutPreviewPath` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoCutPreviewPath` TEXT DEFAULT NULL")
+                db.execSQL("UPDATE `ai_import_results` SET `hasPageError` = `needsCheck`")
+            }
+        }
+
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_cached_documents` (
+                        `contentHash` TEXT NOT NULL,
+                        `isPdf` INTEGER NOT NULL,
+                        `pageCount` INTEGER NOT NULL,
+                        `usedOcr` INTEGER NOT NULL,
+                        `pagesJson` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`contentHash`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qStartLineId` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `qNextLineId` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoStartLineId` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `memoNextLineId` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `isWholePages` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_import_jobs` ADD COLUMN `pauseRequested` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_import_jobs` ADD COLUMN `pausedUntilEpochMs` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_jobs` ADD COLUMN `deletedAt` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `foundCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `ai_import_jobs` SET `status` = 'PAUSED_DAILY' WHERE `status` = 'PAUSED_QUOTA'")
+            }
+        }
+
+        val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `numberingNotice` TEXT DEFAULT NULL")
+            }
+        }
+
+        val ALL_MIGRATIONS = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8,
+            MIGRATION_8_9,
+            MIGRATION_9_10,
+            MIGRATION_10_11,
+            MIGRATION_11_12,
+            MIGRATION_12_13,
+            MIGRATION_13_14,
+            MIGRATION_14_15,
+            MIGRATION_15_16,
+            MIGRATION_16_17,
+            MIGRATION_17_18,
+            MIGRATION_18_19,
+            MIGRATION_19_20,
+            MIGRATION_20_21
+        )
+
+        const val DATABASE_VERSION = 21
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -420,23 +600,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "study_vault.db"
                 )
-                    .addMigrations(
-                        MIGRATION_1_2,
-                        MIGRATION_2_3,
-                        MIGRATION_3_4,
-                        MIGRATION_4_5,
-                        MIGRATION_5_6,
-                        MIGRATION_6_7,
-                        MIGRATION_7_8,
-                        MIGRATION_8_9,
-                        MIGRATION_9_10,
-                        MIGRATION_10_11,
-                        MIGRATION_11_12,
-                        MIGRATION_12_13,
-                        MIGRATION_13_14,
-                        MIGRATION_14_15,
-                        MIGRATION_15_16
-                    )
+                    .addMigrations(*ALL_MIGRATIONS)
                     .build()
                 INSTANCE = instance
                 instance

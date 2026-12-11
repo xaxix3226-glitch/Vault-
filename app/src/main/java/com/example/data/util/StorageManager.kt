@@ -232,8 +232,9 @@ object StorageManager {
         val resolver = context.contentResolver
         uris.forEach { uri ->
             var size = 0L
-            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                val f = File(uri.path!!)
+            val localPath = uri.path
+            if (uri.scheme == "file" && !localPath.isNullOrBlank()) {
+                val f = File(localPath)
                 if (f.exists() && f.isFile) size = f.length()
             }
             if (size <= 0L) {

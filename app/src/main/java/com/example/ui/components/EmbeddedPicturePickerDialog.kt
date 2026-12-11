@@ -166,8 +166,8 @@ fun EmbeddedPicturePickerDialog(
         )
     }
 
-    if (copiedFileName != null) {
-        val readyName = copiedFileName!!
+    val readyName = copiedFileName
+    if (readyName != null) {
         AlertDialog(
             onDismissRequest = onDismiss,
             icon = { Icon(AppIcons.AddPhoto, contentDescription = null, tint = DeepTeal) },

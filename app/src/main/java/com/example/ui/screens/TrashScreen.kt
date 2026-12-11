@@ -79,6 +79,7 @@ fun TrashScreen(
     onRestoreNote: (Long) -> Unit,
     onRestoreDocument: (Long) -> Unit,
     onRestoreFolder: (Long) -> Unit,
+    onRestoreAiJob: (Long) -> Unit = {},
     onDeleteSubjectForever: (Long) -> Unit,
     onDeleteTopicForever: (Long) -> Unit,
     onDeleteQuestionForever: (Long) -> Unit,
@@ -87,6 +88,7 @@ fun TrashScreen(
     onDeleteNoteForever: (Long) -> Unit,
     onDeleteDocumentForever: (Long) -> Unit,
     onDeleteFolderForever: (Long) -> Unit,
+    onDeleteAiJobForever: (Long) -> Unit = {},
     onEmptyTrash: () -> Unit
 ) {
     BackHandler { onBack() }
@@ -232,6 +234,7 @@ fun TrashScreen(
                                     is TrashEntry.NoteEntry -> onRestoreNote(entry.note.id)
                                     is TrashEntry.DocumentEntry -> onRestoreDocument(entry.document.id)
                                     is TrashEntry.FolderEntry -> onRestoreFolder(entry.folder.id)
+                                    is TrashEntry.AiJobEntry -> onRestoreAiJob(entry.job.id)
                                 }
                             },
                             onDeleteForever = { pendingDeleteForever = entry }
@@ -267,6 +270,7 @@ fun TrashScreen(
                             is TrashEntry.NoteEntry -> onDeleteNoteForever(entry.note.id)
                             is TrashEntry.DocumentEntry -> onDeleteDocumentForever(entry.document.id)
                             is TrashEntry.FolderEntry -> onDeleteFolderForever(entry.folder.id)
+                            is TrashEntry.AiJobEntry -> onDeleteAiJobForever(entry.job.id)
                         }
                         pendingDeleteForever = null
                     },
@@ -444,6 +448,7 @@ private fun TrashThumbnailOrIcon(entry: TrashEntry) {
             is TrashEntry.NoteEntry -> Triple(AppIcons.Document, WarmAmber.copy(alpha = 0.16f), WarmAmber)
             is TrashEntry.DocumentEntry -> Triple(AppIcons.Pdf, DangerRed.copy(alpha = 0.12f), DangerRed)
             is TrashEntry.FolderEntry -> Triple(AppIcons.Folder, WarmAmber.copy(alpha = 0.16f), WarmAmber)
+            is TrashEntry.AiJobEntry -> Triple(AppIcons.AiSparkle, TealContainer, DeepTeal)
         }
         Box(
             modifier = Modifier
@@ -466,6 +471,7 @@ private fun describeEntryTitle(entry: TrashEntry): String = when (entry) {
     is TrashEntry.NoteEntry -> entry.note.title.ifBlank { "Untitled Note" }
     is TrashEntry.DocumentEntry -> entry.document.displayName
     is TrashEntry.FolderEntry -> "Folder: ${entry.folder.name}"
+    is TrashEntry.AiJobEntry -> "AI job: ${entry.job.promptText}"
 }
 
 private fun describeEntrySubtitle(entry: TrashEntry): String = when (entry) {
@@ -485,4 +491,5 @@ private fun describeEntrySubtitle(entry: TrashEntry): String = when (entry) {
     is TrashEntry.NoteEntry -> "Written note"
     is TrashEntry.DocumentEntry -> "${entry.document.pageCount} p · ${StorageManager.formatBytes(entry.document.sizeBytes)}"
     is TrashEntry.FolderEntry -> "Notes folder"
+    is TrashEntry.AiJobEntry -> "In ${entry.topicName} · ${entry.paperCount} ${if (entry.paperCount == 1) "paper" else "papers"}"
 }

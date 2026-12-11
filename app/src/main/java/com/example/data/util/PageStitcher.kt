@@ -89,9 +89,13 @@ object PageStitcher {
 
         val renderedPagesCache = mutableMapOf<Int, Bitmap>()
         val processedSlices = mutableListOf<Bitmap>()
+        val lastFragmentIdxByPage = HashMap<Int, Int>()
+        validFragments.forEachIndexed { idx, frag ->
+            lastFragmentIdxByPage[frag.pageIndex] = idx
+        }
 
         return try {
-            for (fragment in validFragments) {
+            for ((fragIdx, fragment) in validFragments.withIndex()) {
                 val basePage = renderedPagesCache[fragment.pageIndex] ?: run {
                     val bmp = renderer.renderPageForStitching(fragment.pageIndex)
                     if (bmp != null) {
@@ -99,6 +103,8 @@ object PageStitcher {
                     }
                     bmp
                 } ?: continue
+
+                val isLastUseOfPage = lastFragmentIdxByPage[fragment.pageIndex] == fragIdx
 
                 val croppedSlice = if (fragment.isFullPage) {
                     basePage
@@ -129,10 +135,21 @@ object PageStitcher {
                     }
                     down
                 } else if (trimmed === basePage) {
-                    // Make a distinct reference so renderedPagesCache can be safely recycled independently
-                    trimmed.copy(Bitmap.Config.ARGB_8888, false) ?: trimmed
+                    if (isLastUseOfPage) {
+                        renderedPagesCache.remove(fragment.pageIndex)
+                        trimmed
+                    } else {
+                        trimmed.copy(Bitmap.Config.ARGB_8888, false) ?: trimmed
+                    }
                 } else {
                     trimmed
+                }
+
+                if (isLastUseOfPage) {
+                    val cached = renderedPagesCache.remove(fragment.pageIndex)
+                    if (cached != null && cached !== finalSlice && !cached.isRecycled) {
+                        cached.recycle()
+                    }
                 }
 
                 processedSlices.add(finalSlice)
@@ -207,9 +224,9 @@ object PageStitcher {
             }
 
             var fullHeight = calcFullHeight(targetWidth)
-            val safeTop = topTrimFraction.coerceIn(0f, 0.9f)
-            val safeBottom = bottomTrimFraction.coerceIn(safeTop + 0.05f, 1f)
-            val trimmedFrac = (safeBottom - safeTop).coerceIn(0.05f, 1f)
+            val safeTop = topTrimFraction.coerceIn(0f, 0.985f)
+            val safeBottom = bottomTrimFraction.coerceIn((safeTop + 0.01f).coerceAtMost(1f), 1f)
+            val trimmedFrac = (safeBottom - safeTop).coerceIn(0.01f, 1f)
 
             var estHeight = (fullHeight * trimmedFrac).roundToInt().coerceAtLeast(1)
             if (estHeight > maxHeightPx) {
@@ -402,7 +419,8 @@ object PageStitcher {
         bottomTrimFraction: Float = 1f,
         quality: Int = CompressionQuality.BALANCED.webpQuality,
         deduplicateExisting: Boolean = true,
-        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        autoTrimMargins: Boolean = true
     ): StitchOutcome {
         if (fragments.isEmpty()) {
             return StitchOutcome(errorReason = "No pages or cropped boxes were selected.")
@@ -416,7 +434,8 @@ object PageStitcher {
             fragments = fragments,
             topTrimFraction = topTrimFraction,
             bottomTrimFraction = bottomTrimFraction,
-            maxWidthPx = maxWidthPx
+            maxWidthPx = maxWidthPx,
+            autoTrimMargins = autoTrimMargins
         ) ?: return StitchOutcome(
             errorReason = "Could not render selected page(s) from ${renderer.documentTitle}."
         )

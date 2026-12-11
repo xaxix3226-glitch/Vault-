@@ -7,6 +7,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import com.example.data.ai.AiImportRepository
 import com.example.data.local.AppDatabase
 import com.example.data.repository.StudyVaultRepository
 import com.example.data.util.DeviceCapabilityUtils
@@ -208,14 +209,22 @@ object DataModule {
     fun provideRepository(context: Context): StudyVaultRepository =
         StudyVaultRepository(provideDatabase(context))
 
+    fun provideAiImportRepository(context: Context): AiImportRepository =
+        AiImportRepository(
+            context = context.applicationContext,
+            database = provideDatabase(context.applicationContext),
+            vaultRepository = provideRepository(context.applicationContext)
+        )
+
     fun provideDocumentRenderer(context: Context): DocumentRenderer = DocumentRenderer(context)
 
     fun openPdfReaderSession(file: File, lowRamMode: Boolean = false): PdfDocumentSession =
         PdfDocumentSession(file, lowRamMode = lowRamMode)
 
     fun openPdfReaderSession(context: Context, uri: Uri): PdfDocumentSession {
-        val localFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-            File(uri.path!!)
+        val filePath = uri.path
+        val localFile = if (uri.scheme == "file" && !filePath.isNullOrBlank()) {
+            File(filePath)
         } else {
             ImportCacheManager.copyUriToCache(context, uri, isPdfHint = true)
         }

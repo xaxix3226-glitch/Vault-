@@ -43,13 +43,25 @@ sealed interface StudyVaultScreen {
         val initialDocUris: List<String>? = null,
         val replaceQuestionId: Long? = null,
         val isReplacingAnswer: Boolean = false,
-        val resumeSessionId: String? = null
+        val resumeSessionId: String? = null,
+        val aiReviewResultId: Long? = null
     ) : StudyVaultScreen
     data class TextQuestionEditor(
         val subjectId: Long,
         val topicId: Long? = null,
         val editQuestionId: Long? = null,
         val addAnswerOnlyQuestionId: Long? = null
+    ) : StudyVaultScreen
+    data class AiImportSetup(
+        val subjectId: Long,
+        val targetTopicId: Long? = null
+    ) : StudyVaultScreen
+    data class AiJobs(
+        val subjectId: Long
+    ) : StudyVaultScreen
+    data class AiImportInbox(
+        val subjectId: Long,
+        val jobId: Long? = null
     ) : StudyVaultScreen
 
     fun toJson(): JSONObject {
@@ -134,6 +146,7 @@ sealed interface StudyVaultScreen {
                     if (replaceQuestionId != null) put("replaceQuestionId", replaceQuestionId)
                     put("isReplacingAnswer", isReplacingAnswer)
                     if (resumeSessionId != null) put("resumeSessionId", resumeSessionId)
+                    if (aiReviewResultId != null) put("aiReviewResultId", aiReviewResultId)
                 }
                 is TextQuestionEditor -> {
                     put("type", "TextQuestionEditor")
@@ -141,6 +154,20 @@ sealed interface StudyVaultScreen {
                     if (topicId != null) put("topicId", topicId)
                     if (editQuestionId != null) put("editQuestionId", editQuestionId)
                     if (addAnswerOnlyQuestionId != null) put("addAnswerOnlyQuestionId", addAnswerOnlyQuestionId)
+                }
+                is AiImportSetup -> {
+                    put("type", "AiImportSetup")
+                    put("subjectId", subjectId)
+                    if (targetTopicId != null) put("targetTopicId", targetTopicId)
+                }
+                is AiJobs -> {
+                    put("type", "AiJobs")
+                    put("subjectId", subjectId)
+                }
+                is AiImportInbox -> {
+                    put("type", "AiImportInbox")
+                    put("subjectId", subjectId)
+                    if (jobId != null) put("jobId", jobId)
                 }
             }
         }
@@ -237,7 +264,8 @@ sealed interface StudyVaultScreen {
                         initialDocUris = uris,
                         replaceQuestionId = if (obj.has("replaceQuestionId")) obj.getLong("replaceQuestionId") else null,
                         isReplacingAnswer = obj.optBoolean("isReplacingAnswer", false),
-                        resumeSessionId = if (obj.has("resumeSessionId")) obj.getString("resumeSessionId") else null
+                        resumeSessionId = if (obj.has("resumeSessionId")) obj.getString("resumeSessionId") else null,
+                        aiReviewResultId = if (obj.has("aiReviewResultId")) obj.getLong("aiReviewResultId") else null
                     )
                 }
                 "TextQuestionEditor" -> TextQuestionEditor(
@@ -245,6 +273,17 @@ sealed interface StudyVaultScreen {
                     topicId = if (obj.has("topicId")) obj.getLong("topicId") else null,
                     editQuestionId = if (obj.has("editQuestionId")) obj.getLong("editQuestionId") else null,
                     addAnswerOnlyQuestionId = if (obj.has("addAnswerOnlyQuestionId")) obj.getLong("addAnswerOnlyQuestionId") else null
+                )
+                "AiImportSetup" -> AiImportSetup(
+                    subjectId = obj.getLong("subjectId"),
+                    targetTopicId = if (obj.has("targetTopicId")) obj.getLong("targetTopicId") else null
+                )
+                "AiJobs" -> AiJobs(
+                    subjectId = obj.getLong("subjectId")
+                )
+                "AiImportInbox" -> AiImportInbox(
+                    subjectId = obj.getLong("subjectId"),
+                    jobId = if (obj.has("jobId")) obj.getLong("jobId") else null
                 )
                 else -> null
             }

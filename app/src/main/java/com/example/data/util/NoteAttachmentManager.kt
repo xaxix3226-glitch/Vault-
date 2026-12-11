@@ -254,8 +254,10 @@ object NoteAttachmentManager {
             }
         } catch (_: Exception) {
         }
-        if (displayName == "Document.pdf" && !sourceUri.lastPathSegment.isNullOrBlank()) {
-            displayName = sourceUri.lastPathSegment!!.substringAfterLast("/")
+        if (displayName == "Document.pdf") {
+            sourceUri.lastPathSegment?.takeIf { it.isNotBlank() }?.let { segment ->
+                displayName = segment.substringAfterLast("/")
+            }
         }
         return if (displayName.endsWith(".pdf", ignoreCase = true)) {
             displayName
@@ -549,8 +551,9 @@ object NoteAttachmentManager {
                 }
             } catch (t: Throwable) {
                 runCatching {
-                    if (destinationUri.scheme == "file" && !destinationUri.path.isNullOrBlank()) {
-                        File(destinationUri.path!!).delete()
+                    val destPath = destinationUri.path
+                    if (destinationUri.scheme == "file" && !destPath.isNullOrBlank()) {
+                        File(destPath).delete()
                     } else {
                         android.provider.DocumentsContract.deleteDocument(context.contentResolver, destinationUri)
                     }

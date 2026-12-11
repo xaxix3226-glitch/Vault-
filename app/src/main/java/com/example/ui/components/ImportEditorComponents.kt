@@ -356,7 +356,9 @@ fun ExtractionTrayBar(
     onRemoveQuestionFragment: (String) -> Unit,
     onRemoveAnswerFragment: (String) -> Unit,
     onReviewAndSave: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    reviewButtonLabel: String = "Review",
+    reviewButtonTag: String = "step1_next_button"
 ) {
     val canProceed = when {
         isReplaceAnswerOnly -> answerFragments.isNotEmpty()
@@ -450,11 +452,11 @@ fun ExtractionTrayBar(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .height(48.dp)
-                        .testTag("step1_next_button")
+                        .testTag(reviewButtonTag)
                 ) {
                     Icon(Icons.Default.Crop, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Review", fontWeight = FontWeight.Bold)
+                    Text(reviewButtonLabel, fontWeight = FontWeight.Bold)
                     Spacer(modifier = Modifier.width(4.dp))
                     Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
                 }

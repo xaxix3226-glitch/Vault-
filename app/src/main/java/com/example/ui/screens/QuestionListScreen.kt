@@ -12,9 +12,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -463,9 +463,10 @@ fun QuestionListScreen(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.surface)
+                        .background(MaterialTheme.colorScheme.background)
                         .testTag("questions_scroll_list"),
-                    contentPadding = PaddingValues(0.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     itemsIndexed(
                         items = questions,
@@ -488,7 +489,7 @@ fun QuestionListScreen(
                             isSelected = isSelected,
                             isDone = isDone,
                             isAnswerExpanded = isAnswerExpanded,
-                            showBottomDivider = index < questions.lastIndex,
+                            showBottomDivider = false,
                             onToggleSelect = toggleSelect,
                             onToggleDone = { toggleDone(question.id) },
                             onToggleExpandAnswer = {
@@ -530,19 +531,20 @@ fun QuestionListScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
-                                .height(24.dp)
+                                .height(12.dp)
                         )
                     }
                 }
             }
 
-            // Tap-top reveal zone when the floating back button is hidden while scrolling down
+            // Tap top-start corner reveal zone when the floating back button is hidden while scrolling down
             if (!showFloatingBackButton && !isMultiSelectMode) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(80.dp)
+                        .align(Alignment.TopStart)
+                        .statusBarsPadding()
+                        .padding(12.dp)
+                        .size(56.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -863,19 +865,24 @@ private fun PastPaperFeedItem(
         label = "practiceRowBackground"
     )
 
-    Column(
+    val cardShape = RoundedCornerShape(18.dp)
+    Surface(
+        shape = cardShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else 1.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
         modifier = Modifier
             .fillMaxWidth()
-            .then(
-                if (isSelected) {
-                    Modifier.border(2.dp, MaterialTheme.colorScheme.primary)
-                } else {
-                    Modifier
-                }
-            )
-            .background(MaterialTheme.colorScheme.surface)
+            .clip(cardShape)
             .testTag("question_item_${question.id}")
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+        ) {
         if (isMultiSelectMode) {
             Row(
                 modifier = Modifier
@@ -1302,6 +1309,7 @@ private fun PastPaperFeedItem(
                 thickness = 1.dp,
                 color = MaterialTheme.colorScheme.outlineVariant
             )
+        }
         }
     }
 }

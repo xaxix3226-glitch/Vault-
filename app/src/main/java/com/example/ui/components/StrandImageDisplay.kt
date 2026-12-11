@@ -237,6 +237,7 @@ fun StrandImageDisplay(
     contentDescription: String,
     modifier: Modifier = Modifier,
     keepPreviousWhileLoading: Boolean = false,
+    onReadyStateChanged: (Boolean) -> Unit = {},
     onClick: (() -> Unit)? = null,
     onDoubleClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null
@@ -252,6 +253,10 @@ fun StrandImageDisplay(
     var retryAttempt by remember(fileKey) { mutableIntStateOf(0) }
     var decodeState by remember { mutableStateOf<StrandDecodeResult?>(null) }
     var loadedKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(decodeState) {
+        onReadyStateChanged(decodeState is StrandDecodeResult.Success)
+    }
 
     LaunchedEffect(fileKey, keepPreviousWhileLoading, retryAttempt, memoryProfile.lowRamMode) {
         if (!keepPreviousWhileLoading && (loadedKey != fileKey || retryAttempt > 0)) {

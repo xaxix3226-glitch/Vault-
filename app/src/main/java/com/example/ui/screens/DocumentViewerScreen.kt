@@ -106,6 +106,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.DataModule
+import com.example.data.local.entity.AiImportPaperEntity
+import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
@@ -136,6 +138,8 @@ import com.example.ui.components.VerticalTrimPreview
 import com.example.ui.components.openAppPermissionSettings
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
+import com.example.ui.theme.LightAmber
+import com.example.ui.theme.OnAmberText
 import com.example.ui.theme.TealContainer
 import com.example.ui.theme.WarmAmber
 import kotlinx.coroutines.Dispatchers
@@ -176,6 +180,11 @@ private val stringListSaver = listSaver<List<String>, String>(
     restore = { it }
 )
 
+data class AiReviewInitData(
+    val result: AiImportResultEntity,
+    val paper: AiImportPaperEntity
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DocumentViewerScreen(
@@ -192,6 +201,8 @@ fun DocumentViewerScreen(
     targetQuestionLabel: String? = null,
     allSubjects: List<SubjectEntity> = emptyList(),
     getTopicsForSubject: ((Long) -> Flow<List<TopicEntity>>)? = null,
+    aiReviewData: AiReviewInitData? = null,
+    onAiReviewAccepted: suspend (resultId: Long, savedQuestionId: Long) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onSaveQuestion: suspend (subjectId: Long, topicId: Long, qCropPath: String, aCropPath: String?, label: String?, marks: Int?, paperYear: Int?, paperType: String?) -> Result<Long>,
     onReplaceCrop: suspend (questionId: Long, cropPath: String, isAnswer: Boolean) -> Result<Unit>,
@@ -208,6 +219,8 @@ fun DocumentViewerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val isAiReviewMode = aiReviewData != null
+
     val sessionId = rememberSaveable(initialSession?.sessionId) {
         initialSession?.sessionId ?: UUID.randomUUID().toString()
     }
@@ -216,7 +229,7 @@ fun DocumentViewerScreen(
     val replaceOnlyAnswer = replaceQuestionId != null && isReplacingAnswer
     val replaceOnlyQuestion = replaceQuestionId != null && !isReplacingAnswer
     val hasIncomingShare = initialDocUri != null || !initialDocUris.isNullOrEmpty()
-    val needsDestinationStep = replaceQuestionId == null && !hasIncomingShare
+    val needsDestinationStep = !isAiReviewMode && replaceQuestionId == null && !hasIncomingShare
 
     // Subject is strictly locked to subjectId throughout import
     val currentSubject = remember(subject, allSubjects, subjectId) {
@@ -237,6 +250,7 @@ fun DocumentViewerScreen(
     var currentTopicId by rememberSaveable {
         mutableLongStateOf(
             when {
+                aiReviewData != null -> aiReviewData.result.topicId
                 initialSession != null && initialSession.topicId > 0L -> initialSession.topicId
                 targetTopicId != null -> targetTopicId
                 !needsDestinationStep -> topics.firstOrNull()?.id ?: 0L
@@ -246,17 +260,18 @@ fun DocumentViewerScreen(
     }
     var hasSelectedTopic by rememberSaveable {
         mutableStateOf(
-            (initialSession != null && initialSession.topicId > 0L) ||
+            aiReviewData != null ||
+                (initialSession != null && initialSession.topicId > 0L) ||
                 targetTopicId != null ||
                 (!needsDestinationStep && currentTopicId > 0L)
         )
     }
     var hasConfirmedDestination by rememberSaveable {
-        mutableStateOf(initialSession?.hasConfirmedDestination ?: !needsDestinationStep)
+        mutableStateOf(aiReviewData != null || (initialSession?.hasConfirmedDestination ?: !needsDestinationStep))
     }
     var showDestinationDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(activeTopics, targetTopicId, needsDestinationStep) {
+    LaunchedEffect(activeTopics, targetTopicId, needsDestinationStep, isAiReviewMode) {
         if (activeTopics.isEmpty()) return@LaunchedEffect
         val validCurrent = activeTopics.any { it.id == currentTopicId }
         if (!validCurrent) {
@@ -278,7 +293,7 @@ fun DocumentViewerScreen(
     val currentTopicName = currentTopic?.name ?: "Topic"
     val currentTopicColor = currentTopic?.let { Color(it.color) } ?: DeepTeal
 
-    // Active Editor State: PAPER / MEMO tab + optional REVIEW_AND_SAVE view
+    // Active Editor State: PAPER / MEMO tab + optional TRIM step (AI review) + REVIEW_AND_SAVE view
     var activeTabName by rememberSaveable {
         mutableStateOf(
             when {
@@ -291,31 +306,66 @@ fun DocumentViewerScreen(
     val activeTab = remember(activeTabName) {
         runCatching { EditorDocTab.valueOf(activeTabName) }.getOrDefault(EditorDocTab.PAPER)
     }
+    var inTrimStep by rememberSaveable { mutableStateOf(false) }
+    var trimTabName by rememberSaveable { mutableStateOf(EditorDocTab.PAPER.name) }
+    val activeTrimTab = remember(trimTabName) {
+        runCatching { EditorDocTab.valueOf(trimTabName) }.getOrDefault(EditorDocTab.PAPER)
+    }
     var inReviewStep by rememberSaveable { mutableStateOf(initialSession?.inReviewStep ?: false) }
 
     // Cached Document Paths (survives rotation, process death & Android cache clears)
     var paperCachedPaths by rememberSaveable(stateSaver = stringListSaver) {
-        mutableStateOf(initialSession?.paperPaths ?: emptyList())
+        mutableStateOf(aiReviewData?.paper?.getQuestionPaths() ?: initialSession?.paperPaths ?: emptyList())
     }
-    var paperIsPdf by rememberSaveable { mutableStateOf(initialSession?.paperIsPdf ?: false) }
+    var paperIsPdf by rememberSaveable {
+        mutableStateOf(aiReviewData?.paper?.questionIsPdf ?: initialSession?.paperIsPdf ?: false)
+    }
     var memoCachedPaths by rememberSaveable(stateSaver = stringListSaver) {
-        mutableStateOf(initialSession?.memoPaths ?: emptyList())
+        mutableStateOf(aiReviewData?.paper?.getMemoPaths() ?: initialSession?.memoPaths ?: emptyList())
     }
-    var memoIsPdf by rememberSaveable { mutableStateOf(initialSession?.memoIsPdf ?: false) }
+    var memoIsPdf by rememberSaveable {
+        mutableStateOf(aiReviewData?.paper?.memoIsPdf ?: initialSession?.memoIsPdf ?: false)
+    }
 
     // Queued crop fragments for current question + answer
     var questionFragments by rememberSaveable(stateSaver = fragmentListSaver) {
-        mutableStateOf(initialSession?.questionFragments ?: emptyList())
+        mutableStateOf(
+            if (aiReviewData != null) {
+                val maxQ = aiReviewData.paper.questionPageCount
+                val fromQ = aiReviewData.result.qFromPage.coerceAtLeast(1)
+                val toQ = aiReviewData.result.qToPage.coerceAtLeast(fromQ)
+                if (maxQ > 0) {
+                    (fromQ..toQ).filter { it in 1..maxQ }.map { CropFragment(pageIndex = it - 1) }
+                } else {
+                    emptyList()
+                }
+            } else {
+                initialSession?.questionFragments ?: emptyList()
+            }
+        )
     }
     var answerFragments by rememberSaveable(stateSaver = fragmentListSaver) {
-        mutableStateOf(initialSession?.answerFragments ?: emptyList())
+        mutableStateOf(
+            if (aiReviewData != null && aiReviewData.result.memoFromPage != null && aiReviewData.result.memoToPage != null) {
+                val maxM = aiReviewData.paper.memoPageCount
+                val fromM = aiReviewData.result.memoFromPage.coerceAtLeast(1)
+                val toM = aiReviewData.result.memoToPage.coerceAtLeast(fromM)
+                if (maxM > 0) {
+                    (fromM..toM).filter { it in 1..maxM }.map { CropFragment(pageIndex = it - 1) }
+                } else {
+                    emptyList()
+                }
+            } else {
+                initialSession?.answerFragments ?: emptyList()
+            }
+        )
     }
 
-    // Fine top/bottom vertical trim fractions in Review
-    var qTrimTop by rememberSaveable { mutableFloatStateOf(initialSession?.qTrimTop ?: 0f) }
-    var qTrimBottom by rememberSaveable { mutableFloatStateOf(initialSession?.qTrimBottom ?: 1f) }
-    var aTrimTop by rememberSaveable { mutableFloatStateOf(initialSession?.aTrimTop ?: 0f) }
-    var aTrimBottom by rememberSaveable { mutableFloatStateOf(initialSession?.aTrimBottom ?: 1f) }
+    // Fine top/bottom vertical trim fractions in Trim / Review
+    var qTrimTop by rememberSaveable { mutableFloatStateOf(aiReviewData?.result?.trimTop ?: initialSession?.qTrimTop ?: 0f) }
+    var qTrimBottom by rememberSaveable { mutableFloatStateOf(aiReviewData?.result?.trimBottom ?: initialSession?.qTrimBottom ?: 1f) }
+    var aTrimTop by rememberSaveable { mutableFloatStateOf(aiReviewData?.result?.memoTrimTop ?: initialSession?.aTrimTop ?: 0f) }
+    var aTrimBottom by rememberSaveable { mutableFloatStateOf(aiReviewData?.result?.memoTrimBottom ?: initialSession?.aTrimBottom ?: 1f) }
 
     // Session Multi-Question Loop State (per-topic label continuation)
     var lastSavedLabelByTopic by remember { mutableStateOf<Map<Long, String>>(emptyMap()) }
@@ -376,7 +426,8 @@ fun DocumentViewerScreen(
     var sourceSelectorIsForMemo by rememberSaveable { mutableStateOf(replaceOnlyAnswer) }
     var showSourceSelector by rememberSaveable {
         mutableStateOf(
-            hasConfirmedDestination &&
+            !isAiReviewMode &&
+                hasConfirmedDestination &&
                 initialDocUri == null &&
                 (initialDocUris == null || initialDocUris.isEmpty()) &&
                 paperCachedPaths.isEmpty() &&
@@ -392,6 +443,7 @@ fun DocumentViewerScreen(
 
     // Auto-save import session state whenever documents or edits are in progress
     LaunchedEffect(
+        isAiReviewMode,
         sessionCompletedOrDiscarded,
         currentTopicId,
         hasConfirmedDestination,
@@ -413,7 +465,7 @@ fun DocumentViewerScreen(
         inReviewStep,
         savedSessionCount
     ) {
-        if (sessionCompletedOrDiscarded) return@LaunchedEffect
+        if (isAiReviewMode || sessionCompletedOrDiscarded) return@LaunchedEffect
         if (paperCachedPaths.isEmpty() && memoCachedPaths.isEmpty()) return@LaunchedEffect
         val snapshot = SavedImportSession(
             sessionId = sessionId,
@@ -619,18 +671,20 @@ fun DocumentViewerScreen(
         }
     }
 
-    // Prepare Review stitched previews whenever entering REVIEW step:
-    // Pass 1 builds fast low-res preview (420px) immediately enabling Save;
+    // Prepare stitched previews whenever entering TRIM or REVIEW step:
+    // Pass 1 builds fast low-res preview (420px) immediately;
     // Pass 2 upgrades seamlessly in the background to full sharp resolution without flashing a spinner.
     LaunchedEffect(
+        isAiReviewMode,
+        inTrimStep,
         inReviewStep,
         questionFragments,
         answerFragments,
         paperDocVersion,
         memoDocVersion
     ) {
-        if (inReviewStep) {
-            if (labelInput.isBlank() && replaceQuestionId == null) {
+        if (inTrimStep || inReviewStep) {
+            if (inReviewStep && labelInput.isBlank() && replaceQuestionId == null && !isAiReviewMode) {
                 labelInput = suggestLabelForTopic(currentTopicId)
             }
 
@@ -641,6 +695,7 @@ fun DocumentViewerScreen(
             saveErrorMessage = null
             val cacheDir = ImportCacheManager.getCacheDir(context)
             val answerRenderer = if (hasSeparateMemo) memoRenderer else paperRenderer
+            val useAutoTrim = !isAiReviewMode
 
             // Pass 1: Fast low-resolution preview
             val (fastQOut, fastAOut) = withContext(Dispatchers.IO) {
@@ -654,7 +709,8 @@ fun DocumentViewerScreen(
                         bottomTrimFraction = 1f,
                         quality = 65,
                         deduplicateExisting = false,
-                        maxWidthPx = 420
+                        maxWidthPx = 420,
+                        autoTrimMargins = useAutoTrim
                     )
                 } else null
 
@@ -668,7 +724,8 @@ fun DocumentViewerScreen(
                         bottomTrimFraction = 1f,
                         quality = 65,
                         deduplicateExisting = false,
-                        maxWidthPx = 420
+                        maxWidthPx = 420,
+                        autoTrimMargins = useAutoTrim
                     )
                 } else null
 
@@ -697,7 +754,8 @@ fun DocumentViewerScreen(
                             bottomTrimFraction = 1f,
                             quality = 82,
                             deduplicateExisting = false,
-                            maxWidthPx = StorageSettings.TARGET_MAX_WIDTH_PX
+                            maxWidthPx = StorageSettings.TARGET_MAX_WIDTH_PX,
+                            autoTrimMargins = useAutoTrim
                         )
                     } else null
 
@@ -711,7 +769,8 @@ fun DocumentViewerScreen(
                             bottomTrimFraction = 1f,
                             quality = 82,
                             deduplicateExisting = false,
-                            maxWidthPx = StorageSettings.TARGET_MAX_WIDTH_PX
+                            maxWidthPx = StorageSettings.TARGET_MAX_WIDTH_PX,
+                            autoTrimMargins = useAutoTrim
                         )
                     } else null
 
@@ -753,7 +812,7 @@ fun DocumentViewerScreen(
     suspend fun finalizeSave(
         qPath: String,
         aPath: String?,
-        savedLabel: String,
+        savedLabel: String?,
         savedMarks: Int?,
         savedPaperYear: Int?,
         savedPaperType: String?
@@ -775,18 +834,39 @@ fun DocumentViewerScreen(
             return
         }
 
-        onSaveDestination(subjectId, currentTopicId)
-        lastSavedLabelByTopic = lastSavedLabelByTopic + (currentTopicId to savedLabel)
-        if (savedMarks != null) {
-            lastSuggestedMarks = savedMarks
-            TimerSettings.setLastSuggestedMarks(context, savedMarks)
+        val savedQuestionId = dbResult.getOrNull() ?: 0L
+        if (aiReviewData != null && savedQuestionId > 0L) {
+            onAiReviewAccepted(aiReviewData.result.id, savedQuestionId)
+            withContext(Dispatchers.Main) {
+                onSaveDestination(subjectId, currentTopicId)
+                isSavingPages = false
+                sessionCompletedOrDiscarded = true
+                runCatching {
+                    Toast.makeText(context, "Accepted and saved to $currentTopicName", Toast.LENGTH_SHORT).show()
+                }
+                onBack()
+            }
+            return
         }
-        savedSessionCount += 1
-        savedSessionNotice = "Saved $savedLabel to $currentTopicName"
-        Toast.makeText(context, "Saved $savedLabel to $currentTopicName", Toast.LENGTH_SHORT).show()
 
-        // Reset only current crop fragments — keep Paper, Memo & Year/Paper tags loaded for Q2..Q5!
-        resetCurrentQuestionDraft()
+        withContext(Dispatchers.Main) {
+            onSaveDestination(subjectId, currentTopicId)
+            if (!savedLabel.isNullOrBlank()) {
+                lastSavedLabelByTopic = lastSavedLabelByTopic + (currentTopicId to savedLabel)
+            }
+            if (savedMarks != null) {
+                lastSuggestedMarks = savedMarks
+                TimerSettings.setLastSuggestedMarks(context, savedMarks)
+            }
+            savedSessionCount += 1
+            savedSessionNotice = "Saved ${savedLabel ?: "Question"} to $currentTopicName"
+            runCatching {
+                Toast.makeText(context, "Saved ${savedLabel ?: "Question"} to $currentTopicName", Toast.LENGTH_SHORT).show()
+            }
+
+            // Reset only current crop fragments — keep Paper, Memo & Year/Paper tags loaded for Q2..Q5!
+            resetCurrentQuestionDraft()
+        }
     }
 
     fun saveStitchedQuestion() {
@@ -842,9 +922,13 @@ fun DocumentViewerScreen(
                             withContext(Dispatchers.IO) {
                                 ImportSessionManager.discardSession(context, sessionId)
                             }
-                            onSessionFinishedOrDiscarded()
-                            Toast.makeText(context, "Pages successfully replaced!", Toast.LENGTH_SHORT).show()
-                            onBack()
+                            withContext(Dispatchers.Main) {
+                                onSessionFinishedOrDiscarded()
+                                runCatching {
+                                    Toast.makeText(context, "Pages successfully replaced!", Toast.LENGTH_SHORT).show()
+                                }
+                                onBack()
+                            }
                         } else {
                             saveErrorMessage = dbResult.exceptionOrNull()?.localizedMessage
                                 ?: "Failed to update database record. Your cropped image file was preserved."
@@ -867,7 +951,11 @@ fun DocumentViewerScreen(
             return
         }
 
-        val finalLabel = labelInput.trim().ifBlank { suggestLabelForTopic(currentTopicId) }
+        val finalLabel: String? = if (isAiReviewMode) {
+            labelInput.trim().ifBlank { null }
+        } else {
+            labelInput.trim().ifBlank { suggestLabelForTopic(currentTopicId) }
+        }
         val answerRenderer = if (hasSeparateMemo) memoRenderer else paperRenderer
         val includeAnswer = answerFragments.isNotEmpty() && answerRenderer.pageCount > 0
         val totalParts = if (includeAnswer) 2 else 1
@@ -898,7 +986,8 @@ fun DocumentViewerScreen(
                         topTrimFraction = qTrimTop,
                         bottomTrimFraction = qTrimBottom,
                         quality = quality,
-                        deduplicateExisting = true
+                        deduplicateExisting = true,
+                        autoTrimMargins = !isAiReviewMode
                     )
                 }
 
@@ -922,7 +1011,8 @@ fun DocumentViewerScreen(
                             topTrimFraction = aTrimTop,
                             bottomTrimFraction = aTrimBottom,
                             quality = quality,
-                            deduplicateExisting = true
+                            deduplicateExisting = true,
+                            autoTrimMargins = !isAiReviewMode
                         )
                     }
                 } else null
@@ -957,8 +1047,12 @@ fun DocumentViewerScreen(
                         finalizeSave(qOut.result.filePath, aOut?.result?.filePath, finalLabel, marksToSave, yearToSave, paperTypeToSave)
                     }
                     duplicateSkipAction = {
-                        resetCurrentQuestionDraft()
-                        Toast.makeText(context, "Skipped duplicate question", Toast.LENGTH_SHORT).show()
+                        if (isAiReviewMode) {
+                            Toast.makeText(context, "Cancelled saving duplicate", Toast.LENGTH_SHORT).show()
+                        } else {
+                            resetCurrentQuestionDraft()
+                            Toast.makeText(context, "Skipped duplicate question", Toast.LENGTH_SHORT).show()
+                        }
                     }
                     showDuplicateWarningDialog = true
                 } else {
@@ -982,6 +1076,12 @@ fun DocumentViewerScreen(
             inReviewStep -> {
                 saveErrorMessage = null
                 inReviewStep = false
+                if (isAiReviewMode) {
+                    inTrimStep = true
+                }
+            }
+            inTrimStep -> {
+                inTrimStep = false
             }
             hasConfirmedDestination && needsDestinationStep &&
                 paperCachedPaths.isEmpty() && memoCachedPaths.isEmpty() -> {
@@ -1001,6 +1101,8 @@ fun DocumentViewerScreen(
                             text = when {
                                 !hasConfirmedDestination -> "Where is this going?"
                                 inReviewStep -> "Review & Save"
+                                inTrimStep -> "Trim Cut Lines"
+                                isAiReviewMode -> "Select Pages (${aiReviewData?.result?.questionLabel ?: "AI"})"
                                 replaceOnlyAnswer -> "Replace Answer Memo"
                                 replaceOnlyQuestion -> "Replace Question Crop"
                                 else -> "Past Paper Studio"
@@ -1010,7 +1112,7 @@ fun DocumentViewerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (hasConfirmedDestination && savedSessionCount > 0 && !inReviewStep) {
+                        if (hasConfirmedDestination && savedSessionCount > 0 && !inReviewStep && !inTrimStep) {
                             Text(
                                 text = "$savedSessionCount saved this session",
                                 style = MaterialTheme.typography.bodySmall,
@@ -1028,6 +1130,12 @@ fun DocumentViewerScreen(
                                 inReviewStep -> {
                                     saveErrorMessage = null
                                     inReviewStep = false
+                                    if (isAiReviewMode) {
+                                        inTrimStep = true
+                                    }
+                                }
+                                inTrimStep -> {
+                                    inTrimStep = false
                                 }
                                 hasConfirmedDestination && needsDestinationStep &&
                                     paperCachedPaths.isEmpty() && memoCachedPaths.isEmpty() -> {
@@ -1042,7 +1150,7 @@ fun DocumentViewerScreen(
                     }
                 },
                 actions = {
-                    if (hasConfirmedDestination && !inReviewStep && savedSessionCount > 0) {
+                    if (hasConfirmedDestination && !inReviewStep && !inTrimStep && savedSessionCount > 0) {
                         TextButton(
                             onClick = {
                                 sessionCompletedOrDiscarded = true
@@ -1115,7 +1223,56 @@ fun DocumentViewerScreen(
                     }
                 }
             } else if (!isLoadingDocument && errorMessage == null) {
-                if (inReviewStep) {
+                if (inTrimStep) {
+                    val hasReadyTrimPreview = qPreviewFile != null || (answerFragments.isNotEmpty() && aPreviewFile != null)
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 8.dp,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = { inTrimStep = false },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(50.dp)
+                                    .testTag("step2_back_button")
+                            ) {
+                                Text("Back")
+                            }
+
+                            Button(
+                                onClick = {
+                                    inTrimStep = false
+                                    inReviewStep = true
+                                },
+                                enabled = hasReadyTrimPreview,
+                                colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .testTag("step2_review_save_button")
+                            ) {
+                                Text(
+                                    text = "Review & Save",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
+                            }
+                        }
+                    }
+                } else if (inReviewStep) {
                     val hasReadyPreview = if (replaceOnlyAnswer) {
                         aPreviewFile != null
                     } else {
@@ -1164,6 +1321,9 @@ fun DocumentViewerScreen(
                                     onClick = {
                                         saveErrorMessage = null
                                         inReviewStep = false
+                                        if (isAiReviewMode) {
+                                            inTrimStep = true
+                                        }
                                     },
                                     enabled = !isSavingPages,
                                     shape = RoundedCornerShape(12.dp),
@@ -1210,14 +1370,33 @@ fun DocumentViewerScreen(
                         savedSessionCount = savedSessionCount,
                         onRemoveQuestionFragment = { id ->
                             questionFragments = questionFragments.filterNot { it.id == id }
+                            if (isAiReviewMode) {
+                                qTrimTop = 0f
+                                qTrimBottom = 1f
+                            }
                         },
                         onRemoveAnswerFragment = { id ->
                             answerFragments = answerFragments.filterNot { it.id == id }
+                            if (isAiReviewMode) {
+                                aTrimTop = 0f
+                                aTrimBottom = 1f
+                            }
                         },
                         onReviewAndSave = {
                             savedSessionNotice = null
-                            inReviewStep = true
-                        }
+                            if (isAiReviewMode) {
+                                trimTabName = if (questionFragments.isEmpty() && answerFragments.isNotEmpty()) {
+                                    EditorDocTab.MEMO.name
+                                } else {
+                                    EditorDocTab.PAPER.name
+                                }
+                                inTrimStep = true
+                            } else {
+                                inReviewStep = true
+                            }
+                        },
+                        reviewButtonLabel = if (isAiReviewMode) "Trim" else "Review",
+                        reviewButtonTag = if (isAiReviewMode) "step1_trim_button" else "step1_next_button"
                     )
                 }
             }
@@ -1335,7 +1514,7 @@ fun DocumentViewerScreen(
                         }
                     }
                 }
-            } else if (!inReviewStep) {
+            } else if (!inTrimStep && !inReviewStep) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     if (replaceQuestionId == null) {
                         SavingToDestinationBanner(
@@ -1553,6 +1732,7 @@ fun DocumentViewerScreen(
                                     isRangeAnchor = isRangeAnchor,
                                     accentColor = badgeColor,
                                     thumbnailSemaphore = thumbnailSemaphore,
+                                    showCheckWhenSelected = isAiReviewMode,
                                     onTileClick = {
                                         val anchor = rangeAnchorPageIndex
                                         if (anchor != null) {
@@ -1563,9 +1743,25 @@ fun DocumentViewerScreen(
                                             )
                                             val frags = indices.map { CropFragment(pageIndex = it) }
                                             if (isMemoActive) {
-                                                answerFragments = answerFragments + frags
+                                                answerFragments = if (isAiReviewMode) {
+                                                    (answerFragments + frags).sortedBy { it.pageIndex }
+                                                } else {
+                                                    answerFragments + frags
+                                                }
+                                                if (isAiReviewMode) {
+                                                    aTrimTop = 0f
+                                                    aTrimBottom = 1f
+                                                }
                                             } else {
-                                                questionFragments = questionFragments + frags
+                                                questionFragments = if (isAiReviewMode) {
+                                                    (questionFragments + frags).sortedBy { it.pageIndex }
+                                                } else {
+                                                    questionFragments + frags
+                                                }
+                                                if (isAiReviewMode) {
+                                                    qTrimTop = 0f
+                                                    qTrimBottom = 1f
+                                                }
                                             }
                                             rangeAnchorPageIndex = null
                                             Toast.makeText(
@@ -1586,17 +1782,43 @@ fun DocumentViewerScreen(
                                         ).show()
                                     },
                                     onQuickAddFullPage = {
-                                        val frag = CropFragment(pageIndex = pageIndex)
-                                        if (isMemoActive) {
-                                            answerFragments = answerFragments + frag
+                                        if (isAiReviewMode) {
+                                            val alreadySelected = activeFragments.any { it.pageIndex == pageIndex }
+                                            if (alreadySelected) {
+                                                if (isMemoActive) {
+                                                    answerFragments = answerFragments.filterNot { it.pageIndex == pageIndex }
+                                                    aTrimTop = 0f
+                                                    aTrimBottom = 1f
+                                                } else {
+                                                    questionFragments = questionFragments.filterNot { it.pageIndex == pageIndex }
+                                                    qTrimTop = 0f
+                                                    qTrimBottom = 1f
+                                                }
+                                            } else {
+                                                val frag = CropFragment(pageIndex = pageIndex)
+                                                if (isMemoActive) {
+                                                    answerFragments = (answerFragments + frag).sortedBy { it.pageIndex }
+                                                    aTrimTop = 0f
+                                                    aTrimBottom = 1f
+                                                } else {
+                                                    questionFragments = (questionFragments + frag).sortedBy { it.pageIndex }
+                                                    qTrimTop = 0f
+                                                    qTrimBottom = 1f
+                                                }
+                                            }
                                         } else {
-                                            questionFragments = questionFragments + frag
+                                            val frag = CropFragment(pageIndex = pageIndex)
+                                            if (isMemoActive) {
+                                                answerFragments = answerFragments + frag
+                                            } else {
+                                                questionFragments = questionFragments + frag
+                                            }
+                                            Toast.makeText(
+                                                context,
+                                                "Added full P.${pageIndex + 1} to ${if (isMemoActive) "Memo" else "Question"}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         }
-                                        Toast.makeText(
-                                            context,
-                                            "Added full P.${pageIndex + 1} to ${if (isMemoActive) "Memo" else "Question"}",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
                                     }
                                 )
                             }
@@ -1632,6 +1854,146 @@ fun DocumentViewerScreen(
                         )
                     }
                 }
+            } else if (inTrimStep) {
+                // Step 2 (AI Review mode): Trim with top and bottom lines already positioned at the cut
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .testTag("ai_review_trim_step")
+                ) {
+                    SavingToDestinationBanner(
+                        subjectName = currentSubjectName,
+                        topicName = currentTopicName,
+                        topicColor = currentTopicColor,
+                        onChangeClick = { showDestinationDialog = true }
+                    )
+
+                    aiReviewData?.result?.numberingNotice?.takeIf { it.isNotBlank() }?.let { notice ->
+                        ReviewNumberingNoticeBanner(notice)
+                    }
+
+                    if (answerFragments.isNotEmpty() && questionFragments.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val isQuestionTrimTab = activeTrimTab == EditorDocTab.PAPER
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isQuestionTrimTab) DeepTeal else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { trimTabName = EditorDocTab.PAPER.name }
+                                    .testTag("trim_tab_question")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "Question",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isQuestionTrimTab) Color.White else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (!isQuestionTrimTab) WarmAmber else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { trimTabName = EditorDocTab.MEMO.name }
+                                    .testTag("trim_tab_memo")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "Memo",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (!isQuestionTrimTab) Color.White else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val showMemoTrim = (activeTrimTab == EditorDocTab.MEMO && answerFragments.isNotEmpty()) ||
+                        (questionFragments.isEmpty() && answerFragments.isNotEmpty())
+
+                    if (!showMemoTrim) {
+                        val qFile = qPreviewFile
+                        when {
+                            isBuildingInitialPreview && qFile == null -> {
+                                ReviewPreviewSkeleton(label = "Question", accentColor = DeepTeal)
+                            }
+                            qFile != null && qFile.exists() -> {
+                                VerticalTrimPreview(
+                                    previewFile = qFile,
+                                    title = "Question Cut (${questionFragments.size} page${if (questionFragments.size == 1) "" else "s"})",
+                                    accentColor = DeepTeal,
+                                    topTrimFraction = qTrimTop,
+                                    bottomTrimFraction = qTrimBottom,
+                                    onTrimChange = { t, b ->
+                                        qTrimTop = t
+                                        qTrimBottom = b
+                                    },
+                                    onResetTrim = {
+                                        qTrimTop = 0f
+                                        qTrimBottom = 1f
+                                    },
+                                    tagSuffix = "question",
+                                    initialIsTrimming = true
+                                )
+                            }
+                            qPreviewError != null -> {
+                                ReviewErrorBanner(
+                                    title = "Question Preview Failed",
+                                    message = qPreviewError ?: "Could not render question.",
+                                    onEdit = { inTrimStep = false; activeTabName = EditorDocTab.PAPER.name }
+                                )
+                            }
+                        }
+                    } else {
+                        val aFile = aPreviewFile
+                        when {
+                            isBuildingInitialPreview && aFile == null -> {
+                                ReviewPreviewSkeleton(label = "Answer Memo", accentColor = WarmAmber)
+                            }
+                            aFile != null && aFile.exists() -> {
+                                VerticalTrimPreview(
+                                    previewFile = aFile,
+                                    title = "Memo Cut (${answerFragments.size} page${if (answerFragments.size == 1) "" else "s"})",
+                                    accentColor = WarmAmber,
+                                    topTrimFraction = aTrimTop,
+                                    bottomTrimFraction = aTrimBottom,
+                                    onTrimChange = { t, b ->
+                                        aTrimTop = t
+                                        aTrimBottom = b
+                                    },
+                                    onResetTrim = {
+                                        aTrimTop = 0f
+                                        aTrimBottom = 1f
+                                    },
+                                    tagSuffix = "answer",
+                                    initialIsTrimming = true
+                                )
+                            }
+                            aPreviewError != null -> {
+                                ReviewErrorBanner(
+                                    title = "Answer Memo Preview Failed",
+                                    message = aPreviewError ?: "Could not render memo.",
+                                    onEdit = { inTrimStep = false; activeTabName = EditorDocTab.MEMO.name }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(24.dp))
+                }
             } else {
                 // Review & Save Step
                 Column(
@@ -1653,6 +2015,10 @@ fun DocumentViewerScreen(
                             questionId = replaceQuestionId,
                             isReplacingAnswer = isReplacingAnswer
                         )
+                    }
+
+                    aiReviewData?.result?.numberingNotice?.takeIf { it.isNotBlank() }?.let { notice ->
+                        ReviewNumberingNoticeBanner(notice)
                     }
 
                     // Non-destructive Save Error Banner with "Try again" keeping all selected fragments intact
@@ -1920,9 +2286,25 @@ fun DocumentViewerScreen(
             },
             onAddFragment = { fragment ->
                 if (isMemoTab) {
-                    answerFragments = answerFragments + fragment
+                    answerFragments = if (isAiReviewMode) {
+                        (answerFragments + fragment).sortedBy { it.pageIndex }
+                    } else {
+                        answerFragments + fragment
+                    }
+                    if (isAiReviewMode) {
+                        aTrimTop = 0f
+                        aTrimBottom = 1f
+                    }
                 } else {
-                    questionFragments = questionFragments + fragment
+                    questionFragments = if (isAiReviewMode) {
+                        (questionFragments + fragment).sortedBy { it.pageIndex }
+                    } else {
+                        questionFragments + fragment
+                    }
+                    if (isAiReviewMode) {
+                        qTrimTop = 0f
+                        qTrimBottom = 1f
+                    }
                 }
                 cropDialogPageIndex = null
             },
@@ -2698,6 +3080,7 @@ private fun PageThumbnailTile(
     isRangeAnchor: Boolean,
     accentColor: Color,
     thumbnailSemaphore: Semaphore,
+    showCheckWhenSelected: Boolean = false,
     onTileClick: () -> Unit,
     onRangeLongPress: () -> Unit,
     onQuickAddFullPage: () -> Unit
@@ -2826,7 +3209,7 @@ private fun PageThumbnailTile(
                 }
             }
 
-            // Top-right: Quick Full-Page "+" button or active crop count badge
+            // Top-right: Quick Full-Page "+" button or active crop count / check badge
             Surface(
                 shape = CircleShape,
                 color = if (hasCrops) accentColor else Color.Black.copy(alpha = 0.48f),
@@ -2841,7 +3224,14 @@ private fun PageThumbnailTile(
                     .testTag("quick_add_page_$pageIndex")
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    if (hasCrops) {
+                    if (hasCrops && showCheckWhenSelected && cropCountOnPage == 1) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "Page ${pageIndex + 1} selected",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else if (hasCrops) {
                         Text(
                             text = cropCountOnPage.toString(),
                             style = MaterialTheme.typography.labelMedium,
@@ -2861,3 +3251,36 @@ private fun PageThumbnailTile(
         }
     }
 }
+
+@Composable
+private fun ReviewNumberingNoticeBanner(notice: String) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = LightAmber,
+        border = BorderStroke(1.dp, WarmAmber.copy(alpha = 0.6f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("ai_review_numbering_notice")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = OnAmberText,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                color = OnAmberText
+            )
+        }
+    }
+}
+

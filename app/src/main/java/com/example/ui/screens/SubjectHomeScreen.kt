@@ -13,9 +13,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -30,12 +33,19 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.repository.SubjectStudyMeta
 import com.example.ui.theme.AppIcons
+import com.example.ui.theme.DarkTeal
 import com.example.ui.theme.DeepTeal
 import com.example.ui.theme.LightAmber
 import com.example.ui.theme.LightTeal
@@ -75,12 +86,23 @@ fun SubjectHomeScreen(
     onNavigateToNotes: () -> Unit,
     onNavigateToFavourites: () -> Unit,
     onNavigateToImportPaper: () -> Unit,
+    hasAiApiKey: Boolean = false,
+    pendingAiInboxCount: Int = 0,
+    aiJobsSummary: String? = null,
+    showAiJobsRow: Boolean = pendingAiInboxCount > 0,
+    showAddedToAiJobsBanner: Boolean = false,
+    onDismissAddedToAiJobsBanner: () -> Unit = {},
+    onNavigateToAiImport: () -> Unit = {},
+    onNavigateToAiJobs: () -> Unit = {},
+    onNavigateToAiInbox: () -> Unit = {},
+    onNavigateToAiSettings: () -> Unit = {},
     onAddTopicClick: () -> Unit = onNavigateToPractice,
     onNavigateToSearch: () -> Unit = {},
     onNavigateToRevisit: () -> Unit = {},
     onNavigateToExportPdf: () -> Unit = {}
 ) {
     BackHandler { onBack() }
+    var showMissingKeySheet by remember { mutableStateOf(false) }
 
     val subjectName = subject?.name ?: "Subject"
     val subjectColor = subject?.let { Color(it.color) } ?: DeepTeal
@@ -177,11 +199,15 @@ fun SubjectHomeScreen(
             )
         }
     ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
                 .testTag("subject_grid"),
             contentPadding = PaddingValues(16.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -293,28 +319,212 @@ fun SubjectHomeScreen(
                 SubjectOptionCard(item = item)
             }
 
-            // Full-width Import Paper CTA
+            // Import Paper & Import with AI full-width cards (stacked, distinct flows)
             item(span = { GridItemSpan(2) }) {
-                Button(
-                    onClick = onNavigateToImportPaper,
-                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .testTag("grid_card_import_paper")
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Icon(
-                        imageVector = AppIcons.ImportFile,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Import Paper to Topics",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = DeepTeal,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 72.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable { onNavigateToImportPaper() }
+                            .testTag("grid_card_import_paper")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.ImportFile,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Import Paper",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Add questions and memos to a topic",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                            }
+                            Icon(
+                                imageVector = AppIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = DarkTeal,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 72.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable {
+                                if (!hasAiApiKey) {
+                                    showMissingKeySheet = true
+                                } else {
+                                    onNavigateToAiImport()
+                                }
+                            }
+                            .testTag("grid_card_import_ai")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.AiSparkle,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Import with AI",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Find questions in your papers",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                            }
+                            Icon(
+                                imageVector = AppIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showAiJobsRow) {
+                item(span = { GridItemSpan(2) }) {
+                    val summaryLine = aiJobsSummary?.takeIf { it.isNotBlank() }
+                        ?: if (pendingAiInboxCount > 0) {
+                            "$pendingAiInboxCount ${if (pendingAiInboxCount == 1) "result" else "results"} to review"
+                        } else {
+                            "Active or waiting AI import work"
+                        }
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.5.dp, WarmAmber),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 68.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { onNavigateToAiJobs() }
+                                .testTag("subject_ai_jobs_row")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(LightAmber),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.Schedule,
+                                        contentDescription = null,
+                                        tint = OnAmberText,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "AI jobs",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = summaryLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (pendingAiInboxCount > 0) LightAmber else MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.testTag("ai_jobs_waiting_badge")
+                                ) {
+                                    Text(
+                                        text = if (pendingAiInboxCount > 99) "99+" else pendingAiInboxCount.toString(),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (pendingAiInboxCount > 0) OnAmberText else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = AppIcons.ChevronRight,
+                                    contentDescription = "Open AI jobs",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Text(
+                            text = "The AI jobs row only appears while there is work running or waiting.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
                 }
             }
 
@@ -432,6 +642,162 @@ fun SubjectHomeScreen(
                         }
                     }
                 }
+            }
+        }
+
+        if (showAddedToAiJobsBanner) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF192725),
+                shadowElevation = 8.dp,
+                tonalElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .widthIn(max = 560.dp)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .testTag("subject_ai_added_bar")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = AppIcons.AiSparkle,
+                        contentDescription = null,
+                        tint = Color(0xFF4FD1C5),
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Added to AI jobs",
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            onDismissAddedToAiJobsBanner()
+                            onNavigateToAiJobs()
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("subject_ai_added_open_button")
+                    ) {
+                        Text(
+                            text = "Open",
+                            color = Color(0xFF4FD1C5),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismissAddedToAiJobsBanner,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Close,
+                            contentDescription = "Dismiss added bar",
+                            tint = Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    if (showMissingKeySheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showMissingKeySheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
+                    .testTag("ai_missing_key_sheet"),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(LightTeal),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.AiSparkle,
+                            contentDescription = null,
+                            tint = DeepTeal
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Add your Gemini key first",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Text(
+                    text = "Import with AI uses your own Google Gemini API key to find questions in papers you choose. Everything else in StudyVault stays offline.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Button(
+                    onClick = {
+                        showMissingKeySheet = false
+                        onNavigateToAiSettings()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("missing_key_open_settings_button")
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Settings,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Settings > AI import", fontWeight = FontWeight.Bold)
+                }
+
+                if (showAiJobsRow) {
+                    OutlinedButton(
+                        onClick = {
+                            showMissingKeySheet = false
+                            if (pendingAiInboxCount > 0) onNavigateToAiJobs() else onNavigateToAiInbox()
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Text(
+                            text = if (pendingAiInboxCount > 0) "Open AI jobs ($pendingAiInboxCount waiting)" else "Open AI jobs",
+                            color = DeepTeal,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                TextButton(
+                    onClick = { showMissingKeySheet = false },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text("Not now", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }

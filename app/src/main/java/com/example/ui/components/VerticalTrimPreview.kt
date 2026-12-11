@@ -63,10 +63,12 @@ fun VerticalTrimPreview(
     onTrimChange: (top: Float, bottom: Float) -> Unit,
     onResetTrim: () -> Unit,
     tagSuffix: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialIsTrimming: Boolean = false
 ) {
-    var isTrimming by remember(tagSuffix) { mutableStateOf(false) }
+    var isTrimming by remember(tagSuffix, initialIsTrimming) { mutableStateOf(initialIsTrimming) }
     var boxHeightPx by remember { mutableIntStateOf(0) }
+    var isImageReady by remember(tagSuffix) { mutableStateOf(false) }
     val density = LocalDensity.current
     val handleHitHeightPx = with(density) { 48.dp.roundToPx() }
 
@@ -169,10 +171,11 @@ fun VerticalTrimPreview(
                 imageFile = previewFile,
                 contentDescription = title,
                 keepPreviousWhileLoading = true,
+                onReadyStateChanged = { ready -> isImageReady = ready },
                 modifier = Modifier.fillMaxWidth()
             )
 
-            if ((isTrimming || hasActiveTrim) && boxHeightPx > 0) {
+            if ((isTrimming || hasActiveTrim) && isImageReady && boxHeightPx > 0) {
                 val topY = (topTrimFraction * boxHeightPx).roundToInt().coerceIn(0, boxHeightPx)
                 val bottomY = (bottomTrimFraction * boxHeightPx).roundToInt().coerceIn(topY, boxHeightPx)
                 val scrimAlpha = if (isTrimming) 0.56f else 0.72f
@@ -212,7 +215,7 @@ fun VerticalTrimPreview(
                                 detectVerticalDragGestures { change, dragAmount ->
                                     change.consume()
                                     val h = latestBoxHeight.coerceAtLeast(1)
-                                    val minGap = (64f / h.toFloat()).coerceIn(0.04f, 0.25f)
+                                    val minGap = (32f / h.toFloat()).coerceIn(0.01f, 0.25f)
                                     val deltaFrac = dragAmount / h.toFloat()
                                     val newTop = (latestTop + deltaFrac)
                                         .coerceIn(0f, (latestBottom - minGap).coerceAtLeast(0f))
@@ -262,7 +265,7 @@ fun VerticalTrimPreview(
                                 detectVerticalDragGestures { change, dragAmount ->
                                     change.consume()
                                     val h = latestBoxHeight.coerceAtLeast(1)
-                                    val minGap = (64f / h.toFloat()).coerceIn(0.04f, 0.25f)
+                                    val minGap = (32f / h.toFloat()).coerceIn(0.01f, 0.25f)
                                     val deltaFrac = dragAmount / h.toFloat()
                                     val newBottom = (latestBottom + deltaFrac)
                                         .coerceIn((latestTop + minGap).coerceAtMost(1f), 1f)
