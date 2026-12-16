@@ -54,6 +54,7 @@ data class AiImportJobEntity(
         const val STATUS_PAUSED_KEY = "PAUSED_KEY"
         const val STATUS_COMPLETED = "COMPLETED"
         const val STATUS_CANCELLED = "CANCELLED"
+        const val STATUS_FAILED = "FAILED"
 
         const val MESSAGE_WAITING_IN_LINE = "Waiting in line"
         const val MESSAGE_PAUSED_BY_USER = "Paused by you"

@@ -71,6 +71,7 @@ import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.util.DocumentLoadResult
 import com.example.data.util.DocumentRenderer
 import com.example.data.util.PageStitcher
+import com.example.ui.components.MiddleEllipsisText
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
@@ -96,6 +97,7 @@ fun AiImportInboxScreen(
     papersById: Map<Long, AiImportPaperEntity>,
     acceptProgress: AiAcceptProgress = AiAcceptProgress(),
     onEnsureLowResPreview: (suspend (resultId: Long, forMemo: Boolean) -> String?)? = null,
+    onAddReferencePage: (resultId: Long, pageNumber: Int) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onAcceptResult: (resultId: Long, allowDuplicate: Boolean, onOutcome: (AcceptAiResultOutcome) -> Unit) -> Unit,
     onAcceptAllHighConfidence: (onReport: (BulkAcceptReport) -> Unit) -> Unit,
@@ -143,20 +145,20 @@ fun AiImportInboxScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text(
+                        MiddleEllipsisText(
                             text = topBarTitle,
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth()
                         )
-                        Text(
+                        MiddleEllipsisText(
                             text = topBarSubtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 },
@@ -328,6 +330,7 @@ fun AiImportInboxScreen(
                                 paper = paper,
                                 isBusy = isBusy || acceptProgress.isRunning,
                                 onEnsureLowResPreview = onEnsureLowResPreview,
+                                onAddReferencePage = onAddReferencePage,
                                 onAccept = {
                                     isBusy = true
                                     onAcceptResult(item.id, false) { outcome ->
@@ -408,10 +411,14 @@ fun AiImportInboxScreen(
                                         .padding(16.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(
-                                        text = "${item.paperName} · ${item.questionLabel}",
+                                    MiddleEllipsisText(
+                                        text = item.paperName,
+                                        suffix = " · ${item.questionLabel}",
                                         style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 2,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
                                     Text(
                                         text = "Pages ${item.qFromPage}-${item.qToPage}" +
@@ -554,6 +561,7 @@ private fun AiInboxResultRow(
     paper: AiImportPaperEntity?,
     isBusy: Boolean,
     onEnsureLowResPreview: (suspend (resultId: Long, forMemo: Boolean) -> String?)? = null,
+    onAddReferencePage: (resultId: Long, pageNumber: Int) -> Unit = { _, _ -> },
     onAccept: () -> Unit,
     onReview: () -> Unit,
     onDismiss: () -> Unit
@@ -570,6 +578,7 @@ private fun AiInboxResultRow(
         result.id,
         result.qFromPage,
         result.qToPage,
+        result.extraQuestionPagesCsv,
         result.memoFromPage,
         result.memoToPage,
         result.qStartYFraction,
@@ -632,14 +641,17 @@ private fun AiInboxResultRow(
                 }
                 val startY = if (viewingMemo) result.memoStartYFraction else result.qStartYFraction
                 val endY = if (viewingMemo) result.memoEndYFraction else result.qEndYFraction
-                val hasPageCut = startY > 0.001f || endY < 0.999f
+                val hasPageCut = !result.isWholePages && (startY > 0.001f || endY < 0.999f)
+                val extraPages = if (!viewingMemo) result.getExtraQuestionPages() else emptyList()
 
-                val fragments = if (hasPageCut) {
-                    AiPdfCutLocator.buildPageFragmentsForCut(
+                val fragments = if (hasPageCut || extraPages.isNotEmpty()) {
+                    AiPdfCutLocator.buildPageFragmentsForCutAndExtraPages(
                         startPage = fromPage,
                         endPage = toPage,
-                        startYFraction = startY,
-                        endYFraction = endY
+                        startYFraction = if (hasPageCut) startY else 0f,
+                        endYFraction = if (hasPageCut) endY else 1f,
+                        extraPages = extraPages,
+                        maxPageCount = renderer.pageCount
                     )
                 } else {
                     ((fromPage - 1)..(toPage - 1))
@@ -662,7 +674,7 @@ private fun AiInboxResultRow(
                     topTrimFraction = topTrim,
                     bottomTrimFraction = bottomTrim,
                     maxWidthPx = 760,
-                    autoTrimMargins = !(hasPageCut || result.isWholePages)
+                    autoTrimMargins = !(hasPageCut || result.isWholePages || extraPages.isNotEmpty())
                 )
                 if (stitched != null) {
                     CutPreviewLoadState.Ready(stitched)
@@ -681,12 +693,14 @@ private fun AiInboxResultRow(
         else -> Triple("Low", LightDanger, DangerRed)
     }
 
+    val extraPages = result.getExtraQuestionPages()
     val pageRangeText = if (viewingMemo && result.memoFromPage != null && result.memoToPage != null) {
         if (result.memoFromPage == result.memoToPage) "page ${result.memoFromPage}"
         else "pages ${result.memoFromPage} to ${result.memoToPage}"
     } else {
-        if (result.qFromPage == result.qToPage) "page ${result.qFromPage}"
+        val baseRange = if (result.qFromPage == result.qToPage) "page ${result.qFromPage}"
         else "pages ${result.qFromPage} to ${result.qToPage}"
+        if (extraPages.isEmpty()) baseRange else "$baseRange + p.${extraPages.joinToString(",")}"
     }
 
     Surface(
@@ -706,7 +720,7 @@ private fun AiInboxResultRow(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Top row: Paper name + Question label & pages on left, status pills + dismiss on right
+            // Top row: Paper name + Question label & pages on left (full width up to Dismiss button)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -716,13 +730,13 @@ private fun AiInboxResultRow(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Text(
+                    MiddleEllipsisText(
                         text = result.paperName,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth()
                     )
                     Text(
                         text = "${result.questionLabel} · $pageRangeText",
@@ -732,80 +746,172 @@ private fun AiInboxResultRow(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (result.topicGuess.isNotBlank()) {
-                        Text(
+                        MiddleEllipsisText(
                             text = "Topic: ${result.topicGuess}",
                             style = MaterialTheme.typography.labelSmall,
                             color = DeepTeal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(4.dp))
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                IconButton(
+                    onClick = onDismiss,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("ai_row_dismiss_${result.id}")
                 ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Surface(shape = RoundedCornerShape(999.dp), color = confBg) {
-                            Text(
-                                text = confLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = confFg,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                        if (result.needsCheck) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = LightAmber,
-                                modifier = Modifier.testTag("ai_inbox_check_pages_${result.id}")
-                            ) {
-                                Text(
-                                    text = result.checkMessage ?: "Check cut",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = OnAmberText,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                        if (result.isWholePages) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = LightTeal,
-                                modifier = Modifier.testTag("ai_row_whole_pages_${result.id}")
-                            ) {
-                                Text(
-                                    text = "Whole pages",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = DeepTeal,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                    }
+                    Icon(
+                        imageVector = AppIcons.Close,
+                        contentDescription = "Dismiss result",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
 
-                    IconButton(
-                        onClick = onDismiss,
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("ai_row_dismiss_${result.id}")
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Surface(shape = RoundedCornerShape(999.dp), color = confBg) {
+                    Text(
+                        text = confLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = confFg,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                if (result.ocrTag == "Read by Tesseract") {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = LightTeal,
+                        modifier = Modifier.testTag("ai_inbox_tesseract_tag_${result.id}")
+                    ) {
+                        Text(
+                            text = "Read by Tesseract",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = DeepTeal,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                if (result.needsCheck) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = LightAmber,
+                        modifier = Modifier.testTag("ai_inbox_check_pages_${result.id}")
+                    ) {
+                        Text(
+                            text = result.checkMessage ?: "Check cut",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = OnAmberText,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                if (result.isWholePages) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = LightTeal,
+                        modifier = Modifier.testTag("ai_row_whole_pages_${result.id}")
+                    ) {
+                        Text(
+                            text = "Whole pages",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = DeepTeal,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Outline gap notice banner (if heading missing/skipped)
+            result.outlineNotice?.takeIf { it.isNotBlank() }?.let { outlineMsg ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = LightAmber,
+                    border = BorderStroke(1.dp, WarmAmber.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_row_outline_notice_${result.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = AppIcons.Close,
-                            contentDescription = "Dismiss result",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                            imageVector = AppIcons.Warning,
+                            contentDescription = null,
+                            tint = OnAmberText,
+                            modifier = Modifier.size(16.dp)
                         )
+                        Text(
+                            text = outlineMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OnAmberText
+                        )
+                    }
+                }
+            }
+
+            // Reference page suggestion banner (e.g. "This question uses TEXT A on page 3. Add page 3?")
+            val refNotice = result.referenceNotice
+            val refPage = result.suggestedRefPage
+            if (!refNotice.isNullOrBlank() && refPage != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = LightAmber,
+                    border = BorderStroke(1.dp, WarmAmber.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_row_ref_notice_${result.id}")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Warning,
+                            contentDescription = null,
+                            tint = OnAmberText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = refNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OnAmberText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { onAddReferencePage(result.id, refPage) },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("ai_row_add_ref_page_${result.id}")
+                        ) {
+                            Text(
+                                text = "Add page",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = DeepTeal
+                            )
+                        }
                     }
                 }
             }

@@ -10,8 +10,20 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.LruCache
+import android.graphics.Matrix
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSNumber
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDResources
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
+import com.tom_roush.pdfbox.rendering.ImageType
+import com.tom_roush.pdfbox.rendering.PDFRenderer
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -25,11 +37,165 @@ class DocumentRenderer(private val context: Context) {
 
     companion object {
         private const val TAG = "ImportEngine"
+
+        private fun collectImageXObjects(resources: PDResources?, out: MutableList<PDImageXObject>, depth: Int = 0) {
+            if (resources == null || depth > 4) return
+            runCatching {
+                for (name in resources.xObjectNames) {
+                    val xObj = runCatching { resources.getXObject(name) }.getOrNull() ?: continue
+                    when (xObj) {
+                        is PDImageXObject -> out.add(xObj)
+                        is PDFormXObject -> collectImageXObjects(xObj.resources, out, depth + 1)
+                    }
+                }
+            }
+        }
+
+        private fun readFully(stream: InputStream, buf: ByteArray): Boolean {
+            var offset = 0
+            while (offset < buf.size) {
+                val read = stream.read(buf, offset, buf.size - offset)
+                if (read <= 0) break
+                offset += read
+            }
+            return offset == buf.size
+        }
+
+        private fun skipExact(stream: InputStream, totalBytes: Long, scratch: ByteArray): Boolean {
+            var remaining = totalBytes
+            while (remaining > 0L) {
+                val toRead = remaining.coerceAtMost(scratch.size.toLong()).toInt()
+                val read = stream.read(scratch, 0, toRead)
+                if (read <= 0) return false
+                remaining -= read
+            }
+            return true
+        }
+
+        /**
+         * Fallback ARGB_8888 renderer for PDF pages whose 1-bit CCITT or sampled images fail in
+         * PDFRenderer.renderImageWithDPI (e.g. Robolectric ShadowBitmap 4-bytes-per-pixel restriction).
+         */
+        internal fun renderPdfPageFallbackBitmap(pdPage: PDPage, targetWidthPx: Int): Bitmap? {
+            val images = mutableListOf<PDImageXObject>()
+            collectImageXObjects(pdPage.resources, images)
+            val bestImg = images
+                .filter { it.width > 0 && it.height > 0 }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: return null
+
+            val srcW = bestImg.width
+            val srcH = bestImg.height
+            val safeTargetW = targetWidthPx.coerceAtLeast(1)
+            val sample = max(1, srcW / safeTargetW)
+            val outW = (srcW / sample).coerceAtLeast(1)
+            val outH = (srcH / sample).coerceAtLeast(1)
+
+            val rawBmp: Bitmap = runCatching {
+                when {
+                    bestImg.suffix.equals("jpg", ignoreCase = true) ||
+                        bestImg.suffix.equals("jpeg", ignoreCase = true) -> {
+                        val opts = BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        bestImg.cosObject.createRawInputStream().use { stream ->
+                            BitmapFactory.decodeStream(stream, null, opts)
+                        }
+                    }
+                    bestImg.bitsPerComponent == 1 -> {
+                        val rowBytes = (srcW + 7) / 8
+                        val decode = bestImg.decode
+                        val d0 = (decode?.getObject(0) as? COSNumber)?.floatValue() ?: 0f
+                        val d1 = (decode?.getObject(1) as? COSNumber)?.floatValue() ?: 1f
+                        val zeroIsBlack = if (decode != null && decode.size() >= 2) {
+                            d0 <= d1
+                        } else {
+                            true
+                        }
+                        val pixels = IntArray(outW * outH)
+                        val rowBuf = ByteArray(rowBytes)
+                        val skipScratch = ByteArray(rowBytes)
+                        bestImg.createInputStream().use { stream ->
+                            var curSrcRow = 0
+                            for (outY in 0 until outH) {
+                                val targetSrcRow = outY * sample
+                                if (targetSrcRow > curSrcRow) {
+                                    val skipBytes = (targetSrcRow - curSrcRow).toLong() * rowBytes.toLong()
+                                    if (!skipExact(stream, skipBytes, skipScratch)) break
+                                    curSrcRow = targetSrcRow
+                                }
+                                if (!readFully(stream, rowBuf)) break
+                                curSrcRow++
+                                val rowOffset = outY * outW
+                                for (outX in 0 until outW) {
+                                    val srcX = outX * sample
+                                    val bit = (rowBuf[srcX ushr 3].toInt() ushr (7 - (srcX and 7))) and 1
+                                    val isBlack = if (zeroIsBlack) bit == 0 else bit == 1
+                                    pixels[rowOffset + outX] = if (isBlack) Color.BLACK else Color.WHITE
+                                }
+                            }
+                        }
+                        Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+                    }
+                    bestImg.bitsPerComponent == 8 -> {
+                        val components = runCatching { bestImg.colorSpace.numberOfComponents }.getOrDefault(1)
+                        if (components != 1 && components != 3) return@runCatching null
+                        val rowBytes = srcW * components
+                        val pixels = IntArray(outW * outH)
+                        val rowBuf = ByteArray(rowBytes)
+                        val skipScratch = ByteArray(rowBytes)
+                        bestImg.createInputStream().use { stream ->
+                            var curSrcRow = 0
+                            for (outY in 0 until outH) {
+                                val targetSrcRow = outY * sample
+                                if (targetSrcRow > curSrcRow) {
+                                    val skipBytes = (targetSrcRow - curSrcRow).toLong() * rowBytes.toLong()
+                                    if (!skipExact(stream, skipBytes, skipScratch)) break
+                                    curSrcRow = targetSrcRow
+                                }
+                                if (!readFully(stream, rowBuf)) break
+                                curSrcRow++
+                                val rowOffset = outY * outW
+                                for (outX in 0 until outW) {
+                                    val base = (outX * sample) * components
+                                    pixels[rowOffset + outX] = if (components == 1) {
+                                        val g = rowBuf[base].toInt() and 0xFF
+                                        Color.rgb(g, g, g)
+                                    } else {
+                                        val r = rowBuf[base].toInt() and 0xFF
+                                        val g = rowBuf[base + 1].toInt() and 0xFF
+                                        val b = rowBuf[base + 2].toInt() and 0xFF
+                                        Color.rgb(r, g, b)
+                                    }
+                                }
+                            }
+                        }
+                        Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+                    }
+                    else -> null
+                }
+            }.getOrNull() ?: return null
+
+            val rot = ((pdPage.rotation % 360) + 360) % 360
+            return if (rot != 0) {
+                val matrix = Matrix().apply { postRotate(rot.toFloat()) }
+                val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
+                if (rotated !== rawBmp && !rawBmp.isRecycled) {
+                    rawBmp.recycle()
+                }
+                rotated
+            } else {
+                rawBmp
+            }
+        }
     }
 
     private val pdfLock = Any()
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
     private var pdfRenderer: PdfRenderer? = null
+    private var pdDocument: PDDocument? = null
+    private var pdfBoxRenderer: PDFRenderer? = null
     private var pdfFilePath: String? = null
 
     private val _imagePages = mutableListOf<ImagePage>()
@@ -104,29 +270,66 @@ class DocumentRenderer(private val context: Context) {
         }
     }
 
-    fun openFromCachedPaths(paths: List<String>, isPdfHint: Boolean): DocumentLoadResult {
+    fun openFromCachedPaths(
+        paths: List<String>,
+        isPdfHint: Boolean,
+        titleOverride: String? = null
+    ): DocumentLoadResult {
         val files = paths.map { File(it) }.filter { it.exists() && it.length() > 0L }
         if (files.isEmpty()) {
             return DocumentLoadResult.Error("Cached document files are no longer available.")
         }
         return if (isPdfHint || (files.size == 1 && files.first().extension.equals("pdf", ignoreCase = true))) {
-            openCachedPdf(files.first())
+            openCachedPdf(files.first(), titleOverride = titleOverride)
         } else {
-            openCachedImages(files)
+            openCachedImages(files, title = titleOverride)
         }
     }
 
-    fun openCachedPdf(pdfFile: File): DocumentLoadResult {
+    fun openCachedPdf(pdfFile: File, titleOverride: String? = null): DocumentLoadResult {
         close()
         return synchronized(pdfLock) {
             try {
                 if (!pdfFile.exists() || pdfFile.length() <= 0L) {
                     return@synchronized DocumentLoadResult.Error("The selected PDF file is empty or missing.")
                 }
-                val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                parcelFileDescriptor = pfd
-                pdfRenderer = PdfRenderer(pfd)
-                val count = pdfRenderer?.pageCount ?: 0
+                var count = 0
+                var nativeError: Throwable? = null
+                try {
+                    val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    parcelFileDescriptor = pfd
+                    pdfRenderer = PdfRenderer(pfd)
+                    count = pdfRenderer?.pageCount ?: 0
+                } catch (sec: SecurityException) {
+                    throw sec
+                } catch (t: Throwable) {
+                    nativeError = t
+                    runCatching { pdfRenderer?.close() }
+                    pdfRenderer = null
+                    runCatching { parcelFileDescriptor?.close() }
+                    parcelFileDescriptor = null
+                }
+
+                if (pdfRenderer == null) {
+                    runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
+                    try {
+                        val doc = PDDocument.load(pdfFile)
+                        pdDocument = doc
+                        pdfBoxRenderer = PDFRenderer(doc)
+                        count = doc.numberOfPages
+                    } catch (locked: InvalidPasswordException) {
+                        close()
+                        return@synchronized DocumentLoadResult.PasswordProtected
+                    } catch (boxErr: Throwable) {
+                        val primary = nativeError ?: boxErr
+                        Log.e(TAG, "Failed to render PDF: ${pdfFile.name}", primary)
+                        close()
+                        return@synchronized DocumentLoadResult.Error(
+                            "Could not open PDF: ${boxErr.localizedMessage ?: primary.localizedMessage ?: "Invalid or corrupted PDF file."}"
+                        )
+                    }
+                }
+
                 if (count <= 0) {
                     close()
                     return@synchronized DocumentLoadResult.Error("This PDF document has no pages.")
@@ -134,7 +337,7 @@ class DocumentRenderer(private val context: Context) {
                 pdfFilePath = pdfFile.absolutePath
                 pageCount = count
                 isPdf = true
-                documentTitle = pdfFile.name
+                documentTitle = titleOverride?.takeIf { it.isNotBlank() } ?: pdfFile.name
                 DocumentLoadResult.Success(documentTitle, pageCount, isPdf = true)
             } catch (e: SecurityException) {
                 Log.e(TAG, "PDF is password protected: ${pdfFile.name}", e)
@@ -232,27 +435,31 @@ class DocumentRenderer(private val context: Context) {
 
         val thumb: Bitmap? = if (isPdf) {
             synchronized(pdfLock) {
-                val renderer = pdfRenderer ?: return@synchronized null
-                try {
-                    val page = renderer.openPage(pageIndex)
-                    val ratio = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                    val scale = ratio.coerceIn(0.20f, 0.85f)
-                    val targetW = (page.width * scale).roundToInt().coerceAtLeast(1)
-                    val targetH = (page.height * scale).roundToInt().coerceAtLeast(1)
+                val renderer = pdfRenderer
+                if (renderer != null) {
+                    try {
+                        val page = renderer.openPage(pageIndex)
+                        val ratio = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                        val scale = ratio.coerceIn(0.20f, 0.85f)
+                        val targetW = (page.width * scale).roundToInt().coerceAtLeast(1)
+                        val targetH = (page.height * scale).roundToInt().coerceAtLeast(1)
 
-                    // ARGB_8888 is required by Android PdfRenderer.Page.render, at small targetW/H (~260px)
-                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                    bmp.eraseColor(Color.WHITE)
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    page.close()
-                    bmp
-                } catch (_: OutOfMemoryError) {
-                    thumbnailCache.evictAll()
-                    System.gc()
-                    null
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error rendering PDF thumbnail $pageIndex", e)
-                    null
+                        // ARGB_8888 is required by Android PdfRenderer.Page.render, at small targetW/H (~260px)
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        page.close()
+                        bmp
+                    } catch (_: OutOfMemoryError) {
+                        thumbnailCache.evictAll()
+                        System.gc()
+                        null
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error rendering PDF thumbnail $pageIndex", e)
+                        null
+                    }
+                } else {
+                    renderPdfBoxBitmap(pageIndex, targetWidthPx, targetWidthPx)
                 }
             }
         } else {
@@ -269,17 +476,30 @@ class DocumentRenderer(private val context: Context) {
         if (pageIndex < 0 || pageIndex >= pageCount) return null
         return if (isPdf) {
             synchronized(pdfLock) {
-                val renderer = pdfRenderer ?: return@synchronized null
-                try {
-                    val page = renderer.openPage(pageIndex)
-                    val targetW = StorageSettings.TARGET_MAX_WIDTH_PX
-                    val ratio = targetW.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                    val w = targetW
-                    val h = (page.height * ratio).roundToInt().coerceAtLeast(1)
-                    page.close()
-                    Pair(w, h)
-                } catch (e: Exception) {
-                    null
+                val renderer = pdfRenderer
+                if (renderer != null) {
+                    try {
+                        val page = renderer.openPage(pageIndex)
+                        val targetW = StorageSettings.TARGET_MAX_WIDTH_PX
+                        val ratio = targetW.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                        val w = targetW
+                        val h = (page.height * ratio).roundToInt().coerceAtLeast(1)
+                        page.close()
+                        Pair(w, h)
+                    } catch (e: Exception) {
+                        null
+                    }
+                } else {
+                    val doc = pdDocument ?: return@synchronized null
+                    try {
+                        val (pw, ph) = getPdfBoxPageSizePts(doc, pageIndex)
+                        val targetW = StorageSettings.TARGET_MAX_WIDTH_PX
+                        val ratio = targetW.toFloat() / pw.coerceAtLeast(1f)
+                        val h = (ph * ratio).roundToInt().coerceAtLeast(1)
+                        Pair(targetW, h)
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
             }
         } else {
@@ -385,27 +605,78 @@ class DocumentRenderer(private val context: Context) {
         maxAllowedWidthPx: Int = StorageSettings.TARGET_MAX_WIDTH_PX
     ): Bitmap? {
         return synchronized(pdfLock) {
-            val renderer = pdfRenderer ?: return@synchronized null
-            try {
-                val page = renderer.openPage(pageIndex)
-                val safeW = targetWidthPx.coerceAtMost(maxAllowedWidthPx).coerceAtLeast(1)
-                val ratio = safeW.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                val targetHeight = (page.height * ratio).roundToInt().coerceAtLeast(1)
+            val renderer = pdfRenderer
+            if (renderer != null) {
+                try {
+                    val page = renderer.openPage(pageIndex)
+                    val safeW = targetWidthPx.coerceAtMost(maxAllowedWidthPx).coerceAtLeast(1)
+                    val ratio = safeW.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                    val targetHeight = (page.height * ratio).roundToInt().coerceAtLeast(1)
 
-                val bitmap = Bitmap.createBitmap(safeW, targetHeight, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
-                bitmap
-            } catch (_: OutOfMemoryError) {
-                pageCache.clear()
-                thumbnailCache.evictAll()
-                System.gc()
-                null
-            } catch (e: Exception) {
-                Log.e(TAG, "Error rendering PDF page $pageIndex", e)
-                null
+                    val bitmap = Bitmap.createBitmap(safeW, targetHeight, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    bitmap
+                } catch (_: OutOfMemoryError) {
+                    pageCache.clear()
+                    thumbnailCache.evictAll()
+                    System.gc()
+                    null
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error rendering PDF page $pageIndex", e)
+                    null
+                }
+            } else {
+                renderPdfBoxBitmap(pageIndex, targetWidthPx, maxAllowedWidthPx)
             }
+        }
+    }
+
+    private fun getPdfBoxPageSizePts(doc: PDDocument, pageIndex: Int): Pair<Float, Float> {
+        val pdPage = doc.getPage(pageIndex)
+        val box = pdPage.cropBox ?: pdPage.mediaBox
+        val rot = ((pdPage.rotation % 360) + 360) % 360
+        val w = (if (rot == 90 || rot == 270) box.height else box.width).coerceAtLeast(1f)
+        val h = (if (rot == 90 || rot == 270) box.width else box.height).coerceAtLeast(1f)
+        return w to h
+    }
+
+    private fun renderPdfBoxBitmap(
+        pageIndex: Int,
+        targetWidthPx: Int,
+        maxAllowedWidthPx: Int
+    ): Bitmap? {
+        val doc = pdDocument ?: return null
+        val boxRenderer = pdfBoxRenderer ?: return null
+        return try {
+            val (pageW, pageH) = getPdfBoxPageSizePts(doc, pageIndex)
+            val safeW = targetWidthPx.coerceAtMost(maxAllowedWidthPx).coerceAtLeast(1)
+            val ratio = safeW.toFloat() / pageW
+            val targetH = (pageH * ratio).roundToInt().coerceAtLeast(1)
+            val dpi = ((safeW.toFloat() / pageW) * 72f).coerceIn(18f, 300f)
+            val rendered = runCatching {
+                boxRenderer.renderImageWithDPI(pageIndex, dpi, ImageType.ARGB)
+            }.getOrNull() ?: renderPdfPageFallbackBitmap(doc.getPage(pageIndex), safeW)
+                ?: return null
+
+            if (rendered.width == safeW && rendered.height == targetH) {
+                rendered
+            } else {
+                val scaled = Bitmap.createScaledBitmap(rendered, safeW, targetH, true)
+                if (scaled !== rendered && !rendered.isRecycled) {
+                    rendered.recycle()
+                }
+                scaled
+            }
+        } catch (_: OutOfMemoryError) {
+            pageCache.clear()
+            thumbnailCache.evictAll()
+            System.gc()
+            null
+        } catch (t: Throwable) {
+            Log.e(TAG, "Error rendering PDFBox page $pageIndex", t)
+            null
         }
     }
 
@@ -488,6 +759,12 @@ class DocumentRenderer(private val context: Context) {
                 parcelFileDescriptor?.close()
             } catch (ignored: Exception) {}
             parcelFileDescriptor = null
+
+            try {
+                pdDocument?.close()
+            } catch (ignored: Exception) {}
+            pdDocument = null
+            pdfBoxRenderer = null
         }
 
         pageCount = 0

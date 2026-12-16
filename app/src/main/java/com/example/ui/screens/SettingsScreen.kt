@@ -84,6 +84,9 @@ import com.example.BuildConfig
 import com.example.data.ai.AiKeyStoreManager
 import com.example.data.ai.AiSettingsState
 import com.example.data.ai.GeminiModelOption
+import com.example.data.ai.ScannedPageReaderMode
+import com.example.data.ai.TesseractDownloadUiState
+import com.example.data.ai.TesseractLanguage
 import com.example.data.util.AppThemeMode
 import com.example.data.util.BackupPrefsState
 import com.example.data.util.BackupRestoreMode
@@ -151,6 +154,11 @@ fun SettingsScreen(
     onSelectAiModel: (GeminiModelOption) -> Unit = {},
     onToggleAiWifiOnly: (Boolean) -> Unit = {},
     onToggleAiCutAutomatically: (Boolean) -> Unit = {},
+    tesseractState: TesseractDownloadUiState = TesseractDownloadUiState(),
+    onSelectAiReaderMode: (ScannedPageReaderMode) -> Unit = {},
+    onDownloadTesseractLang: (TesseractLanguage) -> Unit = {},
+    onCancelTesseractDownload: (TesseractLanguage) -> Unit = {},
+    onRemoveTesseractLang: (TesseractLanguage) -> Unit = {},
     onRemoveAiKey: () -> Unit = {},
     onDismissAiModelNotice: () -> Unit = {}
 ) {
@@ -266,11 +274,16 @@ fun SettingsScreen(
                     aiSettings = aiSettings,
                     initialKeyText = initialAiKeyText,
                     keyTestState = aiKeyTestState,
+                    tesseractState = tesseractState,
                     onSaveKey = onSaveAiKey,
                     onTestKey = onTestAiKey,
                     onSelectModel = onSelectAiModel,
                     onToggleWifiOnly = onToggleAiWifiOnly,
                     onToggleCutAutomatically = onToggleAiCutAutomatically,
+                    onSelectReaderMode = onSelectAiReaderMode,
+                    onDownloadTesseractLang = onDownloadTesseractLang,
+                    onCancelTesseractDownload = onCancelTesseractDownload,
+                    onRemoveTesseractLang = onRemoveTesseractLang,
                     onRemoveKey = onRemoveAiKey,
                     onDismissModelSwitchedNotice = onDismissAiModelNotice
                 )

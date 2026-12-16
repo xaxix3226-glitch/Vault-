@@ -17,6 +17,7 @@ class StudyVaultApplication : Application(), ImageLoaderFactory {
         PDFBoxResourceLoader.init(this)
         CrashRecoveryManager.installGlobalHandler(this)
         AiKeyStoreManager.refreshState(this)
+        com.example.data.ai.TesseractOcrManager.refreshState(this)
         AiImportQueueManager.ensureEnqueuedIfPending(this)
     }
 

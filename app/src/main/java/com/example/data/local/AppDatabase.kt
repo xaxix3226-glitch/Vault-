@@ -19,6 +19,7 @@ import com.example.data.local.dao.StatsDao
 import com.example.data.local.dao.SubjectDao
 import com.example.data.local.dao.TopicDao
 import com.example.data.local.entity.AiCachedDocumentEntity
+import com.example.data.local.entity.AiCachedGeminiRequestEntity
 import com.example.data.local.entity.AiImportJobEntity
 import com.example.data.local.entity.AiImportPaperEntity
 import com.example.data.local.entity.AiImportResultEntity
@@ -51,9 +52,10 @@ import com.example.ui.theme.SubjectColorPalette
         AiImportJobEntity::class,
         AiImportPaperEntity::class,
         AiImportResultEntity::class,
-        AiCachedDocumentEntity::class
+        AiCachedDocumentEntity::class,
+        AiCachedGeminiRequestEntity::class
     ],
-    version = 21,
+    version = 24,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -563,6 +565,42 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_21_22 = object : Migration(21, 22) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_cached_gemini_requests` (
+                        `paperHash` TEXT NOT NULL,
+                        `requestText` TEXT NOT NULL,
+                        `labelsJson` TEXT NOT NULL,
+                        `notes` TEXT DEFAULT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`paperHash`, `requestText`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_22_23 = object : Migration(22, 23) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `questions` ADD COLUMN `isDone` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `outlineSummary` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `outlineNotice` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `referenceNotice` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `suggestedRefPage` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `extraQuestionPagesCsv` TEXT DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `readEngineLabel` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `secondsPerPage` REAL DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `ocrTag` TEXT DEFAULT NULL")
+            }
+        }
+
         val ALL_MIGRATIONS = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
@@ -583,10 +621,13 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_17_18,
             MIGRATION_18_19,
             MIGRATION_19_20,
-            MIGRATION_20_21
+            MIGRATION_20_21,
+            MIGRATION_21_22,
+            MIGRATION_22_23,
+            MIGRATION_23_24
         )
 
-        const val DATABASE_VERSION = 21
+        const val DATABASE_VERSION = 24
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {

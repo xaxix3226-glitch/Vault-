@@ -67,6 +67,7 @@ android {
     unitTests {
       isIncludeAndroidResources = true
       all {
+        it.maxHeapSize = "2048m"
         val homeM2 = file("${System.getProperty("user.home")}/.m2/repository/org/robolectric")
         val preCachedDir = file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
         if (!homeM2.exists() && preCachedDir.exists()) {
@@ -140,6 +141,7 @@ dependencies {
   implementation(libs.okhttp)
   implementation(libs.pdfbox.android)
   implementation(libs.mlkit.text.recognition)
+  implementation(libs.tesseract4android)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

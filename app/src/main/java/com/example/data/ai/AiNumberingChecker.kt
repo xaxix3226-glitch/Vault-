@@ -23,7 +23,7 @@ data class NumberingCheckReport(
 object AiNumberingChecker {
 
     private val QUESTION_KEYWORD_REGEX =
-        Regex("""^(?i)question\s+(\d+(?:\.\d+)*)""")
+        Regex("""^(?i)(?:question|vraag)(?:\s*/\s*(?:question|vraag))?\s+(\d+(?:\.\d+)*)""")
 
     private val HIERARCHICAL_NUMBER_REGEX =
         Regex("""^(\d+(?:\.\d+)+)""")
@@ -84,9 +84,20 @@ object AiNumberingChecker {
         }.map { it.displayText }
 
         // 2. Memo too wide: a number in the memo that is not in the question and is not a
-        //    child of one (for example 1.6 or Question 3).
+        //    child of one (for example 1.6 or Question 3). If the question lists sub-questions
+        //    (e.g. 1.1, 1.2), the parent "Question 1" heading does not cover unrelated sibling 1.6.
+        val qRootsWithSubQuestions = qNumbers
+            .filter { it.segments.size >= 2 }
+            .map { it.segments[0] }
+            .toSet()
         val extraInMemo = mNumbers.filter { mNum ->
-            qNumbers.none { qNum -> isSameOrChild(candidate = mNum, parent = qNum) }
+            qNumbers.none { qNum ->
+                if (qNum.segments.size == 1 && mNum.segments.size >= 2 && qNum.segments[0] in qRootsWithSubQuestions) {
+                    false
+                } else {
+                    isSameOrChild(candidate = mNum, parent = qNum)
+                }
+            }
         }.map { it.displayText }
 
         // 3. Question gaps: sub-numbers at one level must run without gaps (1.1, 1.2, 1.4 -> 1.3).
@@ -219,7 +230,7 @@ object AiNumberingChecker {
         return segments
     }
 
-    private fun looksLikeMeasurementOrValue(remainder: String): Boolean {
+    fun looksLikeMeasurementOrValue(remainder: String): Boolean {
         if (remainder.isEmpty()) return false
         val first = remainder[0]
         // e.g. "1.15)" or "1.1: ..." or "1.1. Text" are numbering delimiters

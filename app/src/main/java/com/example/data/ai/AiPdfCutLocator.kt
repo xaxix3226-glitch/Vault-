@@ -3,6 +3,9 @@ package com.example.data.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.Path
+import android.graphics.PointF
 import androidx.annotation.VisibleForTesting
 import com.example.data.local.dao.AiImportDao
 import com.example.data.local.entity.AiCachedDocumentEntity
@@ -15,7 +18,13 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.contentstream.PDFGraphicsStreamEngine
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImage
+import com.tom_roush.pdfbox.rendering.ImageType
 import com.tom_roush.pdfbox.rendering.PDFRenderer
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
@@ -41,10 +50,18 @@ data class PaperTextLine(
     val bottom: Float
 )
 
+data class VisualRegionY(
+    val top: Float,
+    val bottom: Float,
+    val isFullPageBackground: Boolean = false
+)
+
 data class PaperPageText(
     val pageNumber: Int,
     val usedOcr: Boolean,
-    val lines: List<PaperTextLine>
+    val lines: List<PaperTextLine>,
+    val visualRegionsY: List<VisualRegionY> = emptyList(),
+    val ocrEngine: String = if (usedOcr) AiPdfCutLocator.OCR_ENGINE_MLKIT else AiPdfCutLocator.OCR_ENGINE_TEXT
 )
 
 data class ExtractedPaperDocument(
@@ -54,8 +71,16 @@ data class ExtractedPaperDocument(
     val usedOcr: Boolean,
     val pages: List<PaperPageText>,
     val lineById: Map<String, PaperTextLine>,
-    val fallbackWholePagesOnly: Boolean = false
-)
+    val fallbackWholePagesOnly: Boolean = false,
+    val readDurationMs: Long = 0L
+) {
+    val primaryReadEngineLabel: String
+        get() = when {
+            pages.any { it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT } -> "Read by Tesseract"
+            usedOcr || pages.any { it.usedOcr || it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_MLKIT } -> "Read by ML Kit"
+            else -> "Read as text"
+        }
+}
 
 data class OcrRawLine(
     val text: String,
@@ -82,10 +107,14 @@ data class LineCutResolution(
     val isWholePages: Boolean = false
 )
 
+class LockedPdfException(message: String = "This PDF is locked") : Exception(message)
+
+class DamagedPdfException(message: String = "This PDF can't be opened") : Exception(message)
+
 /**
  * Reads papers and memos on-device (before any Gemini request):
- * - Digital PDF pages via pdfbox-android (`TextPosition`), grouping into top-to-bottom, column-aware lines.
- * - Scanned PDF pages (< 20 chars or > 30% non-standard characters) & image files via bundled offline ML Kit OCR.
+ * - Digital PDF pages via pdfbox-android (`TextPosition`), filtering out non-axis-aligned watermarks and junk lines, grouping into top-to-bottom, column-aware lines.
+ * - Scanned PDF pages (< 150 non-junk characters) & image files via bundled offline ML Kit OCR.
  * - Assigns 1-based line IDs `p{page}-l{line}` per page with normalized `top`/`bottom` fractions (`0f..1f`).
  * - Caches extracted lines in Room per SHA-256 content hash so unchanged files are never re-read.
  * - Resolves exact cuts (1% above start line to 1% above next line) or Whole pages (skipping last page if next line is in top 10%).
@@ -93,6 +122,8 @@ data class LineCutResolution(
 object AiPdfCutLocator {
 
     const val MIN_DIGITAL_PDF_CHARS = 20
+    const val MIN_NON_JUNK_PDF_CHARS = 150
+    const val EXTRACTION_CACHE_VERSION = 3
     const val MAX_GARBAGE_CHAR_RATIO = 0.30
     const val MAX_SPAN_PAGES = 8
     const val ONE_PERCENT_MARGIN = 0.01f
@@ -100,6 +131,12 @@ object AiPdfCutLocator {
     private const val LINE_BASELINE_TOLERANCE_PT = 4.5f
     private const val MIN_SAME_PAGE_GAP = 0.012f
     const val OCR_RENDER_WIDTH_PX = 1500
+    const val TALL_IMAGE_THRESHOLD_PX = 2500
+    const val TALL_STRIP_TARGET_HEIGHT_PX = 1500
+    const val TALL_STRIP_OVERLAP_PX = 180
+    const val OCR_ENGINE_TEXT = "text"
+    const val OCR_ENGINE_MLKIT = "mlkit"
+    const val OCR_ENGINE_TESSERACT = "tesseract"
 
     private val initialized = AtomicBoolean(false)
 
@@ -141,6 +178,9 @@ object AiPdfCutLocator {
     private var ocrRecognizerOverride: OcrPageRecognizer? = null
 
     @Volatile
+    private var tesseractRecognizerOverride: OcrPageRecognizer? = null
+
+    @Volatile
     private var pdfExtractionFailureForTesting: Boolean = false
 
     private val _diskReadCount = AtomicInteger(0)
@@ -149,6 +189,11 @@ object AiPdfCutLocator {
     @VisibleForTesting
     fun setOcrRecognizerForTesting(recognizer: OcrPageRecognizer?) {
         ocrRecognizerOverride = recognizer
+    }
+
+    @VisibleForTesting
+    fun setTesseractRecognizerForTesting(recognizer: OcrPageRecognizer?) {
+        tesseractRecognizerOverride = recognizer
     }
 
     @VisibleForTesting
@@ -168,6 +213,98 @@ object AiPdfCutLocator {
     @VisibleForTesting
     fun getCacheHitCount(): Int = _cacheHitCount.get()
 
+    private fun getMlKitRecognizer(): OcrPageRecognizer = ocrRecognizerOverride ?: defaultOcrRecognizer
+
+    private fun getTesseractRecognizer(context: Context): OcrPageRecognizer =
+        tesseractRecognizerOverride ?: OcrPageRecognizer { bitmap ->
+            TesseractOcrManager.recognizeBitmap(context, bitmap)
+        }
+
+    internal fun recognizeBitmapHandlingTallStrips(
+        bitmap: Bitmap,
+        recognizer: OcrPageRecognizer
+    ): List<OcrRawLine> {
+        val totalW = bitmap.width
+        val totalH = bitmap.height
+        if (totalW <= 0 || totalH <= 0) return emptyList()
+        val tallThreshold = max(TALL_IMAGE_THRESHOLD_PX, (totalW * 1.80f).roundToInt())
+        if (totalH <= tallThreshold) {
+            return recognizer.recognizeLines(bitmap)
+        }
+
+        val step = (TALL_STRIP_TARGET_HEIGHT_PX - TALL_STRIP_OVERLAP_PX).coerceAtLeast(300)
+        val collected = mutableListOf<OcrRawLine>()
+        val overlapTolY = (20f / totalH.toFloat()).coerceAtLeast(0.008f)
+        var yStart = 0
+        var stripIndex = 0
+        while (yStart < totalH) {
+            val yEnd = min(totalH, yStart + TALL_STRIP_TARGET_HEIGHT_PX)
+            val stripH = (yEnd - yStart).coerceAtLeast(1)
+            val stripBitmap = Bitmap.createBitmap(bitmap, 0, yStart, totalW, stripH)
+            val stripLines = try {
+                recognizer.recognizeLines(stripBitmap)
+            } finally {
+                if (stripBitmap !== bitmap && !stripBitmap.isRecycled) {
+                    stripBitmap.recycle()
+                }
+            }
+            val overlapTopBound = if (stripIndex > 0) yStart.toFloat() / totalH.toFloat() else -1f
+            val overlapBottomBound = if (stripIndex > 0) {
+                (yStart + TALL_STRIP_OVERLAP_PX).toFloat() / totalH.toFloat()
+            } else {
+                -1f
+            }
+
+            for (raw in stripLines) {
+                val txt = raw.text.trim()
+                if (txt.isEmpty()) continue
+                val fullTop = ((yStart + raw.top * stripH) / totalH.toFloat()).coerceIn(0f, 1f)
+                val fullBottom = ((yStart + raw.bottom * stripH) / totalH.toFloat()).coerceIn(fullTop, 1f)
+                val fullMid = (fullTop + fullBottom) * 0.5f
+
+                if (stripIndex > 0 && fullTop <= overlapBottomBound + overlapTolY && fullBottom >= overlapTopBound - overlapTolY) {
+                    val normNew = txt.lowercase().replace(Regex("""\s+"""), " ")
+                    val duplicateIdx = collected.indexOfFirst { existing ->
+                        val exMid = (existing.top + existing.bottom) * 0.5f
+                        if (abs(exMid - fullMid) > overlapTolY) return@indexOfFirst false
+                        val normOld = existing.text.lowercase().replace(Regex("""\s+"""), " ")
+                        normOld == normNew ||
+                            (normOld.length >= 4 && normNew.contains(normOld)) ||
+                            (normNew.length >= 4 && normOld.contains(normNew))
+                    }
+                    if (duplicateIdx >= 0) {
+                        if (txt.length > collected[duplicateIdx].text.length) {
+                            collected[duplicateIdx] = OcrRawLine(
+                                text = txt,
+                                left = raw.left,
+                                top = fullTop,
+                                right = raw.right,
+                                bottom = fullBottom
+                            )
+                        }
+                        continue
+                    }
+                }
+
+                collected.add(
+                    OcrRawLine(
+                        text = txt,
+                        left = raw.left,
+                        top = fullTop,
+                        right = raw.right,
+                        bottom = fullBottom
+                    )
+                )
+            }
+
+            if (yEnd >= totalH) break
+            yStart += step
+            stripIndex++
+        }
+
+        return collected.sortedWith(compareBy({ it.top }, { it.left }))
+    }
+
     fun ensureInitialized(context: Context) {
         if (initialized.compareAndSet(false, true)) {
             runCatching {
@@ -176,13 +313,20 @@ object AiPdfCutLocator {
         }
     }
 
+    private val DOWNLOAD_BANNER_BOILERPLATE_REGEX = Regex(
+        """(?i)(downloaded\s+from\s+matric\s+(?:exam\s+papers|study\s+guides)|search\s+for\s+["“']?matric\s+past\s+papers["”']?|ultradeep\.co\.za|tvetpapers\.co\.za|mynated\.co\.za)"""
+    )
+
     /**
      * Checks whether extracted digital PDF text on a page counts as scanned:
-     * fewer than 20 characters of text OR > 30% characters are not letters, digits,
-     * spaces, or common punctuation.
+     * fewer than 20 characters of text (excluding download-site header/footer banners)
+     * OR > 30% characters are not letters, digits, spaces, or common punctuation.
      */
     fun isScannedPageText(rawText: String): Boolean {
-        val trimmed = rawText.trim()
+        val trimmed = DOWNLOAD_BANNER_BOILERPLATE_REGEX
+            .replace(rawText, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
         if (trimmed.length < MIN_DIGITAL_PDF_CHARS) return true
         val badChars = trimmed.count { !isReadableCharacter(it) }
         val ratio = badChars.toDouble() / trimmed.length.toDouble()
@@ -196,6 +340,23 @@ object AiPdfCutLocator {
             ch == '\u2013' || ch == '\u2014' || ch == '\u2212' || ch == '\u00D7' ||
             ch == '\u00F7' || ch == '\u00B0' || ch == '\u2022' || ch == '\u2264' ||
             ch == '\u2265' || ch == '\u2248' || ch == '\u03C0'
+    }
+
+    /**
+     * Checks if a glyph is axis-aligned (within 3 degrees of 0, 90, 180, or 270 degrees).
+     * Used to filter out diagonal watermarks (such as "UltraDeep.co.za" at 45 degrees).
+     */
+    fun isAxisAlignedGlyph(matrix: com.tom_roush.pdfbox.util.Matrix?): Boolean {
+        if (matrix == null) return true
+        val x = matrix.scaleX.toDouble()
+        val y = matrix.shearY.toDouble()
+        if (x == 0.0 && y == 0.0) return true
+        val angleRad = kotlin.math.atan2(y, x)
+        val angleDeg = Math.toDegrees(angleRad)
+        val normalizedDeg = ((angleDeg % 360.0) + 360.0) % 360.0
+        val rem = normalizedDeg % 90.0
+        val dist = minOf(rem, 90.0 - rem)
+        return dist <= 3.0
     }
 
     /**
@@ -226,13 +387,15 @@ object AiPdfCutLocator {
 
     /**
      * Loads extracted lines from Room if the SHA-256 file hash matches, otherwise reads
-     * on-device (PDFBox + offline ML Kit OCR where needed) and caches the result in Room.
+     * on-device (PDFBox + offline ML Kit or Tesseract OCR where configured) and caches the result in Room.
      */
     suspend fun readOrLoadCachedDocument(
         context: Context,
         dao: AiImportDao,
         files: List<File>,
-        isPdf: Boolean
+        isPdf: Boolean,
+        readerMode: ScannedPageReaderMode = AiKeyStoreManager.getEffectiveScannedPageReaderMode(context),
+        onPageProgress: (suspend (done: Int, total: Int) -> Unit)? = null
     ): ExtractedPaperDocument {
         val existingFiles = files.filter { it.exists() && it.length() > 0L }
         if (existingFiles.isEmpty()) {
@@ -246,11 +409,26 @@ object AiPdfCutLocator {
             )
         }
 
+        val effectiveMode = if (
+            TesseractOcrManager.hasAnyLanguage(context) || tesseractRecognizerOverride != null
+        ) {
+            readerMode
+        } else {
+            ScannedPageReaderMode.ML_KIT_ONLY
+        }
+
         val hash = computeDocumentHash(existingFiles, isPdf)
         val cached = dao.getCachedDocumentByHash(hash)
         if (cached != null) {
             val decoded = decodeCachedPagesJson(cached)
-            if (decoded != null) {
+            val cacheEngineMismatch = decoded != null && when (effectiveMode) {
+                ScannedPageReaderMode.TESSERACT_ONLY ->
+                    decoded.pages.any { it.usedOcr && it.ocrEngine != OCR_ENGINE_TESSERACT }
+                ScannedPageReaderMode.ML_KIT_ONLY ->
+                    decoded.pages.any { it.ocrEngine == OCR_ENGINE_TESSERACT }
+                ScannedPageReaderMode.ML_KIT_THEN_TESSERACT -> false
+            }
+            if (decoded != null && !cacheEngineMismatch) {
                 _cacheHitCount.incrementAndGet()
                 return decoded
             }
@@ -261,7 +439,9 @@ object AiPdfCutLocator {
             context = context,
             files = existingFiles,
             isPdf = isPdf,
-            contentHash = hash
+            contentHash = hash,
+            readerMode = effectiveMode,
+            onPageProgress = onPageProgress
         )
         if (extracted.pageCount > 0 && !extracted.fallbackWholePagesOnly) {
             dao.upsertCachedDocument(
@@ -270,7 +450,7 @@ object AiPdfCutLocator {
                     isPdf = isPdf,
                     pageCount = extracted.pageCount,
                     usedOcr = extracted.usedOcr,
-                    pagesJson = encodePagesJson(extracted.pages),
+                    pagesJson = encodePagesJson(extracted.pages, extracted.readDurationMs),
                     updatedAt = System.currentTimeMillis()
                 )
             )
@@ -280,7 +460,8 @@ object AiPdfCutLocator {
 
     private data class DocumentExtractionResult(
         val pages: List<PaperPageText>,
-        val fallbackWholePagesOnly: Boolean
+        val fallbackWholePagesOnly: Boolean,
+        val readDurationMs: Long = 0L
     )
 
     /**
@@ -290,19 +471,32 @@ object AiPdfCutLocator {
         context: Context,
         files: List<File>,
         isPdf: Boolean,
-        contentHash: String = computeDocumentHash(files, isPdf)
+        contentHash: String = computeDocumentHash(files, isPdf),
+        readerMode: ScannedPageReaderMode = AiKeyStoreManager.getEffectiveScannedPageReaderMode(context)
     ): ExtractedPaperDocument {
         if (files.isEmpty()) {
             return ExtractedPaperDocument(contentHash, isPdf, 0, false, emptyList(), emptyMap())
         }
         ensureInitialized(context)
 
-        val ocr = ocrRecognizerOverride ?: defaultOcrRecognizer
-        val extraction = if (isPdf) {
-            extractPdfDocumentPages(context, files.first(), ocr)
+        val effectiveMode = if (
+            TesseractOcrManager.hasAnyLanguage(context) || tesseractRecognizerOverride != null
+        ) {
+            readerMode
         } else {
-            extractImageDocumentPages(files, ocr)
+            ScannedPageReaderMode.ML_KIT_ONLY
         }
+        val useTesseractDirectly = effectiveMode == ScannedPageReaderMode.TESSERACT_ONLY
+        val ocr = if (useTesseractDirectly) getTesseractRecognizer(context) else getMlKitRecognizer()
+        val engineId = if (useTesseractDirectly) OCR_ENGINE_TESSERACT else OCR_ENGINE_MLKIT
+        val startNs = System.nanoTime()
+
+        val extraction = if (isPdf) {
+            extractPdfDocumentPagesSync(context, files.first(), ocr, engineId, onPageProgress = null)
+        } else {
+            extractImageDocumentPages(files, ocr, engineId)
+        }
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
 
         val lineMap = LinkedHashMap<String, PaperTextLine>()
         extraction.pages.forEach { page ->
@@ -318,14 +512,61 @@ object AiPdfCutLocator {
             usedOcr = extraction.pages.any { it.usedOcr } || extraction.fallbackWholePagesOnly,
             pages = extraction.pages,
             lineById = lineMap,
-            fallbackWholePagesOnly = extraction.fallbackWholePagesOnly
+            fallbackWholePagesOnly = extraction.fallbackWholePagesOnly,
+            readDurationMs = elapsedMs
         )
     }
 
-    private fun extractPdfDocumentPages(
+    private suspend fun extractDocumentFromDisk(
+        context: Context,
+        files: List<File>,
+        isPdf: Boolean,
+        contentHash: String,
+        readerMode: ScannedPageReaderMode,
+        onPageProgress: (suspend (done: Int, total: Int) -> Unit)?
+    ): ExtractedPaperDocument {
+        if (files.isEmpty()) {
+            return ExtractedPaperDocument(contentHash, isPdf, 0, false, emptyList(), emptyMap())
+        }
+        ensureInitialized(context)
+
+        val useTesseractDirectly = readerMode == ScannedPageReaderMode.TESSERACT_ONLY
+        val ocr = if (useTesseractDirectly) getTesseractRecognizer(context) else getMlKitRecognizer()
+        val engineId = if (useTesseractDirectly) OCR_ENGINE_TESSERACT else OCR_ENGINE_MLKIT
+        val startNs = System.nanoTime()
+
+        val extraction = if (isPdf) {
+            extractPdfDocumentPagesSuspend(context, files.first(), ocr, engineId, onPageProgress)
+        } else {
+            extractImageDocumentPages(files, ocr, engineId)
+        }
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+
+        val lineMap = LinkedHashMap<String, PaperTextLine>()
+        extraction.pages.forEach { page ->
+            page.lines.forEach { line ->
+                lineMap[line.id] = line
+            }
+        }
+
+        return ExtractedPaperDocument(
+            contentHash = contentHash,
+            isPdf = isPdf,
+            pageCount = extraction.pages.size,
+            usedOcr = extraction.pages.any { it.usedOcr } || extraction.fallbackWholePagesOnly,
+            pages = extraction.pages,
+            lineById = lineMap,
+            fallbackWholePagesOnly = extraction.fallbackWholePagesOnly,
+            readDurationMs = elapsedMs
+        )
+    }
+
+    private fun extractPdfDocumentPagesSync(
         context: Context,
         pdfFile: File,
-        ocr: OcrPageRecognizer
+        ocr: OcrPageRecognizer,
+        ocrEngineId: String,
+        onPageProgress: ((done: Int, total: Int) -> Unit)?
     ): DocumentExtractionResult {
         if (!pdfFile.exists() || pdfFile.length() <= 0L) {
             return DocumentExtractionResult(emptyList(), fallbackWholePagesOnly = false)
@@ -339,118 +580,130 @@ object AiPdfCutLocator {
                 val pageCount = document.numberOfPages
                 if (pageCount <= 0) return@use DocumentExtractionResult(emptyList(), false)
 
-                val digitalPages = ArrayList<Triple<Int, String, List<VisualSegment>>>(pageCount)
-                for (pageNum in 1..pageCount) {
-                    val pageObj = document.getPage(pageNum - 1)
-                    val fallbackW = pageObj.mediaBox?.width?.takeIf { it > 0f } ?: 595f
-                    val fallbackH = pageObj.mediaBox?.height?.takeIf { it > 0f } ?: 842f
-                    val positions = mutableListOf<TextPosition>()
-                    val writer = StringWriter()
-                    val stripper = object : PDFTextStripper() {
-                        init {
-                            sortByPosition = true
-                            startPage = pageNum
-                            endPage = pageNum
-                        }
-
-                        override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
-                            if (textPositions != null) {
-                                positions.addAll(textPositions)
-                            }
-                            super.writeString(text, textPositions)
-                        }
-                    }
-                    stripper.writeText(document, writer)
-
-                    val pageW = positions.firstOrNull { it.pageWidth > 0f }?.pageWidth ?: fallbackW
-                    val pageH = positions.firstOrNull { it.pageHeight > 0f }?.pageHeight ?: fallbackH
-                    val segments = buildVisualLinesFromPositions(positions, pageW, pageH)
-                    val joinedText = if (segments.isNotEmpty()) {
-                        segments.joinToString("\n") { it.text }
-                    } else {
-                        writer.toString()
-                    }
-                    digitalPages.add(Triple(pageNum, joinedText, segments))
-                }
-
-                if (digitalPages.isEmpty()) return@use DocumentExtractionResult(emptyList(), false)
-
-                val needsAnyOcr = digitalPages.any { (_, rawText, segments) ->
-                    isScannedPageText(rawText) || segments.isEmpty()
-                }
-
-                val renderer = if (needsAnyOcr) {
-                    DocumentRenderer(context).let { r ->
-                        if (r.openCachedPdf(pdfFile) is DocumentLoadResult.Success) {
-                            r
-                        } else {
-                            r.close()
-                            null
-                        }
-                    }
-                } else {
-                    null
-                }
+                val pageTexts = ArrayList<PaperPageText>(pageCount)
+                var renderer: DocumentRenderer? = null
                 val pdfBoxRenderer by lazy { PDFRenderer(document) }
                 var anyOcrFailed = false
 
                 try {
-                    val pageTexts = digitalPages.map { (pageNum, rawText, segments) ->
-                        val pageScanned = isScannedPageText(rawText) || segments.isEmpty()
-                        if (!pageScanned) {
-                            val numbered = segments.mapIndexed { idx, seg ->
-                                PaperTextLine(
-                                    id = "p$pageNum-l${idx + 1}",
-                                    page = pageNum,
-                                    lineNumber = idx + 1,
-                                    text = seg.text,
-                                    top = seg.top,
-                                    bottom = seg.bottom
-                                )
-                            }
-                            PaperPageText(
-                                pageNumber = pageNum,
-                                usedOcr = false,
-                                lines = numbered
-                            )
-                        } else {
-                            val ocrLines = try {
-                                val mediaW = document.getPage(pageNum - 1).mediaBox?.width?.takeIf { it > 0f } ?: 595f
-                                val dpiFor1500Px = (OCR_RENDER_WIDTH_PX.toFloat() / mediaW * 72f).coerceIn(72f, 240f)
-                                val bmp = renderer?.takeIf { pageNum - 1 < it.pageCount }
-                                    ?.renderPageForOcr(pageNum - 1, OCR_RENDER_WIDTH_PX)
-                                    ?: runCatching { pdfBoxRenderer.renderImageWithDPI(pageNum - 1, dpiFor1500Px) }.getOrNull()
-                                if (bmp != null) {
-                                    try {
-                                        orderOcrLines(ocr.recognizeLines(bmp))
-                                    } finally {
-                                        if (!bmp.isRecycled) bmp.recycle()
+                    val chunkSize = if (pageCount > 80) 10 else pageCount
+                    var startPage = 1
+                    while (startPage <= pageCount) {
+                        val endPage = min(startPage + chunkSize - 1, pageCount)
+                        for (pageNum in startPage..endPage) {
+                            val pageObj = document.getPage(pageNum - 1)
+                            val fallbackW = pageObj.mediaBox?.width?.takeIf { it > 0f } ?: 595f
+                            val fallbackH = pageObj.mediaBox?.height?.takeIf { it > 0f } ?: 842f
+                            val filteredPositions = mutableListOf<TextPosition>()
+                            val writer = StringWriter()
+                            val stripper = object : PDFTextStripper() {
+                                init {
+                                    sortByPosition = true
+                                    this.startPage = pageNum
+                                    this.endPage = pageNum
+                                }
+
+                                override fun processTextPosition(text: TextPosition?) {
+                                    if (text != null && isAxisAlignedGlyph(text.textMatrix)) {
+                                        filteredPositions.add(text)
+                                        super.processTextPosition(text)
                                     }
-                                } else {
+                                }
+                            }
+                            stripper.writeText(document, writer)
+
+                            val pageW = filteredPositions.firstOrNull { it.pageWidth > 0f }?.pageWidth ?: fallbackW
+                            val pageH = filteredPositions.firstOrNull { it.pageHeight > 0f }?.pageHeight ?: fallbackH
+                            val segments = buildVisualLinesFromPositions(filteredPositions, pageW, pageH)
+
+                            // Delete junk lines from the page after watermark filtering
+                            val nonJunkSegments = segments.filter { !AiQuestionFinder.isJunkLine(it.text) }
+                            val nonJunkCharCount = nonJunkSegments.sumOf { it.text.trim().length }
+                            val pageScanned = nonJunkCharCount < MIN_NON_JUNK_PDF_CHARS
+                            val visualRegions = detectPageVisualRegions(pageObj)
+
+                            if (!pageScanned) {
+                                val numbered = nonJunkSegments.mapIndexed { idx, seg ->
+                                    PaperTextLine(
+                                        id = "p$pageNum-l${idx + 1}",
+                                        page = pageNum,
+                                        lineNumber = idx + 1,
+                                        text = seg.text,
+                                        top = seg.top,
+                                        bottom = seg.bottom
+                                    )
+                                }
+                                pageTexts.add(
+                                    PaperPageText(
+                                        pageNumber = pageNum,
+                                        usedOcr = false,
+                                        lines = numbered,
+                                        visualRegionsY = visualRegions,
+                                        ocrEngine = OCR_ENGINE_TEXT
+                                    )
+                                )
+                            } else {
+                                if (renderer == null) {
+                                    renderer = DocumentRenderer(context).let { r ->
+                                        if (r.openCachedPdf(pdfFile) is DocumentLoadResult.Success) {
+                                            r
+                                        } else {
+                                            r.close()
+                                            null
+                                        }
+                                    }
+                                }
+                                val ocrLines = try {
+                                    val dpiFor1500Px = (OCR_RENDER_WIDTH_PX.toFloat() / fallbackW * 72f).coerceIn(72f, 240f)
+                                    val rBmp = runCatching {
+                                        renderer?.takeIf { pageNum - 1 < it.pageCount }?.renderPageForOcr(pageNum - 1, OCR_RENDER_WIDTH_PX)
+                                    }.getOrNull()
+                                    val bmp = rBmp
+                                        ?: runCatching {
+                                            pdfBoxRenderer.renderImageWithDPI(pageNum - 1, dpiFor1500Px, ImageType.ARGB)
+                                        }.getOrNull()
+                                        ?: DocumentRenderer.renderPdfPageFallbackBitmap(pageObj, OCR_RENDER_WIDTH_PX)
+                                    if (bmp != null) {
+                                        try {
+                                            orderOcrLines(recognizeBitmapHandlingTallStrips(bmp, ocr))
+                                        } finally {
+                                            if (!bmp.isRecycled) bmp.recycle()
+                                        }
+                                    } else {
+                                        anyOcrFailed = true
+                                        emptyList()
+                                    }
+                                } catch (_: Throwable) {
                                     anyOcrFailed = true
                                     emptyList()
                                 }
-                            } catch (_: Throwable) {
-                                anyOcrFailed = true
-                                emptyList()
-                            }
 
-                            val numbered = ocrLines.mapIndexed { idx, seg ->
-                                PaperTextLine(
-                                    id = "p$pageNum-l${idx + 1}",
-                                    page = pageNum,
-                                    lineNumber = idx + 1,
-                                    text = seg.text,
-                                    top = seg.top,
-                                    bottom = seg.bottom
+                                val cleanOcrLines = ocrLines.filter { !AiQuestionFinder.isJunkLine(it.text) }
+                                val numbered = cleanOcrLines.mapIndexed { idx, seg ->
+                                    PaperTextLine(
+                                        id = "p$pageNum-l${idx + 1}",
+                                        page = pageNum,
+                                        lineNumber = idx + 1,
+                                        text = seg.text,
+                                        top = seg.top,
+                                        bottom = seg.bottom
+                                    )
+                                }
+                                pageTexts.add(
+                                    PaperPageText(
+                                        pageNumber = pageNum,
+                                        usedOcr = true,
+                                        lines = numbered,
+                                        visualRegionsY = visualRegions,
+                                        ocrEngine = ocrEngineId
+                                    )
                                 )
                             }
-                            PaperPageText(
-                                pageNumber = pageNum,
-                                usedOcr = true,
-                                lines = numbered
-                            )
                         }
+                        if (pageCount > 80) {
+                            onPageProgress?.invoke(endPage, pageCount)
+                        }
+                        startPage = endPage + 1
                     }
                     DocumentExtractionResult(
                         pages = pageTexts,
@@ -460,8 +713,12 @@ object AiPdfCutLocator {
                     renderer?.close()
                 }
             }
-        } catch (_: Throwable) {
-            // PDFBox failed to start or parse -> count pages via DocumentRenderer and fall back to whole pages + Check cut
+        } catch (locked: InvalidPasswordException) {
+            throw LockedPdfException("This PDF is locked")
+        } catch (t: Throwable) {
+            if (t is LockedPdfException || t is DamagedPdfException) throw t
+            // Verify whether DocumentRenderer can still open the PDF -> whole-page fallback (Rule 6e),
+            // otherwise treat as unreadable damaged PDF (Rule 5).
             val fallbackRenderer = DocumentRenderer(context)
             val fallbackPageCount = try {
                 if (fallbackRenderer.openCachedPdf(pdfFile) is DocumentLoadResult.Success) {
@@ -470,9 +727,17 @@ object AiPdfCutLocator {
             } finally {
                 fallbackRenderer.close()
             }
+            if (fallbackPageCount <= 0 && !pdfExtractionFailureForTesting) {
+                throw DamagedPdfException("This PDF can't be opened")
+            }
             val safeCount = fallbackPageCount.coerceAtLeast(1)
             val blankOcrPages = (1..safeCount).map { pageNum ->
-                PaperPageText(pageNumber = pageNum, usedOcr = true, lines = emptyList())
+                PaperPageText(
+                    pageNumber = pageNum,
+                    usedOcr = true,
+                    lines = emptyList(),
+                    ocrEngine = ocrEngineId
+                )
             }
             DocumentExtractionResult(
                 pages = blankOcrPages,
@@ -481,9 +746,366 @@ object AiPdfCutLocator {
         }
     }
 
+    private suspend fun extractPdfDocumentPagesSuspend(
+        context: Context,
+        pdfFile: File,
+        ocr: OcrPageRecognizer,
+        ocrEngineId: String,
+        onPageProgress: (suspend (done: Int, total: Int) -> Unit)?
+    ): DocumentExtractionResult {
+        val bufferedProgress = mutableListOf<Pair<Int, Int>>()
+        val result = extractPdfDocumentPagesSync(context, pdfFile, ocr, ocrEngineId) { done, total ->
+            bufferedProgress.add(done to total)
+        }
+        if (onPageProgress != null) {
+            for ((done, total) in bufferedProgress) {
+                onPageProgress.invoke(done, total)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Bundle B Rule 4: When a PDF has zero detected question headings, retries OCR on the first
+     * 3 pages rotated 90, 180, and 270 degrees (rendering one page at a time & recycling bitmaps).
+     */
+    suspend fun tryFindHeadingsWithRotatedOcr(
+        context: Context,
+        dao: AiImportDao,
+        pdfFile: File,
+        doc: ExtractedPaperDocument,
+        readerMode: ScannedPageReaderMode = AiKeyStoreManager.getEffectiveScannedPageReaderMode(context)
+    ): ExtractedPaperDocument {
+        if (!doc.isPdf || doc.fallbackWholePagesOnly || doc.pageCount <= 0) return doc
+        if (!pdfFile.exists() || pdfFile.length() <= 0L) return doc
+        if (AiQuestionFinder.extractPaperOutline(doc).isNotEmpty()) return doc
+
+        ensureInitialized(context)
+        val useTesseract = readerMode == ScannedPageReaderMode.TESSERACT_ONLY &&
+            (TesseractOcrManager.hasAnyLanguage(context) || tesseractRecognizerOverride != null)
+        val ocr = if (useTesseract) getTesseractRecognizer(context) else getMlKitRecognizer()
+        val engineId = if (useTesseract) OCR_ENGINE_TESSERACT else OCR_ENGINE_MLKIT
+        val pagesToScan = min(3, doc.pageCount)
+        val updatedPages = doc.pages.toMutableList()
+        var improved = false
+
+        val renderer = DocumentRenderer(context).takeIf {
+            it.openCachedPdf(pdfFile) is DocumentLoadResult.Success
+        }
+        val pdDoc = runCatching { PDDocument.load(pdfFile) }.getOrNull()
+        val pdfBoxRenderer = pdDoc?.let { runCatching { PDFRenderer(it) }.getOrNull() }
+
+        try {
+            for (pageNum in 1..pagesToScan) {
+                val baseBmp = runCatching {
+                    renderer?.takeIf { pageNum - 1 < it.pageCount }?.renderPageForOcr(pageNum - 1, OCR_RENDER_WIDTH_PX)
+                }.getOrNull()
+                    ?: runCatching {
+                        val mediaW = pdDoc?.getPage(pageNum - 1)?.mediaBox?.width?.takeIf { it > 0f } ?: 595f
+                        val dpi = (OCR_RENDER_WIDTH_PX.toFloat() / mediaW * 72f).coerceIn(72f, 240f)
+                        pdfBoxRenderer?.renderImageWithDPI(pageNum - 1, dpi, ImageType.ARGB)
+                    }.getOrNull()
+                    ?: pdDoc?.let { d -> DocumentRenderer.renderPdfPageFallbackBitmap(d.getPage(pageNum - 1), OCR_RENDER_WIDTH_PX) }
+                    ?: continue
+
+                try {
+                    for (angle in listOf(90f, 180f, 270f)) {
+                        val matrix = Matrix().apply { postRotate(angle) }
+                        val rotated = Bitmap.createBitmap(
+                            baseBmp, 0, 0, baseBmp.width, baseBmp.height, matrix, true
+                        )
+                        val rotatedLines = try {
+                            orderOcrLines(recognizeBitmapHandlingTallStrips(rotated, ocr))
+                                .filter { !AiQuestionFinder.isJunkLine(it.text) }
+                                .mapIndexed { idx, seg ->
+                                    PaperTextLine(
+                                        id = "p$pageNum-l${idx + 1}",
+                                        page = pageNum,
+                                        lineNumber = idx + 1,
+                                        text = seg.text,
+                                        top = seg.top,
+                                        bottom = seg.bottom
+                                    )
+                                }
+                        } catch (_: Throwable) {
+                            emptyList()
+                        } finally {
+                            if (rotated !== baseBmp && !rotated.isRecycled) {
+                                rotated.recycle()
+                            }
+                        }
+                        if (rotatedLines.isNotEmpty() &&
+                            (1..20).any { n -> AiQuestionFinder.findHeadingsForMainQuestion(rotatedLines, n).isNotEmpty() }
+                        ) {
+                            val targetIdx = updatedPages.indexOfFirst { it.pageNumber == pageNum }
+                            val existingVisuals = updatedPages.getOrNull(targetIdx)?.visualRegionsY ?: emptyList()
+                            val newPage = PaperPageText(
+                                pageNumber = pageNum,
+                                usedOcr = true,
+                                lines = rotatedLines,
+                                visualRegionsY = existingVisuals,
+                                ocrEngine = engineId
+                            )
+                            if (targetIdx >= 0) {
+                                updatedPages[targetIdx] = newPage
+                            } else {
+                                updatedPages.add(newPage)
+                            }
+                            improved = true
+                            break
+                        }
+                    }
+                } finally {
+                    if (!baseBmp.isRecycled) baseBmp.recycle()
+                }
+            }
+        } finally {
+            renderer?.close()
+            runCatching { pdDoc?.close() }
+        }
+
+        if (!improved) return doc
+
+        val sortedPages = updatedPages.sortedBy { it.pageNumber }
+        val lineMap = LinkedHashMap<String, PaperTextLine>()
+        sortedPages.forEach { p -> p.lines.forEach { l -> lineMap[l.id] = l } }
+        val updatedDoc = doc.copy(
+            usedOcr = true,
+            pages = sortedPages,
+            lineById = lineMap
+        )
+        if (updatedDoc.contentHash.isNotBlank()) {
+            dao.upsertCachedDocument(
+                AiCachedDocumentEntity(
+                    contentHash = updatedDoc.contentHash,
+                    isPdf = updatedDoc.isPdf,
+                    pageCount = updatedDoc.pageCount,
+                    usedOcr = updatedDoc.usedOcr,
+                    pagesJson = encodePagesJson(sortedPages, updatedDoc.readDurationMs),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+        return updatedDoc
+    }
+
+    /**
+     * Computes which scanned pages (`page.usedOcr == true`) should contain [requestedLabel]
+     * based on neighboring detected headings in [doc].
+     * When the paper has no detected headings at all, returns all scanned pages.
+     */
+    fun computeCandidateScannedPagesForLabel(
+        doc: ExtractedPaperDocument,
+        requestedLabel: String?
+    ): List<Int> {
+        val scannedPageNums = doc.pages
+            .filter { it.usedOcr && it.ocrEngine != OCR_ENGINE_TESSERACT }
+            .map { it.pageNumber }
+            .sorted()
+        if (scannedPageNums.isEmpty()) return emptyList()
+
+        val targetMainN = requestedLabel?.let { AiQuestionFinder.parseLabelTarget(it)?.first }
+            ?: return scannedPageNums
+
+        val detectedHeadingPages = mutableListOf<Pair<Int, Int>>()
+        for (n in 1..20) {
+            val headings = AiQuestionFinder.findHeadingsForMainQuestion(doc.pages.flatMap { it.lines }, n)
+            headings.forEach { h -> detectedHeadingPages.add(n to h.page) }
+        }
+        if (detectedHeadingPages.isEmpty()) return scannedPageNums
+
+        val prevPage = detectedHeadingPages
+            .filter { it.first < targetMainN }
+            .maxByOrNull { it.first }
+            ?.second ?: 1
+        val nextPage = detectedHeadingPages
+            .filter { it.first > targetMainN }
+            .minByOrNull { it.first }
+            ?.second ?: doc.pageCount
+
+        val bounded = scannedPageNums.filter { it in prevPage..nextPage }
+        return bounded.ifEmpty { scannedPageNums }
+    }
+
+    /**
+     * Runs Tesseract OCR one candidate scanned page at a time (at ~1500px wide with tall-image
+     * strip slicing) ONLY when ML Kit failed to find a heading for [requestedLabel] (or when the
+     * whole document outline is empty if [requestedLabel] is null).
+     * Caches updated Tesseract lines in Room alongside the paper's other pages.
+     */
+    suspend fun tryTesseractFallbackForMissingHeading(
+        context: Context,
+        dao: AiImportDao,
+        files: List<File>,
+        isPdf: Boolean,
+        doc: ExtractedPaperDocument,
+        requestedLabel: String?,
+        cutAutomatically: Boolean = true
+    ): Pair<ExtractedPaperDocument, Boolean> {
+        if (doc.pageCount <= 0 || files.isEmpty()) return doc to false
+        if (!TesseractOcrManager.hasAnyLanguage(context) && tesseractRecognizerOverride == null) {
+            return doc to false
+        }
+
+        val candidatePages = computeCandidateScannedPagesForLabel(doc, requestedLabel)
+        if (candidatePages.isEmpty()) return doc to false
+
+        ensureInitialized(context)
+        val tesseractOcr = getTesseractRecognizer(context)
+        val startNs = System.nanoTime()
+
+        val updatedPages = doc.pages.toMutableList()
+        var foundHeadingWithTesseract = false
+        var cacheChanged = false
+
+        val existingPdf = files.firstOrNull()?.takeIf { it.exists() && it.length() > 0L }
+        val renderer = if (isPdf && existingPdf != null) {
+            DocumentRenderer(context).takeIf { it.openCachedPdf(existingPdf) is DocumentLoadResult.Success }
+        } else {
+            null
+        }
+        val pdDoc = if (isPdf && existingPdf != null) {
+            runCatching { PDDocument.load(existingPdf) }.getOrNull()
+        } else {
+            null
+        }
+        val pdfBoxRenderer = pdDoc?.let { runCatching { PDFRenderer(it) }.getOrNull() }
+
+        try {
+            for (pageNum in candidatePages) {
+                val pageIdx = pageNum - 1
+                val bmp: Bitmap? = if (isPdf) {
+                    val pageObj = pdDoc?.takeIf { pageIdx in 0 until it.numberOfPages }?.getPage(pageIdx)
+                    val fallbackW = pageObj?.mediaBox?.width?.takeIf { it > 0f } ?: 595f
+                    val dpiFor1500Px = (OCR_RENDER_WIDTH_PX.toFloat() / fallbackW * 72f).coerceIn(72f, 240f)
+                    runCatching {
+                        renderer?.takeIf { pageIdx in 0 until it.pageCount }
+                            ?.renderPageForOcr(pageIdx, OCR_RENDER_WIDTH_PX)
+                    }.getOrNull()
+                        ?: runCatching {
+                            pdfBoxRenderer?.renderImageWithDPI(pageIdx, dpiFor1500Px, ImageType.ARGB)
+                        }.getOrNull()
+                        ?: pageObj?.let { DocumentRenderer.renderPdfPageFallbackBitmap(it, OCR_RENDER_WIDTH_PX) }
+                } else {
+                    files.getOrNull(pageIdx)?.let { imgFile ->
+                        decodeSampledBitmapForOcr(imgFile, targetWidthPx = OCR_RENDER_WIDTH_PX)
+                    }
+                }
+
+                if (bmp == null) continue
+                val cleanOcrLines = try {
+                    orderOcrLines(recognizeBitmapHandlingTallStrips(bmp, tesseractOcr))
+                        .filter { !AiQuestionFinder.isJunkLine(it.text) }
+                } catch (_: Throwable) {
+                    emptyList()
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+
+                val numbered = cleanOcrLines.mapIndexed { idx, seg ->
+                    PaperTextLine(
+                        id = "p$pageNum-l${idx + 1}",
+                        page = pageNum,
+                        lineNumber = idx + 1,
+                        text = seg.text,
+                        top = seg.top,
+                        bottom = seg.bottom
+                    )
+                }
+
+                val listIdx = updatedPages.indexOfFirst { it.pageNumber == pageNum }
+                val existingPage = updatedPages.getOrNull(listIdx)
+                val newPage = PaperPageText(
+                    pageNumber = pageNum,
+                    usedOcr = true,
+                    lines = numbered,
+                    visualRegionsY = existingPage?.visualRegionsY ?: emptyList(),
+                    ocrEngine = OCR_ENGINE_TESSERACT
+                )
+
+                val pageHasTarget = if (requestedLabel != null) {
+                    val tempDoc = rebuildDocFromPages(doc, updatedPages.applyAt(listIdx, newPage), doc.readDurationMs)
+                    AiQuestionFinder.findQuestions(tempDoc, requestedLabel, cutAutomatically).isNotEmpty()
+                } else {
+                    (1..20).any { n -> AiQuestionFinder.findHeadingsForMainQuestion(numbered, n).isNotEmpty() }
+                }
+
+                if (pageHasTarget || existingPage?.lines.isNullOrEmpty()) {
+                    if (listIdx >= 0) {
+                        updatedPages[listIdx] = newPage
+                    } else {
+                        updatedPages.add(newPage)
+                    }
+                    cacheChanged = true
+                }
+
+                if (pageHasTarget) {
+                    foundHeadingWithTesseract = true
+                    if (requestedLabel != null) {
+                        // Found the exact requested heading on this page; stop scanning extra pages.
+                        break
+                    }
+                }
+            }
+        } finally {
+            renderer?.close()
+            runCatching { pdDoc?.close() }
+        }
+
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        if (!cacheChanged) {
+            return doc.copy(readDurationMs = doc.readDurationMs + elapsedMs) to false
+        }
+
+        val finalDoc = rebuildDocFromPages(
+            base = doc,
+            pages = updatedPages.sortedBy { it.pageNumber },
+            readDurationMs = doc.readDurationMs + elapsedMs
+        )
+        if (finalDoc.contentHash.isNotBlank()) {
+            dao.upsertCachedDocument(
+                AiCachedDocumentEntity(
+                    contentHash = finalDoc.contentHash,
+                    isPdf = finalDoc.isPdf,
+                    pageCount = finalDoc.pageCount,
+                    usedOcr = true,
+                    pagesJson = encodePagesJson(finalDoc.pages, finalDoc.readDurationMs),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+        return finalDoc to foundHeadingWithTesseract
+    }
+
+    private fun MutableList<PaperPageText>.applyAt(index: Int, item: PaperPageText): List<PaperPageText> {
+        val copy = this.toMutableList()
+        if (index >= 0) {
+            copy[index] = item
+        } else {
+            copy.add(item)
+        }
+        return copy.sortedBy { it.pageNumber }
+    }
+
+    private fun rebuildDocFromPages(
+        base: ExtractedPaperDocument,
+        pages: List<PaperPageText>,
+        readDurationMs: Long
+    ): ExtractedPaperDocument {
+        val lineMap = LinkedHashMap<String, PaperTextLine>()
+        pages.forEach { p -> p.lines.forEach { l -> lineMap[l.id] = l } }
+        return base.copy(
+            usedOcr = base.usedOcr || pages.any { it.usedOcr },
+            pages = pages,
+            lineById = lineMap,
+            readDurationMs = readDurationMs
+        )
+    }
+
     private fun extractImageDocumentPages(
         imageFiles: List<File>,
-        ocr: OcrPageRecognizer
+        ocr: OcrPageRecognizer,
+        ocrEngineId: String
     ): DocumentExtractionResult {
         var anyOcrFailed = false
         val pages = imageFiles.mapIndexed { idx, file ->
@@ -492,7 +1114,7 @@ object AiPdfCutLocator {
                 val bmp = decodeSampledBitmapForOcr(file, targetWidthPx = OCR_RENDER_WIDTH_PX)
                 if (bmp != null) {
                     try {
-                        orderOcrLines(ocr.recognizeLines(bmp))
+                        orderOcrLines(recognizeBitmapHandlingTallStrips(bmp, ocr))
                     } finally {
                         if (!bmp.isRecycled) bmp.recycle()
                     }
@@ -505,7 +1127,8 @@ object AiPdfCutLocator {
                 emptyList()
             }
 
-            val numbered = ocrLines.mapIndexed { lineIdx, seg ->
+            val cleanLines = ocrLines.filter { !AiQuestionFinder.isJunkLine(it.text) }
+            val numbered = cleanLines.mapIndexed { lineIdx, seg ->
                 PaperTextLine(
                     id = "p$pageNum-l${lineIdx + 1}",
                     page = pageNum,
@@ -518,7 +1141,9 @@ object AiPdfCutLocator {
             PaperPageText(
                 pageNumber = pageNum,
                 usedOcr = true,
-                lines = numbered
+                lines = numbered,
+                visualRegionsY = listOf(VisualRegionY(0f, 1f, isFullPageBackground = true)),
+                ocrEngine = ocrEngineId
             )
         }
         return DocumentExtractionResult(
@@ -620,7 +1245,7 @@ object AiPdfCutLocator {
             }
         }
 
-        return arrangeSegmentsColumnAware(rawSegments)
+        return mergeSameBaselineRowSegments(rawSegments)
     }
 
     private fun buildSegmentFromPositions(
@@ -689,52 +1314,7 @@ object AiPdfCutLocator {
                     baselineY = line.bottom.coerceIn(0f, 1f)
                 )
             }
-        return arrangeSegmentsColumnAware(segments)
-    }
-
-    private fun arrangeSegmentsColumnAware(segments: List<VisualSegment>): List<VisualSegment> {
-        if (segments.isEmpty()) return emptyList()
-
-        // Detect two-column layout: look for a gutter around center (0.42..0.58) with substantive text on both sides.
-        val candidateGutters = listOf(0.50f, 0.48f, 0.52f, 0.45f, 0.55f)
-        var chosenGutter: Float? = null
-        for (gutter in candidateGutters) {
-            val leftCol = segments.filter { it.right <= gutter + 0.01f && (it.right - it.left) >= 0.12f }
-            val rightCol = segments.filter { it.left >= gutter - 0.01f && (it.right - it.left) >= 0.12f && !isShortMarkToken(it.text) }
-            val bridging = segments.filter { it.left < gutter - 0.04f && it.right > gutter + 0.04f }
-            if (leftCol.size >= 3 && rightCol.size >= 3 && bridging.size <= 2) {
-                chosenGutter = gutter
-                break
-            }
-        }
-
-        if (chosenGutter == null) {
-            return mergeSameBaselineRowSegments(segments)
-        }
-
-        val gutter = chosenGutter
-        val leftSegs = segments.filter { it.right <= gutter + 0.01f }
-        val rightSegs = segments.filter { it.left >= gutter - 0.01f }
-        val bridgingSegs = segments.filter { it !in leftSegs && it !in rightSegs }
-
-        val minColTop = min(
-            leftSegs.minOfOrNull { it.top } ?: 1f,
-            rightSegs.minOfOrNull { it.top } ?: 1f
-        )
-        val topBridging = bridgingSegs.filter { it.bottom <= minColTop + 0.02f }
-        val bottomBridging = bridgingSegs.filter { it !in topBridging }
-
-        val ordered = mutableListOf<VisualSegment>()
-        ordered.addAll(mergeSameBaselineRowSegments(topBridging))
-        ordered.addAll(mergeSameBaselineRowSegments(leftSegs))
-        ordered.addAll(mergeSameBaselineRowSegments(rightSegs))
-        ordered.addAll(mergeSameBaselineRowSegments(bottomBridging))
-        return ordered
-    }
-
-    private fun isShortMarkToken(text: String): Boolean {
-        val t = text.trim()
-        return t.matches(Regex("""^[\[(]?\d{1,3}[\])]?$"""))
+        return mergeSameBaselineRowSegments(segments)
     }
 
     private fun mergeSameBaselineRowSegments(segments: List<VisualSegment>): List<VisualSegment> {
@@ -814,128 +1394,6 @@ object AiPdfCutLocator {
     }
 
     /**
-     * Validates line IDs and resolves exact physical cut bounds (when [cutAutomatically] is true)
-     * or whole page bounds (when [cutAutomatically] is false).
-     */
-    fun resolveLineSpanCut(
-        span: GeminiLocateSpan,
-        doc: ExtractedPaperDocument,
-        hasDocument: Boolean,
-        cutAutomatically: Boolean,
-        roleLabel: String
-    ): LineCutResolution {
-        if (!hasDocument || doc.pageCount <= 0) {
-            return LineCutResolution(
-                isValid = false,
-                errorMessage = if (!hasDocument) {
-                    "$roleLabel range was returned, but no $roleLabel file is attached."
-                } else {
-                    "$roleLabel file has 0 readable pages."
-                }
-            )
-        }
-
-        val cleanStartId = span.startLineId.trim()
-        val cleanNextId = span.nextLineId?.trim()?.takeIf { it.isNotEmpty() }
-
-        val startLine = doc.lineById[cleanStartId]
-            ?: return LineCutResolution(
-                isValid = false,
-                errorMessage = "$roleLabel start line \"$cleanStartId\" does not exist."
-            )
-
-        val nextLine = if (cleanNextId != null) {
-            doc.lineById[cleanNextId]
-                ?: return LineCutResolution(
-                    isValid = false,
-                    errorMessage = "$roleLabel next line \"$cleanNextId\" does not exist."
-                )
-        } else {
-            null
-        }
-
-        if (nextLine != null) {
-            val endsBeforeOrAtStart = nextLine.page < startLine.page ||
-                (nextLine.page == startLine.page && nextLine.lineNumber <= startLine.lineNumber)
-            if (endsBeforeOrAtStart) {
-                return LineCutResolution(
-                    isValid = false,
-                    errorMessage = "$roleLabel end (${nextLine.id}) comes before start (${startLine.id})."
-                )
-            }
-        }
-
-        val lastDocPage = doc.pageCount.coerceAtLeast(1)
-        val startPage = startLine.page.coerceIn(1, lastDocPage)
-
-        var endPage: Int
-        var startY: Float
-        var endY: Float
-        var uncertain = false
-        var uncertainReason: String? = null
-        val isWholePages = !cutAutomatically
-
-        if (cutAutomatically) {
-            startY = (startLine.top - ONE_PERCENT_MARGIN).coerceIn(0f, 0.985f)
-            if (nextLine == null) {
-                endPage = lastDocPage
-                endY = 1f
-            } else if (nextLine.page > startPage && nextLine.top <= ONE_PERCENT_MARGIN) {
-                // next_line starts within top 1% of the next page; stop at bottom of previous page
-                endPage = (nextLine.page - 1).coerceAtLeast(startPage)
-                endY = 1f
-            } else {
-                endPage = nextLine.page.coerceIn(startPage, lastDocPage)
-                endY = (nextLine.top - ONE_PERCENT_MARGIN).coerceIn(0.015f, 1f)
-            }
-
-            if (startPage == endPage && endY <= startY + 0.005f) {
-                // Multi-column wrap on same page where next line sits visually above start line
-                startY = 0f
-                endY = 1f
-                uncertain = true
-                uncertainReason = "Check cut: $roleLabel wraps across columns on page $startPage."
-            }
-        } else {
-            startY = 0f
-            endY = 1f
-            endPage = when {
-                nextLine == null -> lastDocPage
-                nextLine.page > startPage && nextLine.top < OFF_MODE_TOP_CUTOFF -> (nextLine.page - 1).coerceAtLeast(startPage)
-                else -> nextLine.page.coerceIn(startPage, lastDocPage)
-            }
-        }
-
-        if ((endPage - startPage + 1) > MAX_SPAN_PAGES) {
-            return LineCutResolution(
-                isValid = false,
-                errorMessage = "$roleLabel range ($startPage-$endPage) is longer than $MAX_SPAN_PAGES pages."
-            )
-        }
-
-        val usedOcrInSpan = doc.pages.any { it.pageNumber in startPage..endPage && it.usedOcr }
-        if (usedOcrInSpan) {
-            uncertain = true
-            uncertainReason = listOfNotNull(
-                uncertainReason,
-                "Check cut: $roleLabel uses on-device OCR."
-            ).joinToString(" ")
-        }
-
-        return LineCutResolution(
-            isValid = true,
-            startPage = startPage,
-            endPage = endPage,
-            startYFraction = startY,
-            endYFraction = endY,
-            usedOcr = usedOcrInSpan,
-            isCutUncertain = uncertain,
-            uncertainReason = uncertainReason,
-            isWholePages = isWholePages
-        )
-    }
-
-    /**
      * Builds the ordered list of [CropFragment]s representing a continuous cut from
      * [startYFraction] on 1-based [startPage] to [endYFraction] on 1-based [endPage].
      */
@@ -996,6 +1454,28 @@ object AiPdfCutLocator {
     }
 
     /**
+     * Builds ordered [CropFragment]s combining the question cut range ([startPage]..[endPage])
+     * with any extra reference pages added in Review, strictly in ascending page order.
+     */
+    fun buildPageFragmentsForCutAndExtraPages(
+        startPage: Int,
+        endPage: Int,
+        startYFraction: Float,
+        endYFraction: Float,
+        extraPages: List<Int>,
+        maxPageCount: Int = Int.MAX_VALUE
+    ): List<CropFragment> {
+        val base = buildPageFragmentsForCut(startPage, endPage, startYFraction, endYFraction)
+            .filter { it.pageIndex in 0 until maxPageCount }
+        if (extraPages.isEmpty()) return base
+        val extraFrags = extraPages
+            .distinct()
+            .filter { p -> p in 1..maxPageCount && p !in startPage..endPage }
+            .map { p -> CropFragment(pageIndex = p - 1) }
+        return (base + extraFrags).sortedBy { it.pageIndex }
+    }
+
+    /**
      * Converts page-level cuts ([startYFraction] on [startPage] to [endYFraction] on [endPage])
      * into combined-strand normalized `(topTrimFraction, bottomTrimFraction)` for a full-page
      * stitched preview (`gapPx = 4`, un-trimmed page aspect ratios) in `DocumentViewerScreen`'s
@@ -1046,7 +1526,222 @@ object AiPdfCutLocator {
         return strandTop to strandBottom
     }
 
-    private fun encodePagesJson(pages: List<PaperPageText>): String {
+    private fun detectPageVisualRegions(pdPage: PDPage): List<VisualRegionY> {
+        val box = pdPage.cropBox ?: pdPage.mediaBox ?: return emptyList()
+        val pageW = box.width.takeIf { it > 0f } ?: return emptyList()
+        val pageH = box.height.takeIf { it > 0f } ?: return emptyList()
+        val originX = box.lowerLeftX
+        val originY = box.lowerLeftY
+        val rot = ((pdPage.rotation % 360) + 360) % 360
+        val collected = mutableListOf<VisualRegionY>()
+        val hBars = mutableListOf<VisualRegionY>()
+
+        val engine = object : PDFGraphicsStreamEngine(pdPage) {
+            private var pathMinX = Float.POSITIVE_INFINITY
+            private var pathMaxX = Float.NEGATIVE_INFINITY
+            private var pathMinY = Float.POSITIVE_INFINITY
+            private var pathMaxY = Float.NEGATIVE_INFINITY
+            private var curX = 0f
+            private var curY = 0f
+            private var hasPathPoint = false
+
+            private fun resetPathBounds() {
+                pathMinX = Float.POSITIVE_INFINITY
+                pathMaxX = Float.NEGATIVE_INFINITY
+                pathMinY = Float.POSITIVE_INFINITY
+                pathMaxY = Float.NEGATIVE_INFINITY
+                hasPathPoint = false
+            }
+
+            private fun recordPoint(x: Float, y: Float) {
+                val p = transformedPoint(x, y)
+                if (p.x < pathMinX) pathMinX = p.x
+                if (p.x > pathMaxX) pathMaxX = p.x
+                if (p.y < pathMinY) pathMinY = p.y
+                if (p.y > pathMaxY) pathMaxY = p.y
+                hasPathPoint = true
+            }
+
+            private fun addNormalizedBox(minX: Float, maxX: Float, minY: Float, maxY: Float, isImage: Boolean) {
+                val wPt = (maxX - minX).coerceAtLeast(0f)
+                val hPt = (maxY - minY).coerceAtLeast(0f)
+                val topFracRaw: Float
+                val bottomFracRaw: Float
+                val effW: Float
+                val effH: Float
+                when (rot) {
+                    90 -> {
+                        topFracRaw = ((minX - originX) / pageW).coerceIn(0f, 1f)
+                        bottomFracRaw = ((maxX - originX) / pageW).coerceIn(0f, 1f)
+                        effW = hPt
+                        effH = wPt
+                    }
+                    180 -> {
+                        topFracRaw = ((minY - originY) / pageH).coerceIn(0f, 1f)
+                        bottomFracRaw = ((maxY - originY) / pageH).coerceIn(0f, 1f)
+                        effW = wPt
+                        effH = hPt
+                    }
+                    270 -> {
+                        topFracRaw = (1f - (maxX - originX) / pageW).coerceIn(0f, 1f)
+                        bottomFracRaw = (1f - (minX - originX) / pageW).coerceIn(0f, 1f)
+                        effW = hPt
+                        effH = wPt
+                    }
+                    else -> {
+                        topFracRaw = (1f - (maxY - originY) / pageH).coerceIn(0f, 1f)
+                        bottomFracRaw = (1f - (minY - originY) / pageH).coerceIn(0f, 1f)
+                        effW = wPt
+                        effH = hPt
+                    }
+                }
+                val topFrac = min(topFracRaw, bottomFracRaw)
+                val bottomFrac = max(topFracRaw, bottomFracRaw)
+
+                val effPageW = if (rot == 90 || rot == 270) pageH else pageW
+                val effPageH = if (rot == 90 || rot == 270) pageW else pageH
+
+                if (isImage) {
+                    if (bottomFrac <= topFrac || effW < 28f || effH < 28f) return
+                    val isFullBg = effW >= effPageW * 0.88f && effH >= effPageH * 0.88f
+                    if (!isFullBg && (bottomFrac <= 0.06f || topFrac >= 0.94f)) return
+                    collected.add(VisualRegionY(topFrac, bottomFrac, isFullPageBackground = isFullBg))
+                } else {
+                    if (effW >= effPageW * 0.94f && effH >= effPageH * 0.94f) return
+                    if (bottomFrac <= 0.06f || topFrac >= 0.94f) return
+                    when {
+                        // 2D shape, box, curve, diagonal figure, or table cell
+                        effW >= 18f && effH >= 8f -> {
+                            collected.add(VisualRegionY(topFrac, bottomFrac, isFullPageBackground = false))
+                        }
+                        // Vertical bar / graph axis / table column border (>= 24pt tall)
+                        effH >= 24f -> {
+                            collected.add(VisualRegionY(topFrac, bottomFrac, isFullPageBackground = false))
+                        }
+                        // Horizontal table rule (>= 40pt wide inside main content body)
+                        effW >= 40f && topFrac >= 0.09f && bottomFrac <= 0.91f -> {
+                            hBars.add(VisualRegionY(topFrac, max(bottomFrac, topFrac + 0.002f)))
+                        }
+                    }
+                }
+            }
+
+            override fun appendRectangle(p0: PointF, p1: PointF, p2: PointF, p3: PointF) {
+                for (p in listOf(p0, p1, p2, p3)) {
+                    if (p.x < pathMinX) pathMinX = p.x
+                    if (p.x > pathMaxX) pathMaxX = p.x
+                    if (p.y < pathMinY) pathMinY = p.y
+                    if (p.y > pathMaxY) pathMaxY = p.y
+                    hasPathPoint = true
+                }
+                curX = p0.x
+                curY = p0.y
+            }
+
+            override fun drawImage(pdImage: PDImage) {
+                val ctm = graphicsState.currentTransformationMatrix
+                val pts = listOf(
+                    ctm.transformPoint(0f, 0f),
+                    ctm.transformPoint(1f, 0f),
+                    ctm.transformPoint(0f, 1f),
+                    ctm.transformPoint(1f, 1f)
+                )
+                val minX = pts.minOf { it.x }
+                val maxX = pts.maxOf { it.x }
+                val minY = pts.minOf { it.y }
+                val maxY = pts.maxOf { it.y }
+                addNormalizedBox(minX, maxX, minY, maxY, isImage = true)
+            }
+
+            override fun clip(windingRule: Path.FillType) {}
+
+            override fun moveTo(x: Float, y: Float) {
+                val p = transformedPoint(x, y)
+                curX = p.x
+                curY = p.y
+                recordPoint(x, y)
+            }
+
+            override fun lineTo(x: Float, y: Float) {
+                val p = transformedPoint(x, y)
+                curX = p.x
+                curY = p.y
+                recordPoint(x, y)
+            }
+
+            override fun curveTo(x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
+                recordPoint(x1, y1)
+                recordPoint(x2, y2)
+                recordPoint(x3, y3)
+                val p = transformedPoint(x3, y3)
+                curX = p.x
+                curY = p.y
+            }
+
+            override fun getCurrentPoint(): PointF = PointF(curX, curY)
+
+            override fun closePath() {}
+
+            override fun endPath() {
+                resetPathBounds()
+            }
+
+            override fun strokePath() {
+                if (hasPathPoint) {
+                    addNormalizedBox(pathMinX, pathMaxX, pathMinY, pathMaxY, isImage = false)
+                }
+                resetPathBounds()
+            }
+
+            override fun fillPath(windingRule: Path.FillType) {
+                if (hasPathPoint) {
+                    addNormalizedBox(pathMinX, pathMaxX, pathMinY, pathMaxY, isImage = false)
+                }
+                resetPathBounds()
+            }
+
+            override fun fillAndStrokePath(windingRule: Path.FillType) {
+                if (hasPathPoint) {
+                    addNormalizedBox(pathMinX, pathMaxX, pathMinY, pathMaxY, isImage = false)
+                }
+                resetPathBounds()
+            }
+
+            override fun shadingFill(shadingName: COSName) {}
+        }
+
+        runCatching { engine.processPage(pdPage) }
+        if (hBars.size >= 2) {
+            val minT = hBars.minOf { it.top }
+            val maxB = hBars.maxOf { it.bottom }
+            if (maxB - minT >= 0.015f) {
+                collected.add(VisualRegionY(minT, maxB, isFullPageBackground = false))
+            }
+        }
+        if (collected.isEmpty()) return emptyList()
+
+        // Merge overlapping regions per isFullPageBackground flag to keep cache compact
+        val merged = mutableListOf<VisualRegionY>()
+        val fullPages = collected.filter { it.isFullPageBackground }
+        if (fullPages.isNotEmpty()) {
+            merged.add(VisualRegionY(0f, 1f, isFullPageBackground = true))
+        }
+        val contentRegions = collected
+            .filter { !it.isFullPageBackground }
+            .sortedBy { it.top }
+        for (reg in contentRegions) {
+            val last = merged.lastOrNull { !it.isFullPageBackground }
+            if (last == null || reg.top > last.bottom + 0.01f) {
+                merged.add(reg)
+            } else {
+                val idx = merged.indexOfLast { !it.isFullPageBackground }
+                merged[idx] = last.copy(bottom = max(last.bottom, reg.bottom))
+            }
+        }
+        return merged
+    }
+
+    private fun encodePagesJson(pages: List<PaperPageText>, readDurationMs: Long = 0L): String {
         val arr = JSONArray()
         for (page in pages) {
             val linesArr = JSONArray()
@@ -1062,26 +1757,56 @@ object AiPdfCutLocator {
                     }
                 )
             }
+            val visualsArr = JSONArray()
+            for (vis in page.visualRegionsY) {
+                visualsArr.put(
+                    JSONObject().apply {
+                        put("top", vis.top.toDouble())
+                        put("bottom", vis.bottom.toDouble())
+                        put("fullBg", vis.isFullPageBackground)
+                    }
+                )
+            }
             arr.put(
                 JSONObject().apply {
                     put("pageNumber", page.pageNumber)
                     put("usedOcr", page.usedOcr)
+                    put("ocrEngine", page.ocrEngine)
                     put("lines", linesArr)
+                    if (visualsArr.length() > 0) {
+                        put("visuals", visualsArr)
+                    }
                 }
             )
         }
-        return arr.toString()
+        return JSONObject().apply {
+            put("v", EXTRACTION_CACHE_VERSION)
+            put("readDurationMs", readDurationMs)
+            put("pages", arr)
+        }.toString()
     }
 
     private fun decodeCachedPagesJson(entity: AiCachedDocumentEntity): ExtractedPaperDocument? {
         return runCatching {
-            val arr = JSONArray(entity.pagesJson)
+            val raw = entity.pagesJson.trimStart()
+            if (!raw.startsWith("{")) {
+                // Legacy v1 array cache before watermark/reading-order fix -> force re-read.
+                return null
+            }
+            val wrapper = JSONObject(raw)
+            if (wrapper.optInt("v", 1) < EXTRACTION_CACHE_VERSION) {
+                return null
+            }
+            val readDurationMs = wrapper.optLong("readDurationMs", 0L)
+            val arr = wrapper.optJSONArray("pages") ?: return null
             val pages = ArrayList<PaperPageText>(arr.length())
             val lineMap = LinkedHashMap<String, PaperTextLine>()
             for (i in 0 until arr.length()) {
                 val pageObj = arr.getJSONObject(i)
                 val pageNum = pageObj.getInt("pageNumber")
                 val usedOcr = pageObj.optBoolean("usedOcr", false)
+                val defaultEngine = if (usedOcr) OCR_ENGINE_MLKIT else OCR_ENGINE_TEXT
+                val ocrEngine = pageObj.optString("ocrEngine", defaultEngine).ifBlank { defaultEngine }
                 val linesArr = pageObj.optJSONArray("lines") ?: JSONArray()
                 val lines = ArrayList<PaperTextLine>(linesArr.length())
                 for (j in 0 until linesArr.length()) {
@@ -1097,7 +1822,32 @@ object AiPdfCutLocator {
                     lines.add(line)
                     lineMap[line.id] = line
                 }
-                pages.add(PaperPageText(pageNumber = pageNum, usedOcr = usedOcr, lines = lines))
+                val visualsArr = pageObj.optJSONArray("visuals")
+                val visuals = if (visualsArr != null) {
+                    ArrayList<VisualRegionY>(visualsArr.length()).apply {
+                        for (k in 0 until visualsArr.length()) {
+                            val vObj = visualsArr.getJSONObject(k)
+                            add(
+                                VisualRegionY(
+                                    top = vObj.getDouble("top").toFloat(),
+                                    bottom = vObj.getDouble("bottom").toFloat(),
+                                    isFullPageBackground = vObj.optBoolean("fullBg", false)
+                                )
+                            )
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
+                pages.add(
+                    PaperPageText(
+                        pageNumber = pageNum,
+                        usedOcr = usedOcr,
+                        lines = lines,
+                        visualRegionsY = visuals,
+                        ocrEngine = ocrEngine
+                    )
+                )
             }
             ExtractedPaperDocument(
                 contentHash = entity.contentHash,
@@ -1105,7 +1855,8 @@ object AiPdfCutLocator {
                 pageCount = entity.pageCount,
                 usedOcr = entity.usedOcr,
                 pages = pages,
-                lineById = lineMap
+                lineById = lineMap,
+                readDurationMs = readDurationMs
             )
         }.getOrNull()
     }

@@ -1,0 +1,1007 @@
+package com.example.data.ai
+
+import kotlin.math.min
+
+data class LocatedQuestionSpan(
+    val label: String,
+    val startLine: PaperTextLine,
+    val endLine: PaperTextLine,
+    val nextLine: PaperTextLine?,
+    val startPage: Int,
+    val endPage: Int,
+    val startYFraction: Float,
+    val endYFraction: Float,
+    val isWholePages: Boolean = false,
+    val isCutUncertain: Boolean = false,
+    val uncertainReason: String? = null
+)
+
+data class ReferenceSuggestion(
+    val refName: String,
+    val pageNumber: Int
+)
+
+object AiQuestionFinder {
+
+    private val NUMBER_WORDS = mapOf(
+        "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+        "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
+        "eleven" to 11, "twelve" to 12, "thirteen" to 13, "fourteen" to 14, "fifteen" to 15,
+        "sixteen" to 16, "seventeen" to 17, "eighteen" to 18, "nineteen" to 19, "twenty" to 20,
+        "een" to 1, "twee" to 2, "drie" to 3, "vier" to 4, "vyf" to 5,
+        "ses" to 6, "sewe" to 7, "agt" to 8, "nege" to 9, "tien" to 10,
+        "elf" to 11, "twaalf" to 12, "dertien" to 13, "veertien" to 14, "vyftien" to 15,
+        "sestien" to 16, "sewentien" to 17, "agtien" to 18, "negentien" to 19, "twintig" to 20
+    )
+
+    private val RANGE_REGEX =
+        Regex("""^(?i)(?:question|vraag|q)?\s*(\d+)\s*(?:to|-|–|—)\s*(?:(?:question|vraag|q)?\s*)?(\d+)$""")
+
+    private val SINGLE_NUMBER_REGEX =
+        Regex("""^(?i)(?:question|vraag|q)?\s*(\d+(?:\.\d+)*)$""")
+
+    private val LEADING_NUMBER_OR_OCR_REGEX = Regex("""^([0-9OlI|]+)""")
+
+    private val LEADING_SUBNUMBER_REGEX = Regex("""^(\d+(?:\.\d+)+)""")
+
+    /**
+     * Checks if a user request is number-only (Rule 3):
+     * Lists of numbers (e.g. 2, 1.1, 3.2.1) or whole-number ranges ("1 to 3", "1-3"),
+     * each optionally prefixed q/question/vraag, separated by commas, "and", or "&".
+     */
+    fun isNumberOnlyRequest(request: String): Boolean {
+        val trimmed = request.trim()
+        if (trimmed.isEmpty()) return false
+        return parseNumberOnlyRequest(trimmed).isNotEmpty()
+    }
+
+    /**
+     * Parses a number-only request into an ordered list of labels preserving request order,
+     * e.g. "2, 1.1, 3.2.1" -> ["Question 2", "1.1", "3.2.1"], "1 to 3" -> ["Question 1", "Question 2", "Question 3"].
+     * Returns emptyList() if the request is not number-only.
+     */
+    fun parseNumberOnlyRequest(request: String): List<String> {
+        val trimmed = request.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        // Replace separators (",", " and ", "&") with a sentinel delimiter
+        var normalized = trimmed.replace(Regex("""(?i)\s+and\s+"""), "|")
+        normalized = normalized.replace(Regex("""\s*&\s*"""), "|")
+        normalized = normalized.replace(Regex("""\s*,\s*"""), "|")
+
+        val tokens = normalized.split("|").map { it.trim() }.filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return emptyList()
+
+        val foundNumbers = mutableListOf<String>()
+
+        for (token in tokens) {
+            val rangeMatch = RANGE_REGEX.find(token)
+            if (rangeMatch != null) {
+                val start = rangeMatch.groupValues[1].toIntOrNull() ?: return emptyList()
+                val end = rangeMatch.groupValues[2].toIntOrNull() ?: return emptyList()
+                if (start <= end && (end - start) < 50) {
+                    for (i in start..end) {
+                        foundNumbers.add(i.toString())
+                    }
+                } else if (start > end && (start - end) < 50) {
+                    for (i in start downTo end) {
+                        foundNumbers.add(i.toString())
+                    }
+                } else {
+                    return emptyList()
+                }
+                continue
+            }
+
+            val singleMatch = SINGLE_NUMBER_REGEX.find(token)
+            if (singleMatch != null) {
+                foundNumbers.add(singleMatch.groupValues[1])
+                continue
+            }
+
+            return emptyList()
+        }
+
+        if (foundNumbers.isEmpty()) return emptyList()
+
+        return foundNumbers.distinct().map { num ->
+            if (num.contains('.')) num else "Question $num"
+        }
+    }
+
+    /**
+     * Parses main question number and optional sub-question string from a label:
+     * "Question 3" -> 3 to null
+     * "VRAAG 2" -> 2 to null
+     * "Q1" -> 1 to null
+     * "1.2" -> 1 to "1.2"
+     * "3.2.1" -> 3 to "3.2.1"
+     */
+    fun parseLabelTarget(label: String): Pair<Int, String?>? {
+        val clean = label.trim()
+        val subRegex = Regex("""^(?:(?i)question|vraag|q)?\s*(\d+)(\.\d+(?:\.\d+)*)$""")
+        subRegex.find(clean)?.let { match ->
+            val mainN = match.groupValues[1].toIntOrNull() ?: return null
+            val subPart = "$mainN${match.groupValues[2]}"
+            return mainN to subPart
+        }
+
+        val mainRegex = Regex("""^(?:(?i)question|vraag|q)?\s*(\d+)$""")
+        mainRegex.find(clean)?.let { match ->
+            val mainN = match.groupValues[1].toIntOrNull() ?: return null
+            return mainN to null
+        }
+
+        val wordRegex = Regex("""^(?:(?i)question|vraag|q)?\s*([a-zA-Z]+)$""")
+        wordRegex.find(clean)?.let { match ->
+            val w = match.groupValues[1].lowercase()
+            NUMBER_WORDS[w]?.let { return it to null }
+        }
+
+        return null
+    }
+
+    /**
+     * Checks if [line] is a main question heading for question [n] (Rule 5a).
+     */
+    fun isMainQuestionHeading(line: PaperTextLine, n: Int): Boolean {
+        val trimmedLine = line.text.trim()
+        if (trimmedLine.isEmpty()) return false
+        val words = trimmedLine.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 15) return false
+
+        val clean = trimmedLine.trimStart { !it.isLetterOrDigit() }.trim()
+        if (clean.isEmpty()) return false
+
+        // 1. Check slash-joined dual keyword prefix: "QUESTION/VRAAG 3", "VRAAG / QUESTION 1", "QUESTI0N/VRAG 2"
+        val slashPrefixMatch = Regex("""^([A-Za-z01|]+)\s*/\s*([A-Za-z01|]+)(.*)$""").find(clean)
+        if (slashPrefixMatch != null) {
+            val kw1 = slashPrefixMatch.groupValues[1]
+            val kw2 = slashPrefixMatch.groupValues[2]
+            val rest = slashPrefixMatch.groupValues[3]
+            if (isQuestionKeywordToken(kw1) && isQuestionKeywordToken(kw2)) {
+                val trimRest = rest.trimStart()
+                if (trimRest.length < rest.length && remainderStartsWithTargetN(trimRest, n, strictWordBoundary = false)) {
+                    return true
+                }
+            }
+        }
+
+        // 2. Check leading keyword token: QUESTION, VRAAG, Q (with OCR normalization and <=1 wrong letter)
+        val firstLettersOrOcr = clean.takeWhile { it.isLetter() || it == '0' || it == '1' || it == '|' }
+        if (firstLettersOrOcr.isNotEmpty()) {
+            // 2a. Compact "Q" followed by n: e.g. "Q1", "Q 1", "Q. 1", "Q1/V1", "Q1:"
+            if (firstLettersOrOcr.equals("Q", ignoreCase = true)) {
+                var afterQ = clean.substring(1)
+                if (afterQ.startsWith('.')) {
+                    afterQ = afterQ.substring(1)
+                }
+                val afterQTrim = afterQ.trimStart()
+                // Reject "Q1.1" (would fail in remainderStartsWithTargetN), allow "Q1", "Q 1", "Q/VRAAG 1"
+                if (remainderStartsWithTargetN(afterQTrim, n, strictWordBoundary = false)) {
+                    return true
+                }
+                if (afterQTrim.startsWith("/")) {
+                    val afterSlash = afterQTrim.substring(1).trimStart()
+                    val secondKw = afterSlash.takeWhile { it.isLetter() || it == '0' || it == '1' || it == '|' }
+                    if (isQuestionKeywordToken(secondKw)) {
+                        val afterSecondKw = afterSlash.substring(secondKw.length).trimStart()
+                        if (remainderStartsWithTargetN(afterSecondKw, n, strictWordBoundary = false)) {
+                            return true
+                        }
+                    }
+                }
+            }
+
+            // 2b. Full keyword token (QUESTION / VRAAG or OCR equivalent), must be separated by whitespace or '/' from next token
+            //     Unless token starts with Q immediately followed by digits (already handled in 2a when splitting on non-digits? No, firstLettersOrOcr includes '0','1','|'!)
+            // Wait: if clean is "Q1" or "Q10", firstLettersOrOcr is "Q1" / "Q10"! Handle leading Q + OCR digits cleanly:
+            if ((firstLettersOrOcr[0] == 'Q' || firstLettersOrOcr[0] == 'q') &&
+                firstLettersOrOcr.length > 1 &&
+                parseOcrInt(firstLettersOrOcr.substring(1)) == n
+            ) {
+                val afterToken = clean.substring(firstLettersOrOcr.length)
+                if (hasMainHeadingNumberBoundary(afterToken)) {
+                    return true
+                }
+            }
+
+            val wordOnly = clean.takeWhile { it.isLetter() || it == '0' || it == '1' || it == '|' }
+            // Check exact letters first or OCR-mapped keyword separated by space from n
+            if (isQuestionKeywordToken(wordOnly)) {
+                val afterKw = clean.substring(wordOnly.length)
+                if (afterKw.isNotEmpty() && afterKw[0].isWhitespace()) {
+                    val afterWs = afterKw.trimStart()
+                    if (remainderStartsWithTargetN(afterWs, n, strictWordBoundary = false)) {
+                        return true
+                    }
+                }
+            } else {
+                // Edge case: e.g. "QUEST10N" vs "QUEST1" -> try splitting purely alphabetic prefix vs OCR number suffix if glued without space?
+                // Exam headings have space after QUESTION/VRAAG, except possibly missing space in OCR "QUESTION1":
+                val lettersPrefix = clean.takeWhile { it.isLetter() }
+                if (lettersPrefix.length >= 4 && isQuestionKeywordToken(lettersPrefix)) {
+                    val afterPrefix = clean.substring(lettersPrefix.length)
+                    if (remainderStartsWithTargetN(afterPrefix, n, strictWordBoundary = false)) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        // 3. Standalone number-word ONE..TWENTY / EEN..TWINTIG (require EOL or ':' '.' '-' '(' '[' to avoid prose)
+        val firstWord = clean.takeWhile { it.isLetter() }
+        if (firstWord.isNotEmpty() && NUMBER_WORDS[firstWord.lowercase()] == n) {
+            val rest = clean.substring(firstWord.length)
+            if (rest.isEmpty()) return true
+            val restTrim = rest.trimStart()
+            if (restTrim.isEmpty()) return true
+            val c = restTrim[0]
+            if (c == ':' || c == '.' || c == '-' || c == '–' || c == '—' || c == '(' || c == '[') {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun isQuestionKeywordToken(rawToken: String): Boolean {
+        if (rawToken.isEmpty()) return false
+        val norm = normalizeKeywordOcr(rawToken)
+        if (norm == "Q" || norm == "QUESTION" || norm == "VRAAG") return true
+        // Never treat plural "QUESTIONS" as a single main question heading via 1-char edit distance
+        if (norm == "QUESTIONS") return false
+        if (norm.length >= 4) {
+            if (levenshteinDistance(norm, "QUESTION") <= 1) return true
+            if (levenshteinDistance(norm, "VRAAG") <= 1) return true
+        }
+        return false
+    }
+
+    private fun normalizeKeywordOcr(token: String): String {
+        val sb = StringBuilder(token.length)
+        for (ch in token) {
+            sb.append(
+                when (ch) {
+                    '0' -> 'O'
+                    '1', 'l', '|' -> 'I'
+                    else -> ch.uppercaseChar()
+                }
+            )
+        }
+        return sb.toString()
+    }
+
+    private fun parseOcrInt(token: String): Int? {
+        if (token.isEmpty()) return null
+        val sb = StringBuilder(token.length)
+        for (ch in token) {
+            val mapped = when (ch) {
+                in '0'..'9' -> ch
+                'O', 'o' -> '0'
+                'I', 'l', '|' -> '1'
+                else -> return null
+            }
+            sb.append(mapped)
+        }
+        return sb.toString().toIntOrNull()
+    }
+
+    private fun hasMainHeadingNumberBoundary(afterNumber: String): Boolean {
+        if (afterNumber.isEmpty()) return true
+        val first = afterNumber[0]
+        if (first.isLetterOrDigit()) return false
+        // Reject "1.1" / "1.2" (dot immediately followed by a digit)
+        if (first == '.' && afterNumber.getOrNull(1)?.let { it.isDigit() || parseOcrInt(it.toString()) != null } == true) {
+            return false
+        }
+        // Reject hyphenated page/question range like "1-6"
+        if ((first == '-' || first == '–') && afterNumber.getOrNull(1)?.isDigit() == true) {
+            return false
+        }
+        return true
+    }
+
+    private fun remainderStartsWithTargetN(rest: String, n: Int, strictWordBoundary: Boolean): Boolean {
+        if (rest.isEmpty()) return false
+        val numMatch = LEADING_NUMBER_OR_OCR_REGEX.find(rest)
+        if (numMatch != null) {
+            val token = numMatch.groupValues[1]
+            if (parseOcrInt(token) == n) {
+                val after = rest.substring(token.length)
+                if (hasMainHeadingNumberBoundary(after)) {
+                    return true
+                }
+            }
+        }
+        val wordMatch = Regex("""^([A-Za-z]+)""").find(rest)
+        if (wordMatch != null) {
+            val w = wordMatch.groupValues[1]
+            if (NUMBER_WORDS[w.lowercase()] == n) {
+                val after = rest.substring(w.length)
+                if (after.isEmpty()) return true
+                val afterTrim = after.trimStart()
+                if (strictWordBoundary) {
+                    val c = afterTrim.firstOrNull() ?: return true
+                    return c == ':' || c == '.' || c == '-' || c == '–' || c == '—' || c == '(' || c == '['
+                }
+                return !after[0].isLetterOrDigit()
+            }
+        }
+        return false
+    }
+
+    private fun levenshteinDistance(s1: String, s2: String): Int {
+        val dp = Array(s1.length + 1) { IntArray(s2.length + 1) }
+        for (i in 0..s1.length) dp[i][0] = i
+        for (j in 0..s2.length) dp[0][j] = j
+        for (i in 1..s1.length) {
+            for (j in 1..s2.length) {
+                val cost = if (s1[i - 1] == s2[j - 1]) 0 else 1
+                dp[i][j] = minOf(
+                    dp[i - 1][j] + 1,
+                    dp[i][j - 1] + 1,
+                    dp[i - 1][j - 1] + cost
+                )
+            }
+        }
+        return dp[s1.length][s2.length]
+    }
+
+    /**
+     * Checks if a line is a stop line (Rule 5b):
+     * CAPITAL letters only (case-sensitive), max 8 words, starts with required stop phrase.
+     * "Total volume" or "Total marks: 10" never stop.
+     */
+    fun isStopLine(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val words = trimmed.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (words.size > 8) return false
+
+        val letters = trimmed.filter { it.isLetter() }
+        if (letters.isEmpty() || !letters.all { it.isUpperCase() }) return false
+
+        val clean = trimmed.trimStart { !it.isLetterOrDigit() }
+
+        if (Regex("""^(?:SECTION|AFDELING)\s+[A-Z](?=$|[\s:.\-\)\]/])""").containsMatchIn(clean)) return true
+        if (Regex("""^ANSWER\s+SHEET\b""").containsMatchIn(clean)) return true
+        if (Regex("""^ANTWOORDBLAD\b""").containsMatchIn(clean)) return true
+        if (Regex("""^DIAGRAM\s+SHEET\b""").containsMatchIn(clean)) return true
+        if (Regex("""^DIAGRAMBLAD\b""").containsMatchIn(clean)) return true
+        if (Regex("""^ADDENDUM\b""").containsMatchIn(clean)) return true
+        if (Regex("""^ANNEXURE\b""").containsMatchIn(clean)) return true
+        if (Regex("""^BYLAE\b""").containsMatchIn(clean)) return true
+        if (Regex("""^INFORMATION\s+SHEET\b""").containsMatchIn(clean)) return true
+        if (Regex("""^INLIGTINGSBLAD\b""").containsMatchIn(clean)) return true
+        if (Regex("""^FORMULA\s+SHEET\b""").containsMatchIn(clean)) return true
+        if (Regex("""^FORMULEBLAD\b""").containsMatchIn(clean)) return true
+        if (Regex("""^TOTAL\s*:""").containsMatchIn(clean)) return true
+        if (Regex("""^TOTAAL\s*:""").containsMatchIn(clean)) return true
+        if (Regex("""^TOTAL\s+SECTION\b""").containsMatchIn(clean)) return true
+        if (Regex("""^TOTAAL\s+AFDELING\b""").containsMatchIn(clean)) return true
+        if (Regex("""^(?:TOTAL\s*/\s*TOTAAL|TOTAAL\s*/\s*TOTAL)\b""").containsMatchIn(clean)) return true
+
+        return false
+    }
+
+    private fun lineStartsWithN1(line: PaperTextLine, n: Int): Boolean {
+        val clean = line.text.trimStart { !it.isLetterOrDigit() }.trim()
+        val prefix = "$n.1"
+        if (!clean.startsWith(prefix)) return false
+        val remainder = clean.substring(prefix.length)
+        if (remainder.isEmpty()) return true
+        val nextChar = remainder[0]
+        if (nextChar.isDigit()) return false
+        if (nextChar == '.' && remainder.getOrNull(1)?.isDigit() == true) {
+            // Allow "1.1.1" sub-sub-question heading as evidence of n.1
+            return !AiNumberingChecker.looksLikeMeasurementOrValue(clean.substringAfter('.').substringAfter('.'))
+        }
+        val validDelim = nextChar.isWhitespace() || nextChar == ')' || nextChar == ']' ||
+            nextChar == '.' || nextChar == ':' || nextChar == '-'
+        if (!validDelim) return false
+        return !AiNumberingChecker.looksLikeMeasurementOrValue(remainder)
+    }
+
+    /**
+     * Finds candidate main question heading indices for question [n], coalescing bilingual
+     * second headings within 3 lines (Rule 5a) and disambiguating instructions vs question body.
+     */
+    fun findHeadingsForMainQuestion(allLines: List<PaperTextLine>, n: Int): List<PaperTextLine> {
+        return findHeadingIndicesForMainQuestion(allLines, n).map { allLines[it] }
+    }
+
+    private enum class HeadingLang { EN, AF, BOTH }
+
+    private fun detectHeadingLanguage(text: String): HeadingLang {
+        val clean = text.trimStart { !it.isLetterOrDigit() }.trim()
+        val upper = clean.uppercase()
+        val hasEn = upper.startsWith("QUESTION") || Regex("""^Q(?:\.|\s|\d|/)""").containsMatchIn(upper) ||
+            clean.takeWhile { it.isLetter() }.lowercase().let { w ->
+                w in setOf(
+                    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+                    "eighteen", "nineteen", "twenty"
+                )
+            }
+        val hasAf = upper.contains("VRAAG") ||
+            clean.takeWhile { it.isLetter() }.lowercase().let { w ->
+                w in setOf(
+                    "een", "twee", "drie", "vier", "vyf", "ses", "sewe", "agt", "nege", "tien",
+                    "elf", "twaalf", "dertien", "veertien", "vyftien", "sestien", "sewentien",
+                    "agtien", "negentien", "twintig"
+                )
+            }
+        return when {
+            hasEn && hasAf -> HeadingLang.BOTH
+            hasAf -> HeadingLang.AF
+            else -> HeadingLang.EN
+        }
+    }
+
+    private fun isDifferentLanguagePair(firstText: String, secondText: String): Boolean {
+        val l1 = detectHeadingLanguage(firstText)
+        val l2 = detectHeadingLanguage(secondText)
+        return (l1 == HeadingLang.EN && l2 == HeadingLang.AF) ||
+            (l1 == HeadingLang.AF && l2 == HeadingLang.EN)
+    }
+
+    private fun findHeadingIndicesForMainQuestion(allLines: List<PaperTextLine>, n: Int): List<Int> {
+        val rawIndices = allLines.indices.filter { isMainQuestionHeading(allLines[it], n) }
+        if (rawIndices.isEmpty()) return emptyList()
+
+        // Rule 5a: A second heading with the SAME n within 3 lines (other language) belongs
+        // to the same question and is never removed. Keep the cluster start & end index.
+        val clusters = mutableListOf<IntRange>()
+        for (idx in rawIndices) {
+            val prev = clusters.lastOrNull()
+            if (prev != null &&
+                allLines[idx].page == allLines[prev.last].page &&
+                (idx - prev.last) <= 3 &&
+                isDifferentLanguagePair(allLines[prev.last].text, allLines[idx].text)
+            ) {
+                clusters[clusters.lastIndex] = prev.first..idx
+            } else {
+                clusters.add(idx..idx)
+            }
+        }
+
+        if (clusters.size == 1) return listOf(clusters.single().first)
+
+        val candidateStartSet = clusters.map { it.first }.toSet()
+        val clustersWithN1 = clusters.filterIndexed { cIdx, range ->
+            val nextClusterStart = clusters.getOrNull(cIdx + 1)?.first ?: allLines.size
+            val windowStart = range.last + 1
+            val windowEnd = min(min(range.last + 13, nextClusterStart), allLines.size)
+            var found = false
+            for (i in windowStart until windowEnd) {
+                val line = allLines[i]
+                if (i !in candidateStartSet && (isMainQuestionHeading(line, n + 1) || isStopLine(line.text))) {
+                    break
+                }
+                if (lineStartsWithN1(line, n)) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+
+        return when {
+            clustersWithN1.size == 1 -> listOf(clustersWithN1.single().first)
+            clustersWithN1.size > 1 -> clustersWithN1.map { it.first }
+            else -> listOf(clusters.last().first)
+        }
+    }
+
+    /**
+     * Finds all question/memo spans in [doc] matching [targetLabel] (e.g. "Question 3" or "1.2").
+     */
+    fun findQuestions(
+        doc: ExtractedPaperDocument,
+        targetLabel: String,
+        cutAutomatically: Boolean
+    ): List<LocatedQuestionSpan> {
+        val target = parseLabelTarget(targetLabel) ?: return emptyList()
+        val (mainN, subTarget) = target
+
+        val allLines = doc.pages.flatMap { it.lines }
+        if (allLines.isEmpty()) return emptyList()
+
+        val headingIndices = findHeadingIndicesForMainQuestion(allLines, mainN)
+        if (headingIndices.isEmpty()) return emptyList()
+
+        val isDuplicate = headingIndices.size > 1
+        val baseDisplayLabel = subTarget ?: "Question $mainN"
+
+        val spans = headingIndices.mapNotNull { headingIdx ->
+            locateQuestionSpanForHeading(
+                allLines = allLines,
+                pages = doc.pages,
+                docPageCount = doc.pageCount,
+                mainN = mainN,
+                subTarget = subTarget,
+                headingIndex = headingIdx,
+                cutAutomatically = cutAutomatically
+            )
+        }
+
+        return if (isDuplicate && spans.size > 1) {
+            spans.mapIndexed { index, span ->
+                span.copy(label = "$baseDisplayLabel (${index + 1} of ${spans.size})")
+            }
+        } else {
+            spans
+        }
+    }
+
+    private fun locateQuestionSpanForHeading(
+        allLines: List<PaperTextLine>,
+        pages: List<PaperPageText>,
+        docPageCount: Int,
+        mainN: Int,
+        subTarget: String?,
+        headingIndex: Int,
+        cutAutomatically: Boolean
+    ): LocatedQuestionSpan? {
+        if (headingIndex !in allLines.indices) return null
+        val heading = allLines[headingIndex]
+
+        // Find end of main question: first later heading of question n+1 or a stop line (Rules 5a/5b).
+        var endIdxOfMain = allLines.lastIndex
+        var nextLineOfMain: PaperTextLine? = null
+
+        for (i in (headingIndex + 1) until allLines.size) {
+            val line = allLines[i]
+            if (isMainQuestionHeading(line, mainN + 1) || isStopLine(line.text)) {
+                nextLineOfMain = line
+                endIdxOfMain = (i - 1).coerceAtLeast(headingIndex)
+                break
+            }
+        }
+
+        if (subTarget == null) {
+            return buildLocatedSpan(
+                label = "Question $mainN",
+                allLines = allLines,
+                pages = pages,
+                startLine = heading,
+                endLine = allLines[endIdxOfMain],
+                nextLine = nextLineOfMain,
+                docPageCount = docPageCount,
+                cutAutomatically = cutAutomatically
+            )
+        }
+
+        // Sub-question x.y (Rule 5d)
+        val mainQLines = allLines.subList(headingIndex, endIdxOfMain + 1)
+        val isFirstSub = subTarget == "$mainN.1"
+
+        val matchingIndices = mainQLines.indices.filter { idx ->
+            idx > 0 && lineStartsSubNumber(mainQLines[idx], subTarget)
+        }
+
+        val chosenIdxInMain: Int = if (isFirstSub) {
+            0 // Rule 5d: The FIRST sub-question (x.1) starts at the main heading.
+        } else {
+            when (matchingIndices.size) {
+                0 -> return null
+                1 -> matchingIndices.first()
+                else -> {
+                    val prevCandidates = buildPreviousSubNumberCandidates(subTarget)
+                    val prevIdx = prevCandidates.firstNotNullOfOrNull { prevSub ->
+                        mainQLines.indexOfFirst { lineStartsSubNumber(it, prevSub) }.takeIf { it >= 0 }
+                    }
+                    if (prevIdx != null) {
+                        matchingIndices.firstOrNull { it > prevIdx } ?: matchingIndices.first()
+                    } else {
+                        matchingIndices.first()
+                    }
+                }
+            }
+        }
+
+        val startLine = mainQLines[chosenIdxInMain]
+        val scanStartIdx = if (isFirstSub && matchingIndices.isNotEmpty()) {
+            matchingIndices.first() + 1
+        } else {
+            chosenIdxInMain + 1
+        }
+
+        var endLine: PaperTextLine = mainQLines.last()
+        var nextLine: PaperTextLine? = nextLineOfMain
+        val subDepth = subTarget.split('.').size
+
+        if (scanStartIdx < mainQLines.size) {
+            for (i in scanStartIdx until mainQLines.size) {
+                val candidateLine = mainQLines[i]
+                val candidateNum = extractLeadingSubNumber(candidateLine.text, mainN)
+                if (candidateNum != null && candidateNum != subTarget) {
+                    val candDepth = candidateNum.split('.').size
+                    if (candDepth <= subDepth) {
+                        endLine = mainQLines[(i - 1).coerceAtLeast(chosenIdxInMain)]
+                        nextLine = candidateLine
+                        break
+                    }
+                }
+            }
+        }
+
+        return buildLocatedSpan(
+            label = subTarget,
+            allLines = allLines,
+            pages = pages,
+            startLine = startLine,
+            endLine = endLine,
+            nextLine = nextLine,
+            docPageCount = docPageCount,
+            cutAutomatically = cutAutomatically
+        )
+    }
+
+    private fun buildPreviousSubNumberCandidates(subTarget: String): List<String> {
+        val parts = subTarget.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size < 2) return emptyList()
+        return buildList {
+            if (parts.last() > 1) {
+                add((parts.dropLast(1) + (parts.last() - 1)).joinToString("."))
+            }
+            if (parts.size > 2) {
+                add(parts.dropLast(1).joinToString("."))
+            }
+        }
+    }
+
+    private fun lineStartsSubNumber(line: PaperTextLine, subNumber: String): Boolean {
+        val clean = line.text.trimStart { !it.isLetterOrDigit() }.trim()
+        if (!clean.startsWith(subNumber)) return false
+        val remainder = clean.substring(subNumber.length)
+        if (remainder.isEmpty()) return true
+        val nextChar = remainder[0]
+        if (nextChar.isDigit()) return false
+        if (nextChar == '.' && remainder.getOrNull(1)?.isDigit() == true) return false
+        val validBoundary = nextChar == ' ' || nextChar == '\t' || nextChar == ')' ||
+            nextChar == ']' || nextChar == ':' || nextChar == '.'
+        if (!validBoundary) return false
+        return !AiNumberingChecker.looksLikeMeasurementOrValue(remainder)
+    }
+
+    private fun extractLeadingSubNumber(text: String, mainN: Int): String? {
+        val clean = text.trimStart { !it.isLetterOrDigit() }.trim()
+        val match = LEADING_SUBNUMBER_REGEX.find(clean) ?: return null
+        val num = match.groupValues[1]
+        val parts = num.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size < 2 || parts[0] != mainN) return null
+
+        val remainder = clean.substring(num.length)
+        if (remainder.isNotEmpty()) {
+            val first = remainder[0]
+            if (first.isDigit()) return null
+            if (first == '.' && remainder.getOrNull(1)?.isDigit() == true) return null
+            if (first != ' ' && first != '\t' && first != ')' && first != ']' && first != ':' && first != '.') {
+                return null
+            }
+            if (AiNumberingChecker.looksLikeMeasurementOrValue(remainder)) return null
+        }
+        return num
+    }
+
+    /**
+     * Checks if a line is a junk line to be deleted or ignored when trimming cuts:
+     * lines containing (ignore case) "downloaded from", ".co.za", "copyright reserved", "please turn over",
+     * "blaai om asseblief", "vertroulik", "confidential", "NSC", "NSS", "DBE/", or a line that is only a page number.
+     */
+    fun isJunkLine(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return true
+        if (trimmed.all { it.isDigit() }) return true
+        val lower = trimmed.lowercase()
+        return lower.contains("downloaded from") ||
+            lower.contains(".co.za") ||
+            lower.contains("copyright reserved") ||
+            lower.contains("please turn over") ||
+            lower.contains("blaai om asseblief") ||
+            lower.contains("vertroulik") ||
+            lower.contains("confidential") ||
+            Regex("""(?i)\b(?:nsc|nss)\b""").containsMatchIn(trimmed) ||
+            lower.contains("dbe/")
+    }
+
+    private fun pageHasVisualInsideCut(
+        pageInfo: PaperPageText?,
+        allLinesOnPage: List<PaperTextLine>,
+        sliceTop: Float,
+        sliceBottom: Float
+    ): Boolean {
+        if (pageInfo == null) return false
+        val regions = pageInfo.visualRegionsY
+        if (regions.isEmpty()) return false
+        val hasFigureOrTableInSlice = regions.any { reg ->
+            !reg.isFullPageBackground &&
+                reg.bottom > sliceTop + 0.005f &&
+                reg.top < sliceBottom - 0.005f
+        }
+        if (hasFigureOrTableInSlice) return true
+        return allLinesOnPage.isEmpty() && regions.any { it.isFullPageBackground }
+    }
+
+    private fun buildLocatedSpan(
+        label: String,
+        allLines: List<PaperTextLine>,
+        pages: List<PaperPageText>,
+        startLine: PaperTextLine,
+        endLine: PaperTextLine,
+        nextLine: PaperTextLine?,
+        docPageCount: Int,
+        cutAutomatically: Boolean
+    ): LocatedQuestionSpan {
+        val lastDocPage = docPageCount.coerceAtLeast(1)
+        var curStartPage = startLine.page.coerceIn(1, lastDocPage)
+        var curEndPage: Int
+        var startY: Float
+        var endY: Float
+        var uncertain = false
+        var uncertainReason: String? = null
+
+        if (cutAutomatically) {
+            startY = (startLine.top - 0.01f).coerceIn(0f, 0.985f)
+            if (nextLine == null) {
+                curEndPage = lastDocPage
+                endY = 1f
+            } else {
+                curEndPage = nextLine.page.coerceIn(curStartPage, lastDocPage)
+                endY = (nextLine.top - 0.01f).coerceIn(0.015f, 1f)
+            }
+
+            if (curStartPage == curEndPage && endY <= startY + 0.005f) {
+                startY = 0f
+                endY = 1f
+                uncertain = true
+                uncertainReason = "Check cut: wraps across columns on page $curStartPage."
+            }
+        } else {
+            startY = 0f
+            endY = 1f
+            curEndPage = if (nextLine == null) lastDocPage else nextLine.page.coerceIn(curStartPage, lastDocPage)
+        }
+
+        // Header-only page trimming (Rule 2):
+        // When a question's cut would start or end on a page where everything inside the cut
+        // (after removing junk lines) is empty, drop that page from the cut.
+        // Never drop a page that has real text, a figure, or a table inside the cut.
+        val pageByNumber = pages.associateBy { it.pageNumber }
+        val linesByPage = allLines.groupBy { it.page }
+
+        while (curEndPage > curStartPage) {
+            val allOnEnd = linesByPage[curEndPage].orEmpty()
+            val linesInCutOnEnd = allOnEnd.filter { line ->
+                nextLine == null || nextLine.page > curEndPage || line.lineNumber < nextLine.lineNumber
+            }
+            val nonJunkLines = linesInCutOnEnd.filter { !isJunkLine(it.text) }
+            val sliceBottom = if (nextLine != null && nextLine.page == curEndPage) nextLine.top else 1f
+            val hasVisual = pageHasVisualInsideCut(pageByNumber[curEndPage], allOnEnd, 0f, sliceBottom)
+            if (nonJunkLines.isEmpty() && !hasVisual) {
+                curEndPage--
+                endY = 1f
+            } else {
+                break
+            }
+        }
+
+        while (curStartPage < curEndPage) {
+            val allOnStart = linesByPage[curStartPage].orEmpty()
+            val linesInCutOnStart = allOnStart.filter { line ->
+                line.lineNumber >= startLine.lineNumber &&
+                    (nextLine == null || nextLine.page > curStartPage || line.lineNumber < nextLine.lineNumber)
+            }
+            val nonJunkLines = linesInCutOnStart.filter { !isJunkLine(it.text) }
+            val sliceTop = startLine.top
+            val sliceBottom = if (nextLine != null && nextLine.page == curStartPage) nextLine.top else 1f
+            val hasVisual = pageHasVisualInsideCut(pageByNumber[curStartPage], allOnStart, sliceTop, sliceBottom)
+            if (nonJunkLines.isEmpty() && !hasVisual) {
+                curStartPage++
+                startY = 0f
+            } else {
+                break
+            }
+        }
+
+        val effectiveEndLine = if (curEndPage < endLine.page) {
+            allLines.lastOrNull { it.page == curEndPage && !isJunkLine(it.text) }
+                ?: allLines.lastOrNull { it.page == curEndPage }
+                ?: endLine
+        } else {
+            endLine
+        }
+
+        val effectiveStartLine = if (curStartPage > startLine.page) {
+            allLines.firstOrNull { it.page == curStartPage && !isJunkLine(it.text) }
+                ?: allLines.firstOrNull { it.page == curStartPage }
+                ?: startLine
+        } else {
+            startLine
+        }
+
+        val spanUsedOcr = pages.any { it.pageNumber in curStartPage..curEndPage && it.usedOcr }
+        if (spanUsedOcr) {
+            uncertain = true
+            if (uncertainReason == null) {
+                uncertainReason = "Check cut"
+            }
+        }
+
+        return LocatedQuestionSpan(
+            label = label,
+            startLine = effectiveStartLine,
+            endLine = effectiveEndLine,
+            nextLine = nextLine,
+            startPage = curStartPage,
+            endPage = curEndPage,
+            startYFraction = startY,
+            endYFraction = endY,
+            isWholePages = !cutAutomatically,
+            isCutUncertain = uncertain,
+            uncertainReason = uncertainReason
+        )
+    }
+
+    /**
+     * Bundle B Rule 1: Extracts sorted distinct main question numbers (1..20) detected by heading rules.
+     */
+    fun extractPaperOutline(doc: ExtractedPaperDocument): List<Int> {
+        val allLines = doc.pages.flatMap { it.lines }
+        if (allLines.isEmpty()) return emptyList()
+        return (1..20).filter { n ->
+            findHeadingIndicesForMainQuestion(allLines, n).isNotEmpty()
+        }
+    }
+
+    /**
+     * Formats outline numbers as e.g. "Questions found: 1 to 9" or "Questions found: 1, 2, 4".
+     */
+    fun formatOutlineSummary(foundNumbers: List<Int>): String {
+        val sorted = foundNumbers.distinct().sorted()
+        if (sorted.isEmpty()) return "No headings found"
+        val parts = mutableListOf<String>()
+        var runStart = sorted.first()
+        var runEnd = sorted.first()
+        for (i in 1 until sorted.size) {
+            val cur = sorted[i]
+            if (cur == runEnd + 1) {
+                runEnd = cur
+            } else {
+                parts.addAll(formatOutlineRun(runStart, runEnd))
+                runStart = cur
+                runEnd = cur
+            }
+        }
+        parts.addAll(formatOutlineRun(runStart, runEnd))
+        return "Questions found: ${parts.joinToString(", ")}"
+    }
+
+    private fun formatOutlineRun(start: Int, end: Int): List<String> {
+        val len = end - start + 1
+        return if (len >= 3) {
+            listOf("$start to $end")
+        } else {
+            (start..end).map { it.toString() }
+        }
+    }
+
+    /**
+     * Bundle B Rule 1:
+     * Flags missing heading if a requested main question heading is missing, if requested+1 is missing
+     * before a later heading, or if the paper's heading sequence has a gap (e.g. 1, 2, 4 -> missing 3).
+     */
+    fun detectOutlineGapNotice(foundNumbers: List<Int>, targetLabel: String): String? {
+        val sorted = foundNumbers.distinct().sorted()
+        if (sorted.isEmpty()) return null
+        val parsed = parseLabelTarget(targetLabel)
+        val mainN = parsed?.first
+        if (mainN != null) {
+            if (mainN !in sorted) {
+                return "Question $mainN heading not found"
+            }
+            if ((mainN + 1) !in sorted && sorted.any { it > mainN + 1 }) {
+                return "Question ${mainN + 1} heading not found"
+            }
+        }
+        if (sorted.size >= 2) {
+            val minN = sorted.first()
+            val maxN = sorted.last()
+            val gap = (minN..maxN).firstOrNull { it !in sorted }
+            if (gap != null) {
+                return "Question $gap heading not found"
+            }
+        }
+        return null
+    }
+
+    private val REF_WORD_WITH_ID_REGEX = Regex(
+        """\b(TEXT|SOURCE|FIGURE|DIAGRAM|TABLE|GRAPH|ANNEXURE|ADDENDUM|TEKS|BRON|FIGUUR|GRAFIEK|TABEL|BYLAE)\s+([A-Z](?![A-Za-z])|\d+(?:\.\d+)*)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val REF_SHEET_REGEX = Regex(
+        """\b(DIAGRAM\s+SHEET|DIAGRAMBLAD|ANSWER\s+SHEET|ANTWOORDBLAD)(?:\s+([A-Z](?![A-Za-z])|\d+(?:\.\d+)*))?\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Bundle B Rule 2 (questions only):
+     * Scans lines inside the cut for references like TEXT A, FIGURE 3.2, ANNEXURE B, DIAGRAM SHEET, ANSWER SHEET.
+     * If a line starting with that exact word+id exists outside the cut (and not already in [extraPages]),
+     * returns the first [ReferenceSuggestion] (`"This question uses X on page Y. Add page Y?"`).
+     */
+    fun findOutsideReference(
+        qDoc: ExtractedPaperDocument,
+        startLineId: String?,
+        nextLineId: String?,
+        cutFromPage: Int,
+        cutToPage: Int,
+        extraPages: List<Int> = emptyList()
+    ): ReferenceSuggestion? {
+        if (startLineId.isNullOrBlank()) return null
+        val allLines = qDoc.pages.flatMap { it.lines }
+        if (allLines.isEmpty()) return null
+        val startIdx = allLines.indexOfFirst { it.id == startLineId }
+        if (startIdx < 0) return null
+        val endIdxExclusive = if (!nextLineId.isNullOrBlank()) {
+            allLines.indexOfFirst { it.id == nextLineId }.takeIf { it > startIdx } ?: allLines.size
+        } else {
+            allLines.size
+        }
+
+        val cutLines = allLines.subList(startIdx, endIdxExclusive)
+        val extraSet = extraPages.toSet()
+
+        // Collect ordered distinct normalized references mentioned in the cut
+        val referencedItems = linkedMapOf<String, Pair<String, String?>>() // displayName -> (word, id?)
+        for (line in cutLines) {
+            for (m in REF_SHEET_REGEX.findAll(line.text)) {
+                val sheetWord = m.groupValues[1].replace(Regex("""\s+"""), " ").uppercase()
+                val optId = m.groupValues[2].trim().takeIf { it.isNotEmpty() }?.uppercase()
+                val key = if (optId != null) "$sheetWord $optId" else sheetWord
+                referencedItems.putIfAbsent(key, sheetWord to optId)
+            }
+            for (m in REF_WORD_WITH_ID_REGEX.findAll(line.text)) {
+                val refWord = m.groupValues[1].uppercase()
+                val refId = m.groupValues[2].uppercase()
+                val key = "$refWord $refId"
+                referencedItems.putIfAbsent(key, refWord to refId)
+            }
+        }
+        if (referencedItems.isEmpty()) return null
+
+        // Look for any line OUTSIDE the cut whose start defines that word + id
+        for ((displayName, pair) in referencedItems) {
+            val (refWord, refId) = pair
+            val wordPattern = refWord.split(' ').joinToString("""\s+""") { Regex.escape(it) }
+            val startRegex = if (refId != null) {
+                Regex("""^(?i)$wordPattern\s+${Regex.escape(refId)}(?:$|[^A-Za-z0-9.])""")
+            } else {
+                Regex("""^(?i)$wordPattern(?:$|[^A-Za-z0-9.])""")
+            }
+
+            val outsideMatch = allLines.withIndex().firstOrNull { (idx, candidate) ->
+                val p = candidate.page
+                if (p in extraSet) return@firstOrNull false
+                val outsideLineSpan = idx < startIdx || idx >= endIdxExclusive
+                val outsidePageRange = p !in cutFromPage..cutToPage
+                if (!outsideLineSpan || !outsidePageRange) return@firstOrNull false
+                val cleaned = candidate.text
+                    .trimStart { !it.isLetterOrDigit() }
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+                startRegex.containsMatchIn(cleaned)
+            }
+
+            if (outsideMatch != null) {
+                return ReferenceSuggestion(
+                    refName = displayName,
+                    pageNumber = outsideMatch.value.page
+                )
+            }
+        }
+        return null
+    }
+}

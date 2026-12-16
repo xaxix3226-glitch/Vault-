@@ -75,8 +75,10 @@ import com.example.data.ai.AiSettingsState
 import com.example.data.ai.MemoPairingMatcher
 import com.example.data.ai.StagedAiDocument
 import com.example.data.ai.StagedPaperDraftInput
+import com.example.data.ai.TesseractDownloadUiState
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
+import com.example.ui.components.MiddleEllipsisText
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.CardSurface
 import com.example.ui.theme.DangerRed
@@ -113,12 +115,15 @@ fun AiImportFlowScreen(
     topics: List<TopicEntity>,
     initialTopicId: Long?,
     aiSettings: AiSettingsState,
+    tesseractState: TesseractDownloadUiState = TesseractDownloadUiState(),
     activeQueueCount: Int = 0,
     initialDraftPapers: List<StagedPaperDraftInput> = emptyList(),
     initialUnattachedMemos: List<StagedAiDocument> = emptyList(),
     onBack: () -> Unit,
     onAddNewTopic: (subjectId: Long, name: String, onAdded: (Long) -> Unit) -> Unit,
     onAcceptPrivacyConsent: () -> Unit,
+    onMarkTesseractPromptHandled: () -> Unit = {},
+    onDownloadTesseractPack: () -> Unit = {},
     onMarkNotificationPermissionAsked: () -> Unit = {},
     onStartJob: (
         subjectId: Long,
@@ -176,10 +181,26 @@ fun AiImportFlowScreen(
     // Request prompt state
     var requestText by remember { mutableStateOf("") }
 
-    // Consent & Notification rationale state
+    // Consent, Tesseract prompt & Notification rationale state
     var showConsentDialog by remember { mutableStateOf(false) }
+    var showTesseractPromptDialog by remember { mutableStateOf(false) }
+    var launchAfterTesseractPrompt by remember { mutableStateOf(false) }
     var showNotificationRationaleDialog by remember { mutableStateOf(false) }
     var isStartingJob by remember { mutableStateOf(false) }
+
+    LaunchedEffect(
+        aiSettings.consentAccepted,
+        aiSettings.tesseractPromptHandled,
+        tesseractState.isAnyDownloaded
+    ) {
+        if (aiSettings.consentAccepted &&
+            !aiSettings.tesseractPromptHandled &&
+            !tesseractState.isAnyDownloaded
+        ) {
+            launchAfterTesseractPrompt = false
+            showTesseractPromptDialog = true
+        }
+    }
 
     fun handleCloseWithCleanup() {
         if (paperRows.isNotEmpty() || unattachedMemoPool.isNotEmpty()) {
@@ -247,14 +268,20 @@ fun AiImportFlowScreen(
             stagingError = "Maximum of 50 papers reached."
             return@rememberLauncherForActivityResult
         }
+        val existingHashes = (
+            paperRows.map { it.questionDoc.sha256Hash } +
+                paperRows.mapNotNull { it.memoDoc?.sha256Hash } +
+                unattachedMemoPool.map { it.sha256Hash }
+            ).filter { it.isNotBlank() }.toSet()
         isStagingFiles = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                AiImportStorageManager.stagePickedPdfUris(context, draftId, uris)
+                AiImportStorageManager.stagePickedPdfBatch(context, draftId, uris, existingHashes)
             }
             isStagingFiles = false
             result.fold(
-                onSuccess = { docs ->
+                onSuccess = { batch ->
+                    val docs = batch.docs
                     val likelyMemos = docs.filter { MemoPairingMatcher.isLikelyMemoFileName(it.displayName) }
                     val likelyPapers = docs.filterNot { MemoPairingMatcher.isLikelyMemoFileName(it.displayName) }
                     val papersToAdd = if (likelyPapers.isNotEmpty()) likelyPapers else docs
@@ -267,8 +294,14 @@ fun AiImportFlowScreen(
                     val (pairedRows, remainingMemos) = applyMemoSuggestions(mergedRows, combinedMemos)
                     paperRows = pairedRows
                     unattachedMemoPool = remainingMemos
-                    if (papersToAdd.size > cappedPapers.size) {
-                        stagingError = "Added ${cappedPapers.size} papers (50 paper batch limit)."
+                    val allNotices = buildList {
+                        addAll(batch.notices)
+                        if (papersToAdd.size > cappedPapers.size) {
+                            add("Added ${cappedPapers.size} papers (50 paper batch limit).")
+                        }
+                    }
+                    if (allNotices.isNotEmpty()) {
+                        stagingError = allNotices.joinToString("\n")
                     }
                 },
                 onFailure = { err ->
@@ -319,18 +352,26 @@ fun AiImportFlowScreen(
     ) { uris: List<Uri> ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         stagingError = null
+        val existingHashes = (
+            paperRows.map { it.questionDoc.sha256Hash } +
+                paperRows.mapNotNull { it.memoDoc?.sha256Hash } +
+                unattachedMemoPool.map { it.sha256Hash }
+            ).filter { it.isNotBlank() }.toSet()
         isStagingFiles = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                AiImportStorageManager.stagePickedPdfUris(context, draftId, uris)
+                AiImportStorageManager.stagePickedPdfBatch(context, draftId, uris, existingHashes)
             }
             isStagingFiles = false
             result.fold(
-                onSuccess = { memos ->
-                    val combined = unattachedMemoPool + memos
+                onSuccess = { batch ->
+                    val combined = unattachedMemoPool + batch.docs
                     val (pairedRows, remaining) = applyMemoSuggestions(paperRows, combined)
                     paperRows = pairedRows
                     unattachedMemoPool = remaining
+                    if (batch.notices.isNotEmpty()) {
+                        stagingError = batch.notices.joinToString("\n")
+                    }
                 },
                 onFailure = { err ->
                     stagingError = err.localizedMessage ?: "Failed copying memo PDFs."
@@ -379,12 +420,15 @@ fun AiImportFlowScreen(
         isStagingFiles = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                AiImportStorageManager.stagePickedPdfUris(context, draftId, listOf(uri))
+                AiImportStorageManager.stagePickedPdfBatch(context, draftId, listOf(uri))
             }
             isStagingFiles = false
             result.fold(
-                onSuccess = { docs ->
-                    val memoDoc = docs.firstOrNull() ?: return@fold
+                onSuccess = { batch ->
+                    if (batch.notices.isNotEmpty()) {
+                        stagingError = batch.notices.joinToString("\n")
+                    }
+                    val memoDoc = batch.docs.firstOrNull() ?: return@fold
                     var replacedMemo: StagedAiDocument? = null
                     paperRows = paperRows.map { row ->
                         if (row.rowId == rowId) {
@@ -647,12 +691,13 @@ fun AiImportFlowScreen(
                                     }
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(
+                                        MiddleEllipsisText(
                                             text = row.questionDoc.displayName,
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 2,
+                                            modifier = Modifier.fillMaxWidth()
                                         )
                                         Text(
                                             text = "${row.questionDoc.pageCount} ${if (row.questionDoc.pageCount == 1) "page" else "pages"}",
@@ -694,26 +739,30 @@ fun AiImportFlowScreen(
                                     )
 
                                     if (row.memoDoc != null) {
-                                        Text(
-                                            text = row.memoDoc.displayName,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Surface(
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = LightSuccess
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            Text(
-                                                text = "Matched",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = SuccessGreen,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            MiddleEllipsisText(
+                                                text = row.memoDoc.displayName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                modifier = Modifier.fillMaxWidth()
                                             )
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = LightSuccess
+                                            ) {
+                                                Text(
+                                                    text = "Matched",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = SuccessGreen,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                )
+                                            }
                                         }
                                         IconButton(
                                             onClick = { memoSlotSheetRow = row },
@@ -784,12 +833,12 @@ fun AiImportFlowScreen(
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            Text(
+                            MiddleEllipsisText(
                                 text = subjectName,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                maxLines = 2,
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                     },
@@ -906,6 +955,7 @@ fun AiImportFlowScreen(
                                     color = Color.White.copy(alpha = 0.8f)
                                 )
                                 Row(
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -915,13 +965,13 @@ fun AiImportFlowScreen(
                                             .clip(CircleShape)
                                             .background(topicColor)
                                     )
-                                    Text(
+                                    MiddleEllipsisText(
                                         text = selectedTopic?.name ?: "Choose a topic",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        maxLines = 2,
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
                             }
@@ -1285,13 +1335,13 @@ fun AiImportFlowScreen(
                                             )
                                         }
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "${memo.displayName} (${memo.pageCount}p)",
+                                        MiddleEllipsisText(
+                                            text = memo.displayName,
+                                            suffix = " (${memo.pageCount}p)",
                                             style = MaterialTheme.typography.bodySmall,
                                             fontWeight = FontWeight.SemiBold,
                                             color = InkText,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                            maxLines = 2,
                                             modifier = Modifier.weight(1f)
                                         )
                                         if (firstUnpairedRow != null) {
@@ -1452,7 +1502,6 @@ fun AiImportFlowScreen(
 
                         val canStart = selectedTopicId != null &&
                             paperRows.isNotEmpty() &&
-                            requestText.isNotBlank() &&
                             !isStagingFiles &&
                             !isStartingJob
 
@@ -1750,10 +1799,12 @@ fun AiImportFlowScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "Memo for ${targetRow.questionDoc.displayName}",
+                MiddleEllipsisText(
+                    text = targetRow.questionDoc.displayName,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 Button(
@@ -1818,10 +1869,15 @@ fun AiImportFlowScreen(
                                     memoSlotSheetRow = null
                                 }
                         ) {
-                            Text(
-                                text = "${poolMemo.displayName} (${poolMemo.pageCount}p)",
-                                modifier = Modifier.padding(14.dp),
-                                fontWeight = FontWeight.Medium
+                            MiddleEllipsisText(
+                                text = poolMemo.displayName,
+                                suffix = " (${poolMemo.pageCount}p)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp)
                             )
                         }
                     }
@@ -1925,7 +1981,12 @@ fun AiImportFlowScreen(
                         onClick = {
                             showConsentDialog = false
                             onAcceptPrivacyConsent()
-                            proceedWithNotificationCheckOrLaunch()
+                            if (!aiSettings.tesseractPromptHandled && !tesseractState.isAnyDownloaded) {
+                                launchAfterTesseractPrompt = true
+                                showTesseractPromptDialog = true
+                            } else {
+                                proceedWithNotificationCheckOrLaunch()
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
                         shape = RoundedCornerShape(16.dp),
@@ -1962,6 +2023,63 @@ fun AiImportFlowScreen(
                 Spacer(modifier = Modifier.height(8.dp))
             }
         }
+    }
+
+    if (showTesseractPromptDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showTesseractPromptDialog = false
+                onMarkTesseractPromptHandled()
+                if (launchAfterTesseractPrompt) {
+                    launchAfterTesseractPrompt = false
+                    proceedWithNotificationCheckOrLaunch()
+                }
+            },
+            title = {
+                Text(
+                    text = "Backup reader (Tesseract)",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Download the backup reader (Tesseract)? It helps read scanned papers. About 6 MB, Wi-Fi only."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showTesseractPromptDialog = false
+                        onMarkTesseractPromptHandled()
+                        onDownloadTesseractPack()
+                        if (launchAfterTesseractPrompt) {
+                            launchAfterTesseractPrompt = false
+                            proceedWithNotificationCheckOrLaunch()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                    modifier = Modifier.testTag("tesseract_prompt_download_now")
+                ) {
+                    Text("Download now", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showTesseractPromptDialog = false
+                        onMarkTesseractPromptHandled()
+                        if (launchAfterTesseractPrompt) {
+                            launchAfterTesseractPrompt = false
+                            proceedWithNotificationCheckOrLaunch()
+                        }
+                    },
+                    modifier = Modifier.testTag("tesseract_prompt_later")
+                ) {
+                    Text("Later")
+                }
+            },
+            modifier = Modifier.testTag("ai_first_use_tesseract_dialog")
+        )
     }
 
     if (showNotificationRationaleDialog) {
@@ -2087,13 +2205,13 @@ private fun InlinePaperMemoPairCard(
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
+                    MiddleEllipsisText(
                         text = row.questionDoc.displayName,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth()
                     )
                     Text(
                         text = "${row.questionDoc.pageCount} ${if (row.questionDoc.pageCount == 1) "page" else "pages"} · ${if (row.questionDoc.isPdf) "PDF" else "Images"}",
@@ -2145,26 +2263,30 @@ private fun InlinePaperMemoPairCard(
                 }
 
                 if (row.memoDoc != null) {
-                    Text(
-                        text = row.memoDoc.displayName,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = LightSuccess
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
-                            text = if (row.isMemoConfirmed) "Matched" else "Auto-matched",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = SuccessGreen,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        MiddleEllipsisText(
+                            text = row.memoDoc.displayName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth()
                         )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = LightSuccess
+                        ) {
+                            Text(
+                                text = if (row.isMemoConfirmed) "Matched" else "Auto-matched",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = SuccessGreen,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onChangeMemo,

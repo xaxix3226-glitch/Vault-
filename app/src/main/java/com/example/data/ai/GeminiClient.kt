@@ -1,5 +1,6 @@
 package com.example.data.ai
 
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -10,18 +11,12 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-
-data class GeminiLocateSpan(
-    val startLineId: String,
-    val nextLineId: String?
-)
 
 data class GeminiLocateItem(
     val label: String,
     val topicGuess: String,
-    val question: GeminiLocateSpan,
-    val memo: GeminiLocateSpan?,
     val confidence: String,
     val reason: String
 )
@@ -61,6 +56,7 @@ sealed interface GeminiAnalyzeResult {
     data class NoInternet(val reason: String) : GeminiAnalyzeResult
     data class PaperTooLong(val reason: String = "Paper too long") : GeminiAnalyzeResult
     data class Failure(val reason: String) : GeminiAnalyzeResult
+    data object Cancelled : GeminiAnalyzeResult
 }
 
 /**
@@ -76,6 +72,33 @@ class GeminiClient(
 
     private val unsupportedThinkingModels: MutableSet<String> =
         Collections.synchronizedSet(mutableSetOf())
+    private val activeCallsByJob = ConcurrentHashMap<Long, MutableSet<Call>>()
+    private val cancelledJobsInFlight = ConcurrentHashMap.newKeySet<Long>()
+
+    fun cancelActiveCallsForJob(jobId: Long) {
+        cancelledJobsInFlight.add(jobId)
+        val calls = activeCallsByJob[jobId]?.toList().orEmpty()
+        calls.forEach { call ->
+            runCatching { call.cancel() }
+        }
+    }
+
+    fun clearCancelledInFlightFlag(jobId: Long) {
+        cancelledJobsInFlight.remove(jobId)
+    }
+
+    private fun registerActiveCall(jobId: Long?, call: Call) {
+        if (jobId == null) return
+        val set = activeCallsByJob.computeIfAbsent(jobId) {
+            Collections.synchronizedSet(mutableSetOf())
+        }
+        set.add(call)
+    }
+
+    private fun unregisterActiveCall(jobId: Long?, call: Call) {
+        if (jobId == null) return
+        activeCallsByJob[jobId]?.remove(call)
+    }
 
     companion object {
         const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
@@ -100,49 +123,25 @@ class GeminiClient(
             }
         }
 
+        fun buildHiddenPrompt(subject: String, topic: String, userRequest: String): String {
+            val top = topic.trim().ifEmpty { "General" }
+            val effReq = userRequest.trim().ifEmpty { top }
+            val subj = subject.trim().ifEmpty { "School subject" }
+            return "You choose which questions of a school exam paper match the student's request. " +
+                "Subject $subj, topic $top. " +
+                "Lines look like [p7-l12]. " +
+                "Request: $effReq. " +
+                "Return ONLY JSON: {items:[{label,topic_guess,confidence:'high'|'medium'|'low',reason}],notes}. " +
+                "label is 'Question 3' or a sub-question like '3.2' only when just that part matches. " +
+                "Return every match; skip cover, instructions, information and formula sheets; empty list if none. " +
+                "No line IDs or page numbers."
+        }
+
         fun buildHiddenPrompt(userRequest: String): String {
-            return "You locate content in school exam papers. You receive numbered lines like [p7-l12]. " +
-                "The student asks: $userRequest. Return ONLY JSON. If the request names a number " +
-                "(Question 2, 1.1, 3.2.1), return exactly that item with all its sub-parts: 1.1 includes " +
-                "1.1.1 to 1.1.3 and ends where 1.2 starts; Question 2 ends where Question 3 starts. A request " +
-                "for several numbers gives one item per number. If a sub-question is requested, start at the " +
-                "shared statement above its first sub-question when there is one. If the request names a topic, " +
-                "return each main question mainly about it; if only some sub-questions are about it, return " +
-                "those with the shared statement and say so in reason; mixed topics get confidence medium with " +
-                "a reason. Skip cover pages, instructions and formula sheets. Use only line IDs that exist, " +
-                "never invent, and return an empty list if nothing matches. For the memo, find the same numbers " +
-                "using the memo's own line IDs, otherwise null. Do not rewrite or solve."
+            return buildHiddenPrompt(subject = "School subject", topic = "General", userRequest = userRequest)
         }
 
         fun buildResponseSchemaJson(): JSONObject {
-            fun buildSpanProperties(): JSONObject {
-                return JSONObject().apply {
-                    put("start_line_id", JSONObject().put("type", "STRING"))
-                    put(
-                        "next_line_id",
-                        JSONObject().apply {
-                            put("type", "STRING")
-                            put("nullable", true)
-                        }
-                    )
-                }
-            }
-
-            val requiredSpanFields = JSONArray()
-                .put("start_line_id")
-                .put("next_line_id")
-
-            val questionSpanSchema = JSONObject().apply {
-                put("type", "OBJECT")
-                put("properties", buildSpanProperties())
-                put("required", requiredSpanFields)
-            }
-            val nullableMemoSpanSchema = JSONObject().apply {
-                put("type", "OBJECT")
-                put("nullable", true)
-                put("properties", buildSpanProperties())
-                put("required", requiredSpanFields)
-            }
             val itemSchema = JSONObject().apply {
                 put("type", "OBJECT")
                 put(
@@ -150,8 +149,6 @@ class GeminiClient(
                     JSONObject().apply {
                         put("label", JSONObject().put("type", "STRING"))
                         put("topic_guess", JSONObject().put("type", "STRING"))
-                        put("question", questionSpanSchema)
-                        put("memo", nullableMemoSpanSchema)
                         put(
                             "confidence",
                             JSONObject().apply {
@@ -167,8 +164,6 @@ class GeminiClient(
                     JSONArray()
                         .put("label")
                         .put("topic_guess")
-                        .put("question")
-                        .put("memo")
                         .put("confidence")
                         .put("reason")
                 )
@@ -297,8 +292,11 @@ class GeminiClient(
         modelId: String,
         userRequest: String,
         numberedPaperText: String,
+        subject: String = "School subject",
+        topic: String = "General",
         allowThinkingConfig: Boolean = true,
-        onThinkingConfigUnsupported: ((String) -> Unit)? = null
+        onThinkingConfigUnsupported: ((String) -> Unit)? = null,
+        jobId: Long? = null
     ): GeminiAnalyzeResult {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -311,15 +309,25 @@ class GeminiClient(
         if (numberedPaperText.isBlank()) {
             return GeminiAnalyzeResult.Failure("No readable text was extracted from this paper.")
         }
+        if (jobId != null && cancelledJobsInFlight.contains(jobId)) {
+            return GeminiAnalyzeResult.Cancelled
+        }
 
         val shouldSendThinking = allowThinkingConfig && (cleanModel !in unsupportedThinkingModels)
         val firstAttempt = executeAnalyzeRequest(
             trimmedKey = trimmedKey,
             cleanModel = cleanModel,
+            subject = subject,
+            topic = topic,
             userRequest = userRequest,
             numberedPaperText = numberedPaperText,
-            includeThinkingConfig = shouldSendThinking
+            includeThinkingConfig = shouldSendThinking,
+            jobId = jobId
         )
+
+        if (firstAttempt is PublicAttempt && firstAttempt.result is GeminiAnalyzeResult.Cancelled) {
+            return GeminiAnalyzeResult.Cancelled
+        }
 
         if (shouldSendThinking && firstAttempt is ThinkingRejectedHttp400) {
             unsupportedThinkingModels.add(cleanModel)
@@ -327,9 +335,12 @@ class GeminiClient(
             return executeAnalyzeRequest(
                 trimmedKey = trimmedKey,
                 cleanModel = cleanModel,
+                subject = subject,
+                topic = topic,
                 userRequest = userRequest,
                 numberedPaperText = numberedPaperText,
-                includeThinkingConfig = false
+                includeThinkingConfig = false,
+                jobId = jobId
             ).toPublicResult()
         }
 
@@ -348,18 +359,25 @@ class GeminiClient(
     private fun executeAnalyzeRequest(
         trimmedKey: String,
         cleanModel: String,
+        subject: String,
+        topic: String,
         userRequest: String,
         numberedPaperText: String,
-        includeThinkingConfig: Boolean
+        includeThinkingConfig: Boolean,
+        jobId: Long? = null
     ): InternalAnalyzeAttempt {
+        var activeCall: Call? = null
         return try {
+            if (jobId != null && cancelledJobsInFlight.contains(jobId)) {
+                return PublicAttempt(GeminiAnalyzeResult.Cancelled)
+            }
             val payload = JSONObject().apply {
                 put(
                     "systemInstruction",
                     JSONObject().put(
                         "parts",
                         JSONArray().put(
-                            JSONObject().put("text", buildHiddenPrompt(userRequest))
+                            JSONObject().put("text", buildHiddenPrompt(subject = subject, topic = topic, userRequest = userRequest))
                         )
                     )
                 )
@@ -394,7 +412,18 @@ class GeminiClient(
                 .header("x-goog-api-key", trimmedKey)
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            val call = httpClient.newCall(request)
+            activeCall = call
+            registerActiveCall(jobId, call)
+            if (jobId != null && cancelledJobsInFlight.contains(jobId)) {
+                runCatching { call.cancel() }
+                return PublicAttempt(GeminiAnalyzeResult.Cancelled)
+            }
+
+            call.execute().use { response ->
+                if (call.isCanceled() || (jobId != null && cancelledJobsInFlight.contains(jobId))) {
+                    return PublicAttempt(GeminiAnalyzeResult.Cancelled)
+                }
                 val bodyStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val mapped = mapAnalyzeHttpError(
@@ -402,7 +431,8 @@ class GeminiClient(
                         body = bodyStr,
                         retryAfter = response.header("Retry-After")?.toLongOrNull()
                     )
-                    if (includeThinkingConfig && response.code == 400 && mapped is GeminiAnalyzeResult.Failure) {
+                    val mentionsThinking = bodyStr.contains("thinking", ignoreCase = true)
+                    if (includeThinkingConfig && (mentionsThinking || (response.code == 400 && mapped !is GeminiAnalyzeResult.InvalidKey && mapped !is GeminiAnalyzeResult.PaperTooLong))) {
                         return ThinkingRejectedHttp400(mapped)
                     }
                     return PublicAttempt(mapped)
@@ -410,17 +440,40 @@ class GeminiClient(
                 PublicAttempt(parseGenerateContentResponse(bodyStr))
             }
         } catch (e: SocketTimeoutException) {
-            PublicAttempt(GeminiAnalyzeResult.Failure("Request timed out."))
+            if (activeCall?.isCanceled() == true || (jobId != null && cancelledJobsInFlight.contains(jobId))) {
+                PublicAttempt(GeminiAnalyzeResult.Cancelled)
+            } else {
+                PublicAttempt(GeminiAnalyzeResult.TransientServerError(408, "Request timed out.", retryAfterSeconds = 1L))
+            }
         } catch (e: InterruptedIOException) {
-            PublicAttempt(GeminiAnalyzeResult.Failure("Request timed out."))
+            if (activeCall?.isCanceled() == true || (jobId != null && cancelledJobsInFlight.contains(jobId))) {
+                PublicAttempt(GeminiAnalyzeResult.Cancelled)
+            } else {
+                PublicAttempt(GeminiAnalyzeResult.TransientServerError(408, "Request timed out.", retryAfterSeconds = 1L))
+            }
         } catch (e: IOException) {
-            if (isTimeoutException(e)) {
-                PublicAttempt(GeminiAnalyzeResult.Failure("Request timed out."))
+            if (activeCall?.isCanceled() == true || (jobId != null && cancelledJobsInFlight.contains(jobId))) {
+                PublicAttempt(GeminiAnalyzeResult.Cancelled)
+            } else if (isTimeoutException(e)) {
+                PublicAttempt(GeminiAnalyzeResult.TransientServerError(408, "Request timed out.", retryAfterSeconds = 1L))
             } else {
                 PublicAttempt(GeminiAnalyzeResult.NoInternet("No internet connection."))
             }
         } catch (t: Throwable) {
-            PublicAttempt(GeminiAnalyzeResult.Failure(t.localizedMessage ?: "Failed analyzing paper with Gemini."))
+            if (activeCall?.isCanceled() == true || (jobId != null && cancelledJobsInFlight.contains(jobId))) {
+                PublicAttempt(GeminiAnalyzeResult.Cancelled)
+            } else {
+                PublicAttempt(
+                    GeminiAnalyzeResult.Failure(
+                        sanitizeNoThinking(
+                            t.localizedMessage.orEmpty(),
+                            "Failed analyzing paper with Gemini."
+                        )
+                    )
+                )
+            }
+        } finally {
+            activeCall?.let { unregisterActiveCall(jobId, it) }
         }
     }
 
@@ -475,14 +528,6 @@ class GeminiClient(
                         .trim()
                         .ifEmpty { "Question" }
                     val topicGuess = itemObj.optString("topic_guess", "").trim()
-
-                    val qObj = itemObj.optJSONObject("question")
-                    val questionSpan = parseSpan(qObj)
-                        ?: GeminiLocateSpan(startLineId = "", nextLineId = null)
-
-                    val memoObj = if (itemObj.isNull("memo")) null else itemObj.optJSONObject("memo")
-                    val memoSpan = parseSpan(memoObj)
-
                     val rawConfidence = itemObj.optString("confidence", "medium").trim().lowercase()
                     val confidence = when (rawConfidence) {
                         "high", "medium", "low" -> rawConfidence
@@ -493,8 +538,6 @@ class GeminiClient(
                         GeminiLocateItem(
                             label = qLabel,
                             topicGuess = topicGuess,
-                            question = questionSpan,
-                            memo = memoSpan,
                             confidence = confidence,
                             reason = reason
                         )
@@ -507,21 +550,6 @@ class GeminiClient(
         }
     }
 
-    private fun parseSpan(obj: JSONObject?): GeminiLocateSpan? {
-        if (obj == null) return null
-        val startLineId = obj.optString("start_line_id", "").trim()
-        val nextLineId = if (!obj.has("next_line_id") || obj.isNull("next_line_id")) {
-            null
-        } else {
-            obj.optString("next_line_id", "")
-                .trim()
-                .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
-        }
-        return GeminiLocateSpan(
-            startLineId = startLineId,
-            nextLineId = nextLineId
-        )
-    }
 
     private fun stripMarkdownCodeFences(text: String): String {
         var s = text.trim()
@@ -583,8 +611,17 @@ class GeminiClient(
                 GeminiModelsResult.Error("Gemini is temporarily unavailable (HTTP $code). Try again.")
             }
             else -> {
-                GeminiModelsResult.Error(message.ifBlank { "Request failed (HTTP $code)." })
+                GeminiModelsResult.Error(sanitizeNoThinking(message, "Request failed (HTTP $code)."))
             }
+        }
+    }
+
+    private fun sanitizeNoThinking(raw: String, fallback: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.isEmpty() || trimmed.contains("thinking", ignoreCase = true)) {
+            fallback
+        } else {
+            trimmed
         }
     }
 
@@ -611,7 +648,7 @@ class GeminiClient(
                 GeminiAnalyzeResult.InvalidKey("Invalid Gemini key. Update your key in Settings > AI import.")
             }
             code == 404 || (code == 400 && combined.contains("model") && (combined.contains("not found") || combined.contains("not supported") || combined.contains("deprecated"))) -> {
-                GeminiAnalyzeResult.ModelUnavailable(message.ifBlank { "Selected Gemini model is unavailable." })
+                GeminiAnalyzeResult.ModelUnavailable(sanitizeNoThinking(message, "Selected Gemini model is unavailable."))
             }
             code in 500..599 -> {
                 GeminiAnalyzeResult.TransientServerError(
@@ -621,7 +658,9 @@ class GeminiClient(
                 )
             }
             else -> {
-                GeminiAnalyzeResult.Failure(message.ifBlank { "Gemini returned HTTP $code." })
+                GeminiAnalyzeResult.Failure(
+                    sanitizeNoThinking(message, "Gemini returned HTTP $code.")
+                )
             }
         }
     }

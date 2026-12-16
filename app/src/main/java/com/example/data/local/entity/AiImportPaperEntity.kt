@@ -37,7 +37,10 @@ data class AiImportPaperEntity(
     val errorMessage: String? = null,
     val notes: String? = null,
     val retryCount: Int = 0,
-    val foundCount: Int = 0
+    val foundCount: Int = 0,
+    val outlineSummary: String? = null,
+    val readEngineLabel: String? = null,
+    val secondsPerPage: Double? = null
 ) {
     fun getQuestionPaths(): List<String> = decodePaths(questionPathsJson)
 

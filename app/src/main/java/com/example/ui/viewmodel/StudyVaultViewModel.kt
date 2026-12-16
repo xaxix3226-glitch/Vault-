@@ -14,12 +14,17 @@ import com.example.data.DataModule
 import com.example.data.ai.AcceptAiResultOutcome
 import com.example.data.ai.AiAcceptProgress
 import com.example.data.ai.AiImportQueueManager
+import com.example.data.ai.AiJobClearSnapshot
 import com.example.data.ai.AiKeyStoreManager
 import com.example.data.ai.AiSettingsState
 import com.example.data.ai.BulkAcceptReport
 import com.example.data.ai.GeminiModelOption
 import com.example.data.ai.GeminiModelsResult
+import com.example.data.ai.ScannedPageReaderMode
 import com.example.data.ai.StagedPaperDraftInput
+import com.example.data.ai.TesseractDownloadUiState
+import com.example.data.ai.TesseractLanguage
+import com.example.data.ai.TesseractOcrManager
 import com.example.data.local.dao.QuestionWithTopicInfo
 import com.example.data.local.entity.AiImportJobEntity
 import com.example.data.local.entity.AiImportPaperEntity
@@ -128,16 +133,17 @@ sealed interface TrashUndoTarget {
     data class Note(val id: Long) : TrashUndoTarget
     data class NoteDocument(val id: Long) : TrashUndoTarget
     data class NoteFolder(val id: Long) : TrashUndoTarget
-    data class AiJob(val id: Long) : TrashUndoTarget
+    data class AiJob(val id: Long, val snapshot: AiJobClearSnapshot? = null) : TrashUndoTarget
 }
 
 data class TrashPromptState(
     val targets: List<TrashUndoTarget>,
-    val version: Long
+    val version: Long,
+    val customMessage: String? = null
 ) {
     val itemCount: Int get() = targets.size
     val message: String
-        get() = if (targets.size <= 1) {
+        get() = customMessage ?: if (targets.size <= 1) {
             "Moved to Trash"
         } else {
             "${targets.size} items moved to Trash"
@@ -208,6 +214,7 @@ class StudyVaultViewModel(
     init {
         viewModelScope.launch(Dispatchers.IO) {
             AiKeyStoreManager.refreshState(app)
+            repository.migrateLegacyDonePrefsIfNeeded(app)
             repository.runStartupCleanup(app)
             _activeImportSession.value = ImportSessionManager.getActiveSession(app)
             val hasData = repository.hasAnyDataIncludingTrash()
@@ -326,12 +333,6 @@ class StudyVaultViewModel(
         if (question.id <= 0L) return
         _lastOpenedQuestionId.value = question.id
         TimerSettings.setLastOpenedQuestionId(app, question.id)
-        val subjectId = if (question.subjectId > 0L) question.subjectId else (_selectedSubjectId.value ?: 0L)
-        if (subjectId > 0L) {
-            viewModelScope.launch {
-                repository.markQuestionPractised(subjectId)
-            }
-        }
     }
 
     // ---------------- Trash State & Global Trash Prompt ----------------
@@ -353,13 +354,23 @@ class StudyVaultViewModel(
     private val _trashPromptState = MutableStateFlow<TrashPromptState?>(null)
     val trashPromptState: StateFlow<TrashPromptState?> = _trashPromptState.asStateFlow()
 
-    private fun recordSoftDelete(targets: List<TrashUndoTarget>) {
+    private fun recordSoftDelete(
+        targets: List<TrashUndoTarget>,
+        customMessage: String? = null
+    ) {
         if (targets.isEmpty()) return
         val existing = _trashPromptState.value
         val merged = if (existing != null) existing.targets + targets else targets
+        val resolvedMessage = when {
+            existing == null -> customMessage
+            customMessage != null && existing.customMessage == customMessage -> customMessage
+            existing.customMessage == "Job cleared" && customMessage != null -> customMessage
+            else -> null
+        }
         _trashPromptState.value = TrashPromptState(
             targets = merged,
-            version = System.nanoTime()
+            version = System.nanoTime(),
+            customMessage = resolvedMessage
         )
     }
 
@@ -371,6 +382,7 @@ class StudyVaultViewModel(
         val current = _trashPromptState.value ?: return
         _trashPromptState.value = null
         viewModelScope.launch {
+            val aiSnapshots = mutableListOf<AiJobClearSnapshot>()
             current.targets.asReversed().forEach { target ->
                 when (target) {
                     is TrashUndoTarget.Subject -> repository.restoreSubject(target.id)
@@ -381,8 +393,18 @@ class StudyVaultViewModel(
                     is TrashUndoTarget.Note -> repository.restoreNote(target.id)
                     is TrashUndoTarget.NoteDocument -> repository.restoreNoteDocument(target.id)
                     is TrashUndoTarget.NoteFolder -> repository.restoreNoteFolder(target.id)
-                    is TrashUndoTarget.AiJob -> repository.restoreAiJob(target.id)
+                    is TrashUndoTarget.AiJob -> {
+                        val snap = target.snapshot
+                        if (snap != null) {
+                            aiSnapshots.add(snap)
+                        } else {
+                            repository.restoreAiJob(target.id)
+                        }
+                    }
                 }
+            }
+            if (aiSnapshots.isNotEmpty()) {
+                aiRepository.restoreClearedJobsFromUndo(aiSnapshots, enqueueWorker = true)
             }
         }
     }
@@ -1552,15 +1574,10 @@ class StudyVaultViewModel(
         }
     }
 
-    fun markQuestionAnswerRevealed(question: QuestionEntity) {
+    fun toggleQuestionDone(question: QuestionEntity) {
         if (question.id <= 0L) return
-        val resolvedSubjectId = if (question.subjectId > 0L) {
-            question.subjectId
-        } else {
-            _selectedSubjectId.value ?: 0L
-        }
         viewModelScope.launch {
-            repository.markQuestionAnswerRevealed(question.id, resolvedSubjectId)
+            repository.setQuestionDone(question.id, !question.isDone)
         }
     }
 
@@ -1747,6 +1764,7 @@ class StudyVaultViewModel(
     private val aiRepository by lazy { DataModule.provideAiImportRepository(app) }
 
     val aiSettingsState: StateFlow<AiSettingsState> = AiKeyStoreManager.settingsState
+    val tesseractUiState: StateFlow<TesseractDownloadUiState> = TesseractOcrManager.uiState
 
     private val _aiKeyTestState = MutableStateFlow<AiKeyTestUiState>(AiKeyTestUiState.Idle)
     val aiKeyTestState: StateFlow<AiKeyTestUiState> = _aiKeyTestState.asStateFlow()
@@ -1832,6 +1850,34 @@ class StudyVaultViewModel(
 
     fun setAiCutQuestionsAutomatically(enabled: Boolean) {
         AiKeyStoreManager.setCutQuestionsAutomatically(app, enabled)
+    }
+
+    fun setScannedPageReaderMode(mode: ScannedPageReaderMode) {
+        AiKeyStoreManager.setScannedPageReaderMode(app, mode)
+    }
+
+    fun downloadTesseractLanguage(language: TesseractLanguage) {
+        TesseractOcrManager.startDownload(app, language)
+    }
+
+    fun downloadTesseractDefaultPack() {
+        TesseractOcrManager.startDownloadDefaultPack(app)
+    }
+
+    fun cancelTesseractDownload(language: TesseractLanguage) {
+        TesseractOcrManager.cancelDownload(app, language)
+    }
+
+    fun removeTesseractLanguage(language: TesseractLanguage) {
+        TesseractOcrManager.removeLanguage(app, language)
+    }
+
+    fun markTesseractPromptHandled() {
+        AiKeyStoreManager.setTesseractPromptHandled(app, true)
+    }
+
+    fun dismissTesseractHint() {
+        AiKeyStoreManager.dismissTesseractHint(app)
     }
 
     fun dismissAiModelNotice() {
@@ -1926,10 +1972,27 @@ class StudyVaultViewModel(
         }
     }
 
-    fun clearAiJobToTrash(jobId: Long) {
+    fun clearAiJobToTrash(jobId: Long, stopRunning: Boolean = false) {
         viewModelScope.launch {
-            aiRepository.clearJobToTrash(jobId)
-            recordSoftDelete(listOf(TrashUndoTarget.AiJob(jobId)))
+            val snapshot = aiRepository.clearJobToTrashWithUndo(jobId, stopRunningRequest = stopRunning)
+            if (snapshot != null) {
+                recordSoftDelete(
+                    targets = listOf(TrashUndoTarget.AiJob(jobId, snapshot)),
+                    customMessage = "Job cleared"
+                )
+            }
+        }
+    }
+
+    fun clearFinishedAiJobsToTrash(subjectId: Long) {
+        viewModelScope.launch {
+            val snapshots = aiRepository.clearFinishedJobsToTrash(subjectId)
+            if (snapshots.isNotEmpty()) {
+                recordSoftDelete(
+                    targets = snapshots.map { TrashUndoTarget.AiJob(it.job.id, it) },
+                    customMessage = "Job cleared"
+                )
+            }
         }
     }
 
@@ -2036,6 +2099,38 @@ class StudyVaultViewModel(
             val res = aiRepository.getResultByIdSync(resultId) ?: return@withContext null
             val paper = aiRepository.getPaperByIdSync(res.paperItemId) ?: return@withContext null
             res to paper
+        }
+    }
+
+    suspend fun getAiPaperByIdSync(paperId: Long): AiImportPaperEntity? {
+        return withContext(Dispatchers.IO) {
+            aiRepository.getPaperByIdSync(paperId)
+        }
+    }
+
+    suspend fun getAiJobByIdSync(jobId: Long): AiImportJobEntity? {
+        return withContext(Dispatchers.IO) {
+            aiRepository.getJobByIdSync(jobId)
+        }
+    }
+
+    fun addAiReferencePageToResult(
+        resultId: Long,
+        pageNumber: Int,
+        onDone: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = aiRepository.addReferencePageToResult(resultId, pageNumber).map { Unit }
+            onDone(res)
+        }
+    }
+
+    suspend fun addAiReferencePageAndGetSync(
+        resultId: Long,
+        pageNumber: Int
+    ): AiImportResultEntity? {
+        return withContext(Dispatchers.IO) {
+            aiRepository.addReferencePageToResult(resultId, pageNumber).getOrNull()
         }
     }
 

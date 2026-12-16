@@ -405,7 +405,7 @@ class AiImportCutUiTest {
         assertEquals(false, toggledTo)
 
         composeRule.onNodeWithText(
-            "The text of your papers (not the pages or pictures) is sent to Google Gemini using your own key. On Google's free tier, Google may use it to improve its products. Use a paid key to avoid that."
+            AiKeyStoreManager.PRIVACY_NOTICE_TEXT
         ).performScrollTo().assertIsDisplayed()
 
         // Switch view to Inbox and verify "Whole pages" tag is displayed

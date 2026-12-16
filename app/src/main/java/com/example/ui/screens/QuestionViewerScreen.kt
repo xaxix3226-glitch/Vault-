@@ -183,7 +183,6 @@ fun QuestionViewerScreen(
     onBack: () -> Unit,
     onToggleFavourite: (QuestionEntity) -> Unit,
     onToggleRevisit: (QuestionEntity) -> Unit = {},
-    onMarkAnswerRevealed: (QuestionEntity) -> Unit = {},
     onAttachAnswer: (questionId: Long) -> Unit = {},
     onAttachTextAnswer: (questionId: Long) -> Unit = {},
     onEditTextQuestion: (questionId: Long) -> Unit = {},
@@ -828,11 +827,7 @@ fun QuestionViewerScreen(
             ) {
                 Button(
                     onClick = {
-                        val nextShow = !showAnswer
-                        if (nextShow) {
-                            onMarkAnswerRevealed(currentQuestion)
-                        }
-                        showAnswer = nextShow
+                        showAnswer = !showAnswer
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (showAnswer) MaterialTheme.colorScheme.surfaceVariant else DeepTeal,

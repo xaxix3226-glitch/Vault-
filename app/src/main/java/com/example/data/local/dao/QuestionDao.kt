@@ -23,7 +23,8 @@ data class QuestionWithTopicInfo(
     val isRevisit: Boolean = false,
     val practisedAt: Long? = null,
     val paperYear: Int? = null,
-    val paperType: String? = null
+    val paperType: String? = null,
+    val isDone: Boolean = false
 )
 
 @Dao
@@ -64,7 +65,7 @@ interface QuestionDao {
                questions.isFavourite, questions.label, questions.marks,
                questions.timeTakenSeconds, questions.lastAttemptAt,
                questions.isRevisit, questions.practisedAt,
-               questions.paperYear, questions.paperType
+               questions.paperYear, questions.paperType, questions.isDone
         FROM questions
         INNER JOIN topics ON questions.topicId = topics.id
         WHERE topics.subjectId = :subjectId
@@ -238,6 +239,12 @@ interface QuestionDao {
 
     @Query("UPDATE questions SET practisedAt = :practisedAt WHERE id = :id")
     suspend fun markQuestionPractisedAt(id: Long, practisedAt: Long)
+
+    @Query("UPDATE questions SET isDone = :isDone WHERE id = :id")
+    suspend fun updateQuestionDone(id: Long, isDone: Boolean)
+
+    @Query("UPDATE questions SET isDone = 1 WHERE id IN (:ids)")
+    suspend fun markQuestionsDoneByIds(ids: List<Long>)
 
     @Query("UPDATE questions SET deletedAt = :deletedAt WHERE id = :id")
     suspend fun softDeleteQuestionById(id: Long, deletedAt: Long)

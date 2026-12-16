@@ -18,6 +18,18 @@ data class GeminiModelOption(
     val description: String = ""
 )
 
+enum class ScannedPageReaderMode(val storageValue: String, val label: String) {
+    ML_KIT_ONLY("mlkit_only", "ML Kit only"),
+    ML_KIT_THEN_TESSERACT("mlkit_then_tesseract", "ML Kit, then Tesseract if a heading isn't found"),
+    TESSERACT_ONLY("tesseract_only", "Tesseract only");
+
+    companion object {
+        fun fromStorageValue(raw: String?): ScannedPageReaderMode {
+            return entries.firstOrNull { it.storageValue == raw } ?: ML_KIT_THEN_TESSERACT
+        }
+    }
+}
+
 data class AiSettingsState(
     val hasApiKey: Boolean = false,
     val maskedKeyHint: String = "",
@@ -28,8 +40,16 @@ data class AiSettingsState(
     val cutQuestionsAutomatically: Boolean = true,
     val consentAccepted: Boolean = false,
     val modelSwitchedNotice: String? = null,
-    val notificationPermissionAsked: Boolean = false
-)
+    val notificationPermissionAsked: Boolean = false,
+    val scannedPageReaderMode: ScannedPageReaderMode = ScannedPageReaderMode.ML_KIT_THEN_TESSERACT,
+    val tesseractPromptHandled: Boolean = false,
+    val tesseractHintShown: Boolean = false,
+    val tesseractHintVisible: Boolean = false
+) {
+    fun effectiveReaderMode(isTesseractDownloaded: Boolean): ScannedPageReaderMode {
+        return if (isTesseractDownloaded) scannedPageReaderMode else ScannedPageReaderMode.ML_KIT_ONLY
+    }
+}
 
 /**
  * Stores the Gemini API key and AI import preferences in Android Keystore-backed
@@ -50,9 +70,13 @@ object AiKeyStoreManager {
     private const val KEY_MODEL_SWITCH_NOTICE = "model_switch_notice"
     private const val KEY_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
     private const val KEY_UNSUPPORTED_THINKING_MODELS = "unsupported_thinking_models"
+    private const val KEY_SCANNED_PAGE_READER_MODE = "scanned_page_reader_mode"
+    private const val KEY_TESSERACT_PROMPT_HANDLED = "tesseract_prompt_handled"
+    private const val KEY_TESSERACT_HINT_SHOWN = "tesseract_hint_shown"
+    private const val KEY_TESSERACT_HINT_VISIBLE = "tesseract_hint_visible"
 
     const val PRIVACY_NOTICE_TEXT =
-        "The text of your papers (not the pages or pictures) is sent to Google Gemini using your own key. On Google's free tier, Google may use it to improve its products. Use a paid key to avoid that."
+        "The text of your papers (not the pages or pictures) is sent to Google Gemini using your own key. On Google's free tier, Google may use it to improve its products. Use a paid key to avoid that. Tesseract language files are downloaded from GitHub. Nothing you import is sent."
 
     const val TERMS_PERMISSION_TEXT =
         "Use only papers you are allowed to use."
@@ -116,6 +140,12 @@ object AiKeyStoreManager {
         val consent = prefs.getBoolean(KEY_CONSENT_ACCEPTED, false)
         val notice = prefs.getString(KEY_MODEL_SWITCH_NOTICE, null)?.takeIf { it.isNotBlank() }
         val notificationAsked = prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)
+        val readerMode = ScannedPageReaderMode.fromStorageValue(
+            prefs.getString(KEY_SCANNED_PAGE_READER_MODE, ScannedPageReaderMode.ML_KIT_THEN_TESSERACT.storageValue)
+        )
+        val tesseractPromptHandled = prefs.getBoolean(KEY_TESSERACT_PROMPT_HANDLED, false)
+        val tesseractHintShown = prefs.getBoolean(KEY_TESSERACT_HINT_SHOWN, false)
+        val tesseractHintVisible = prefs.getBoolean(KEY_TESSERACT_HINT_VISIBLE, false)
 
         val snapshot = AiSettingsState(
             hasApiKey = rawKey.isNotEmpty(),
@@ -127,7 +157,11 @@ object AiKeyStoreManager {
             cutQuestionsAutomatically = cutAutomatically,
             consentAccepted = consent,
             modelSwitchedNotice = notice,
-            notificationPermissionAsked = notificationAsked
+            notificationPermissionAsked = notificationAsked,
+            scannedPageReaderMode = readerMode,
+            tesseractPromptHandled = tesseractPromptHandled,
+            tesseractHintShown = tesseractHintShown,
+            tesseractHintVisible = tesseractHintVisible
         )
         _state.value = snapshot
         return snapshot
@@ -253,6 +287,59 @@ object AiKeyStoreManager {
 
     fun setNotificationPermissionAsked(context: Context, asked: Boolean) {
         getPrefs(context).edit().putBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, asked).apply()
+        refreshState(context)
+    }
+
+    fun getScannedPageReaderMode(context: Context): ScannedPageReaderMode {
+        val raw = getPrefs(context).getString(
+            KEY_SCANNED_PAGE_READER_MODE,
+            ScannedPageReaderMode.ML_KIT_THEN_TESSERACT.storageValue
+        )
+        return ScannedPageReaderMode.fromStorageValue(raw)
+    }
+
+    fun getEffectiveScannedPageReaderMode(context: Context): ScannedPageReaderMode {
+        return if (TesseractOcrManager.hasAnyLanguage(context)) {
+            getScannedPageReaderMode(context)
+        } else {
+            ScannedPageReaderMode.ML_KIT_ONLY
+        }
+    }
+
+    fun setScannedPageReaderMode(context: Context, mode: ScannedPageReaderMode) {
+        getPrefs(context).edit().putString(KEY_SCANNED_PAGE_READER_MODE, mode.storageValue).apply()
+        refreshState(context)
+    }
+
+    fun isTesseractPromptHandled(context: Context): Boolean {
+        return getPrefs(context).getBoolean(KEY_TESSERACT_PROMPT_HANDLED, false)
+    }
+
+    fun setTesseractPromptHandled(context: Context, handled: Boolean) {
+        getPrefs(context).edit().putBoolean(KEY_TESSERACT_PROMPT_HANDLED, handled).apply()
+        refreshState(context)
+    }
+
+    fun hasShownTesseractHint(context: Context): Boolean {
+        return getPrefs(context).getBoolean(KEY_TESSERACT_HINT_SHOWN, false)
+    }
+
+    fun triggerTesseractHintOnceIfNeeded(context: Context) {
+        if (TesseractOcrManager.hasAnyLanguage(context)) return
+        val prefs = getPrefs(context)
+        if (prefs.getBoolean(KEY_TESSERACT_HINT_SHOWN, false)) return
+        prefs.edit()
+            .putBoolean(KEY_TESSERACT_HINT_SHOWN, true)
+            .putBoolean(KEY_TESSERACT_HINT_VISIBLE, true)
+            .apply()
+        refreshState(context)
+    }
+
+    fun dismissTesseractHint(context: Context) {
+        getPrefs(context).edit()
+            .putBoolean(KEY_TESSERACT_HINT_SHOWN, true)
+            .putBoolean(KEY_TESSERACT_HINT_VISIBLE, false)
+            .apply()
         refreshState(context)
     }
 

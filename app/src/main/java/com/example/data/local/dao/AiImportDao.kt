@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import com.example.data.local.entity.AiCachedDocumentEntity
+import com.example.data.local.entity.AiCachedGeminiRequestEntity
 import com.example.data.local.entity.AiImportJobEntity
 import com.example.data.local.entity.AiImportPaperEntity
 import com.example.data.local.entity.AiImportResultEntity
@@ -200,6 +201,19 @@ interface AiImportDao {
         foundCount: Int = 0
     )
 
+    @Query("UPDATE ai_import_papers SET outlineSummary = :outlineSummary WHERE id = :paperId")
+    suspend fun updatePaperOutlineSummary(paperId: Long, outlineSummary: String?)
+
+    @Query("UPDATE ai_import_papers SET readEngineLabel = :readEngineLabel, secondsPerPage = :secondsPerPage WHERE id = :paperId")
+    suspend fun updatePaperReadStats(
+        paperId: Long,
+        readEngineLabel: String?,
+        secondsPerPage: Double?
+    )
+
+    @Query("UPDATE ai_import_papers SET retryCount = :retryCount WHERE id = :paperId")
+    suspend fun updatePaperRetryCount(paperId: Long, retryCount: Int)
+
     @Query("UPDATE ai_import_papers SET status = 'WAITING', errorMessage = NULL, retryCount = retryCount + 1 WHERE id = :paperId")
     suspend fun resetPaperForRetry(paperId: Long)
 
@@ -330,6 +344,19 @@ interface AiImportDao {
         memoCutPreviewPath: String? = null
     )
 
+    @Query(
+        "UPDATE ai_import_results " +
+            "SET extraQuestionPagesCsv = :extraPagesCsv, referenceNotice = :referenceNotice, " +
+            "suggestedRefPage = :suggestedRefPage, qCutPreviewPath = NULL " +
+            "WHERE id = :resultId"
+    )
+    suspend fun updateResultExtraQuestionPages(
+        resultId: Long,
+        extraPagesCsv: String?,
+        referenceNotice: String?,
+        suggestedRefPage: Int?
+    )
+
     @Query("UPDATE ai_import_results SET status = 'ACCEPTED', savedQuestionId = :savedQuestionId WHERE id = :resultId")
     suspend fun markResultAccepted(resultId: Long, savedQuestionId: Long)
 
@@ -360,4 +387,11 @@ interface AiImportDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCachedDocument(doc: AiCachedDocumentEntity)
+
+    // ---------------- Cached Gemini Labels ----------------
+    @Query("SELECT * FROM ai_cached_gemini_requests WHERE paperHash = :paperHash AND requestText = :requestText LIMIT 1")
+    suspend fun getCachedGeminiRequest(paperHash: String, requestText: String): AiCachedGeminiRequestEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCachedGeminiRequest(entry: AiCachedGeminiRequestEntity)
 }

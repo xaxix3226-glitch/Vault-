@@ -43,7 +43,8 @@ data class QuestionEntity(
     val sortIndex: Int = 0,
     val sourceText: String? = null,
     val answerSourceText: String? = null,
-    val rendererVersion: Int = CURRENT_TEXT_RENDERER_VERSION
+    val rendererVersion: Int = CURRENT_TEXT_RENDERER_VERSION,
+    val isDone: Boolean = false
 ) {
     fun formattedPaperTag(): String? = formatPaperTag(paperYear, paperType)
 

@@ -198,19 +198,31 @@ fun LoadedDocStatusStrip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = if (activeTab == EditorDocTab.MEMO && !hasSeparateMemo && hasPaperLoaded) {
-                    "Using Paper ($pageCount p) • Tap any page to box-crop memo"
-                } else {
-                    "$docTitle • $pageCount p • Tap page to crop"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            if (activeTab == EditorDocTab.MEMO && !hasSeparateMemo && hasPaperLoaded) {
+                Text(
+                    text = "Using Paper ($pageCount p) • Tap any page to box-crop memo",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                )
+            } else {
+                MiddleEllipsisText(
+                    text = docTitle,
+                    suffix = " • $pageCount p • Tap page to crop",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                        .testTag("loaded_doc_title")
+                )
+            }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (activeTab == EditorDocTab.MEMO && hasSeparateMemo && hasPaperLoaded) {

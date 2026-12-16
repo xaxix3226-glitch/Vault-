@@ -44,6 +44,7 @@ workManager = "2.10.0"
 securityCrypto = "1.1.0-alpha06"
 pdfboxAndroid = "2.0.27.0"
 mlkitTextRecognition = "16.0.1"
+tesseract4android = "4.9.0"
 
 
 [libraries]
@@ -104,6 +105,7 @@ androidx-work-testing = { group = "androidx.work", name = "work-testing", versio
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfboxAndroid" }
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
+tesseract4android = { group = "cz.adaptech.tesseract4android", name = "tesseract4android", version.ref = "tesseract4android" }
 
 
 [plugins]

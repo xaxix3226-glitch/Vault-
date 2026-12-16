@@ -5,7 +5,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -59,6 +61,7 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -87,17 +90,39 @@ fun BoxCropDialog(
     docVersion: Int,
     slotLabel: String,
     accentColor: Color,
+    initialFragment: CropFragment? = null,
     onRotatePage: (clockwise: Boolean) -> Unit,
     onAddFragment: (CropFragment) -> Unit,
     onDismiss: () -> Unit
 ) {
     var pageBitmap by remember(docVersion, pageIndex) { mutableStateOf<Bitmap?>(null) }
 
-    // Initial comfortable inset box so corners are immediately grabbable
-    var leftFrac by remember(pageIndex) { mutableFloatStateOf(0.06f) }
-    var topFrac by remember(pageIndex) { mutableFloatStateOf(0.12f) }
-    var rightFrac by remember(pageIndex) { mutableFloatStateOf(0.94f) }
-    var bottomFrac by remember(pageIndex) { mutableFloatStateOf(0.62f) }
+    val startLeft = when {
+        initialFragment == null -> 0.06f
+        initialFragment.isFullPage -> 0f
+        else -> initialFragment.left.coerceIn(0f, 0.95f)
+    }
+    val startTop = when {
+        initialFragment == null -> 0.12f
+        initialFragment.isFullPage -> 0f
+        else -> initialFragment.top.coerceIn(0f, 0.95f)
+    }
+    val startRight = when {
+        initialFragment == null -> 0.94f
+        initialFragment.isFullPage -> 1f
+        else -> initialFragment.right.coerceIn((startLeft + 0.05f).coerceAtMost(1f), 1f)
+    }
+    val startBottom = when {
+        initialFragment == null -> 0.62f
+        initialFragment.isFullPage -> 1f
+        else -> initialFragment.bottom.coerceIn((startTop + 0.05f).coerceAtMost(1f), 1f)
+    }
+
+    // Start on existing crop (whole page if selected without crop), or inset box if unselected
+    var leftFrac by remember(pageIndex, initialFragment) { mutableFloatStateOf(startLeft) }
+    var topFrac by remember(pageIndex, initialFragment) { mutableFloatStateOf(startTop) }
+    var rightFrac by remember(pageIndex, initialFragment) { mutableFloatStateOf(startRight) }
+    var bottomFrac by remember(pageIndex, initialFragment) { mutableFloatStateOf(startBottom) }
 
     LaunchedEffect(docVersion, pageIndex) {
         pageBitmap = withContext(Dispatchers.IO) {
@@ -118,6 +143,7 @@ fun BoxCropDialog(
                 .background(Color(0xFF0B1220))
                 .testTag("box_crop_dialog")
         ) {
+            val isPageBitmapReady = pageBitmap != null
             // Top bar
             Row(
                 modifier = Modifier
@@ -177,10 +203,17 @@ fun BoxCropDialog(
 
                     TextButton(
                         onClick = {
-                            leftFrac = 0.03f
-                            topFrac = 0.03f
-                            rightFrac = 0.97f
-                            bottomFrac = 0.97f
+                            if (initialFragment != null) {
+                                leftFrac = startLeft
+                                topFrac = startTop
+                                rightFrac = startRight
+                                bottomFrac = startBottom
+                            } else {
+                                leftFrac = 0.03f
+                                topFrac = 0.03f
+                                rightFrac = 0.97f
+                                bottomFrac = 0.97f
+                            }
                         },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -203,7 +236,7 @@ fun BoxCropDialog(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                    .padding(24.dp),
                 contentAlignment = Alignment.Center
             ) {
                 val bmp = pageBitmap
@@ -219,8 +252,11 @@ fun BoxCropDialog(
                     }
                 } else {
                     val density = LocalDensity.current
-                    val availW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-                    val availH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+                    val handleTouchDp = 44.dp
+                    val handleTouchPx = with(density) { handleTouchDp.toPx() }
+                    val handleTouchHalfPx = with(density) { (handleTouchDp / 2).roundToPx() }
+                    val availW = (with(density) { maxWidth.toPx() } - handleTouchPx).coerceAtLeast(48f)
+                    val availH = (with(density) { maxHeight.toPx() } - handleTouchPx).coerceAtLeast(48f)
                     val scaleFit = min(availW / bmp.width.coerceAtLeast(1), availH / bmp.height.coerceAtLeast(1))
                     val dispWPx = (bmp.width * scaleFit).coerceAtLeast(48f)
                     val dispHPx = (bmp.height * scaleFit).coerceAtLeast(48f)
@@ -229,150 +265,169 @@ fun BoxCropDialog(
 
                     val minFracW = (64f / dispWPx).coerceIn(0.05f, 0.35f)
                     val minFracH = (48f / dispHPx).coerceIn(0.04f, 0.35f)
-                    val handleTouchDp = 44.dp
-                    val handleTouchHalfPx = with(density) { (handleTouchDp / 2).roundToPx() }
 
                     val latestLeft by rememberUpdatedState(leftFrac)
                     val latestTop by rememberUpdatedState(topFrac)
                     val latestRight by rememberUpdatedState(rightFrac)
                     val latestBottom by rememberUpdatedState(bottomFrac)
 
+                    val cornerHitRadiusPx = with(density) { 40.dp.toPx() }
+
                     Box(
                         modifier = Modifier
-                            .size(width = dispWDp, height = dispHDp)
-                            .background(Color.White)
-                            .testTag("crop_image_canvas")
-                    ) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Page ${pageIndex + 1} crop view",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.FillBounds
-                        )
+                            .size(width = dispWDp + handleTouchDp, height = dispHDp + handleTouchDp)
+                            .pointerInput(pageIndex, dispWPx, dispHPx) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val canvasOriginX = (size.width - dispWPx) / 2f
+                                    val canvasOriginY = (size.height - dispHPx) / 2f
+                                    val lx = down.position.x - canvasOriginX
+                                    val ly = down.position.y - canvasOriginY
+                                    val lPx = leftFrac * dispWPx
+                                    val tPx = topFrac * dispHPx
+                                    val rPx = rightFrac * dispWPx
+                                    val bPx = bottomFrac * dispHPx
 
-                        // Dimming outside rect + crop outline + rule-of-thirds grid
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val l = latestLeft * size.width
-                            val t = latestTop * size.height
-                            val r = latestRight * size.width
-                            val b = latestBottom * size.height
-
-                            val overlayPath = Path().apply {
-                                fillType = PathFillType.EvenOdd
-                                addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
-                                addRect(androidx.compose.ui.geometry.Rect(l, t, r, b))
-                            }
-                            drawPath(overlayPath, color = Color.Black.copy(alpha = 0.56f))
-
-                            // Crisp border
-                            drawRect(
-                                color = accentColor,
-                                topLeft = Offset(l, t),
-                                size = Size((r - l).coerceAtLeast(1f), (b - t).coerceAtLeast(1f)),
-                                style = Stroke(width = 2.5.dp.toPx())
-                            )
-
-                            // Subtle interior guide lines
-                            val thirdW = (r - l) / 3f
-                            val thirdH = (b - t) / 3f
-                            for (i in 1..2) {
-                                drawLine(
-                                    color = Color.White.copy(alpha = 0.35f),
-                                    start = Offset(l + thirdW * i, t),
-                                    end = Offset(l + thirdW * i, b),
-                                    strokeWidth = 1.dp.toPx()
-                                )
-                                drawLine(
-                                    color = Color.White.copy(alpha = 0.35f),
-                                    start = Offset(l, t + thirdH * i),
-                                    end = Offset(r, t + thirdH * i),
-                                    strokeWidth = 1.dp.toPx()
-                                )
-                            }
-                        }
-
-                        // Interior drag surface to move entire box cleanly
-                        val rectLeftPx = (leftFrac * dispWPx).roundToInt()
-                        val rectTopPx = (topFrac * dispHPx).roundToInt()
-                        val rectWPx = ((rightFrac - leftFrac) * dispWPx).roundToInt().coerceAtLeast(1)
-                        val rectHPx = ((bottomFrac - topFrac) * dispHPx).roundToInt().coerceAtLeast(1)
-
-                        Box(
-                            modifier = Modifier
-                                .offset { IntOffset(rectLeftPx, rectTopPx) }
-                                .size(
-                                    width = with(density) { rectWPx.toDp() },
-                                    height = with(density) { rectHPx.toDp() }
-                                )
-                                .pointerInput(pageIndex, dispWPx, dispHPx) {
-                                    detectDragGestures { change, dragAmount ->
-                                        change.consume()
-                                        val dx = dragAmount.x / dispWPx
-                                        val dy = dragAmount.y / dispHPx
-                                        val wFrac = latestRight - latestLeft
-                                        val hFrac = latestBottom - latestTop
-                                        val newL = (latestLeft + dx).coerceIn(0f, (1f - wFrac).coerceAtLeast(0f))
-                                        val newT = (latestTop + dy).coerceIn(0f, (1f - hFrac).coerceAtLeast(0f))
-                                        leftFrac = newL
-                                        rightFrac = newL + wFrac
-                                        topFrac = newT
-                                        bottomFrac = newT + hFrac
+                                    val candidates = listOf(
+                                        1 to kotlin.math.hypot(lx - lPx, ly - tPx),
+                                        2 to kotlin.math.hypot(lx - rPx, ly - tPx),
+                                        3 to kotlin.math.hypot(lx - lPx, ly - bPx),
+                                        4 to kotlin.math.hypot(lx - rPx, ly - bPx)
+                                    )
+                                    val bestCorner = candidates.minByOrNull { it.second }
+                                    val target = if (bestCorner != null && bestCorner.second <= cornerHitRadiusPx) {
+                                        bestCorner.first
+                                    } else if (lx in lPx..rPx && ly in tPx..bPx) {
+                                        5
+                                    } else {
+                                        0
                                     }
-                                }
-                        )
+                                    if (target == 0) return@awaitEachGesture
 
-                        // Corner handle helper
-                        @Composable
-                        fun CornerHandle(
-                            xFrac: Float,
-                            yFrac: Float,
-                            tag: String,
-                            onDrag: (dxFrac: Float, dyFrac: Float) -> Unit
-                        ) {
-                            val cx = (xFrac * dispWPx).roundToInt()
-                            val cy = (yFrac * dispHPx).roundToInt()
-                            Box(
-                                modifier = Modifier
-                                    .offset { IntOffset(cx - handleTouchHalfPx, cy - handleTouchHalfPx) }
-                                    .size(handleTouchDp)
-                                    .pointerInput(pageIndex, dispWPx, dispHPx, tag) {
-                                        detectDragGestures { change, dragAmount ->
+                                    drag(down.id) { change ->
+                                        val delta = change.positionChange()
+                                        if (delta != Offset.Zero) {
                                             change.consume()
-                                            onDrag(dragAmount.x / dispWPx, dragAmount.y / dispHPx)
+                                            val dx = delta.x / dispWPx
+                                            val dy = delta.y / dispHPx
+                                            when (target) {
+                                                1 -> {
+                                                    leftFrac = (leftFrac + dx).coerceIn(0f, (rightFrac - minFracW).coerceAtLeast(0f))
+                                                    topFrac = (topFrac + dy).coerceIn(0f, (bottomFrac - minFracH).coerceAtLeast(0f))
+                                                }
+                                                2 -> {
+                                                    rightFrac = (rightFrac + dx).coerceIn((leftFrac + minFracW).coerceAtMost(1f), 1f)
+                                                    topFrac = (topFrac + dy).coerceIn(0f, (bottomFrac - minFracH).coerceAtLeast(0f))
+                                                }
+                                                3 -> {
+                                                    leftFrac = (leftFrac + dx).coerceIn(0f, (rightFrac - minFracW).coerceAtLeast(0f))
+                                                    bottomFrac = (bottomFrac + dy).coerceIn((topFrac + minFracH).coerceAtMost(1f), 1f)
+                                                }
+                                                4 -> {
+                                                    rightFrac = (rightFrac + dx).coerceIn((leftFrac + minFracW).coerceAtMost(1f), 1f)
+                                                    bottomFrac = (bottomFrac + dy).coerceIn((topFrac + minFracH).coerceAtMost(1f), 1f)
+                                                }
+                                                5 -> {
+                                                    val wFrac = rightFrac - leftFrac
+                                                    val hFrac = bottomFrac - topFrac
+                                                    val newL = (leftFrac + dx).coerceIn(0f, (1f - wFrac).coerceAtLeast(0f))
+                                                    val newT = (topFrac + dy).coerceIn(0f, (1f - hFrac).coerceAtLeast(0f))
+                                                    leftFrac = newL
+                                                    rightFrac = newL + wFrac
+                                                    topFrac = newT
+                                                    bottomFrac = newT + hFrac
+                                                }
+                                            }
                                         }
                                     }
-                                    .testTag(tag),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = accentColor,
-                                    border = BorderStroke(2.dp, Color.White),
-                                    shadowElevation = 4.dp,
-                                    modifier = Modifier.size(18.dp)
-                                ) {}
-                            }
-                        }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = dispWDp, height = dispHDp)
+                                .background(Color.White)
+                                .testTag("crop_image_canvas")
+                        ) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Page ${pageIndex + 1} crop view",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.FillBounds
+                            )
 
-                        // Top-Left
-                        CornerHandle(leftFrac, topFrac, "crop_handle_tl") { dx, dy ->
-                            leftFrac = (latestLeft + dx).coerceIn(0f, (latestRight - minFracW).coerceAtLeast(0f))
-                            topFrac = (latestTop + dy).coerceIn(0f, (latestBottom - minFracH).coerceAtLeast(0f))
-                        }
-                        // Top-Right
-                        CornerHandle(rightFrac, topFrac, "crop_handle_tr") { dx, dy ->
-                            rightFrac = (latestRight + dx).coerceIn((latestLeft + minFracW).coerceAtMost(1f), 1f)
-                            topFrac = (latestTop + dy).coerceIn(0f, (latestBottom - minFracH).coerceAtLeast(0f))
-                        }
-                        // Bottom-Left
-                        CornerHandle(leftFrac, bottomFrac, "crop_handle_bl") { dx, dy ->
-                            leftFrac = (latestLeft + dx).coerceIn(0f, (latestRight - minFracW).coerceAtLeast(0f))
-                            bottomFrac = (latestBottom + dy).coerceIn((latestTop + minFracH).coerceAtMost(1f), 1f)
-                        }
-                        // Bottom-Right
-                        CornerHandle(rightFrac, bottomFrac, "crop_handle_br") { dx, dy ->
-                            rightFrac = (latestRight + dx).coerceIn((latestLeft + minFracW).coerceAtMost(1f), 1f)
-                            bottomFrac = (latestBottom + dy).coerceIn((latestTop + minFracH).coerceAtMost(1f), 1f)
+                            // Dimming outside rect + crop outline + rule-of-thirds grid
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val l = latestLeft * size.width
+                                val t = latestTop * size.height
+                                val r = latestRight * size.width
+                                val b = latestBottom * size.height
+
+                                val overlayPath = Path().apply {
+                                    fillType = PathFillType.EvenOdd
+                                    addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
+                                    addRect(androidx.compose.ui.geometry.Rect(l, t, r, b))
+                                }
+                                drawPath(overlayPath, color = Color.Black.copy(alpha = 0.56f))
+
+                                // Crisp border
+                                drawRect(
+                                    color = accentColor,
+                                    topLeft = Offset(l, t),
+                                    size = Size((r - l).coerceAtLeast(1f), (b - t).coerceAtLeast(1f)),
+                                    style = Stroke(width = 2.5.dp.toPx())
+                                )
+
+                                // Subtle interior guide lines
+                                val thirdW = (r - l) / 3f
+                                val thirdH = (b - t) / 3f
+                                for (i in 1..2) {
+                                    drawLine(
+                                        color = Color.White.copy(alpha = 0.35f),
+                                        start = Offset(l + thirdW * i, t),
+                                        end = Offset(l + thirdW * i, b),
+                                        strokeWidth = 1.dp.toPx()
+                                    )
+                                    drawLine(
+                                        color = Color.White.copy(alpha = 0.35f),
+                                        start = Offset(l, t + thirdH * i),
+                                        end = Offset(r, t + thirdH * i),
+                                        strokeWidth = 1.dp.toPx()
+                                    )
+                                }
+                            }
+
+                            // Corner handle visual markers (44dp touch-target size & testTags)
+                            @Composable
+                            fun CornerHandle(
+                                xFrac: Float,
+                                yFrac: Float,
+                                tag: String
+                            ) {
+                                val cx = (xFrac * dispWPx).roundToInt()
+                                val cy = (yFrac * dispHPx).roundToInt()
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(cx - handleTouchHalfPx, cy - handleTouchHalfPx) }
+                                        .size(handleTouchDp)
+                                        .testTag(tag),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = accentColor,
+                                        border = BorderStroke(2.dp, Color.White),
+                                        shadowElevation = 4.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    ) {}
+                                }
+                            }
+
+                            CornerHandle(leftFrac, topFrac, "crop_handle_tl")
+                            CornerHandle(rightFrac, topFrac, "crop_handle_tr")
+                            CornerHandle(leftFrac, bottomFrac, "crop_handle_bl")
+                            CornerHandle(rightFrac, bottomFrac, "crop_handle_br")
                         }
                     }
                 }
@@ -423,7 +478,7 @@ fun BoxCropDialog(
                                 )
                             )
                         },
-                        enabled = pageBitmap != null,
+                        enabled = isPageBitmapReady,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = accentColor,
                             contentColor = Color.White

@@ -6,10 +6,13 @@ import android.net.NetworkCapabilities
 import androidx.annotation.VisibleForTesting
 import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
+import com.example.data.local.entity.AiCachedGeminiRequestEntity
 import com.example.data.local.entity.AiImportJobEntity
 import com.example.data.local.entity.AiImportPaperEntity
 import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.local.entity.QuestionEntity
+import org.json.JSONArray
+import org.json.JSONObject
 import com.example.data.repository.StudyVaultRepository
 import com.example.data.util.CompressionQuality
 import com.example.data.util.CropFragment
@@ -68,6 +71,33 @@ data class NetworkAllowanceCheck(
     val reason: String? = null
 )
 
+data class AiJobClearSnapshot(
+    val job: AiImportJobEntity,
+    val papers: List<AiImportPaperEntity>
+)
+
+fun isJobClearableByClearFinished(
+    job: AiImportJobEntity,
+    papers: List<AiImportPaperEntity>,
+    results: List<AiImportResultEntity>
+): Boolean {
+    val isActiveOrPaused = job.status == AiImportJobEntity.STATUS_QUEUED ||
+        job.status == AiImportJobEntity.STATUS_RUNNING ||
+        job.status == AiImportJobEntity.STATUS_PAUSED_USER ||
+        job.status == AiImportJobEntity.STATUS_PAUSED_DAILY ||
+        job.status == AiImportJobEntity.STATUS_PAUSED_QUOTA ||
+        job.status == AiImportJobEntity.STATUS_PAUSED_NETWORK ||
+        job.status == AiImportJobEntity.STATUS_PAUSED_KEY
+    if (isActiveOrPaused) return false
+
+    val hasFailedPaper = papers.any { it.status == AiImportPaperEntity.STATUS_FAILED }
+    val pendingCount = results.count { it.status == AiImportResultEntity.STATUS_PENDING }
+    return (job.status == AiImportJobEntity.STATUS_COMPLETED && pendingCount == 0 && !hasFailedPaper) ||
+        job.status == AiImportJobEntity.STATUS_CANCELLED ||
+        job.status == AiImportJobEntity.STATUS_FAILED ||
+        hasFailedPaper
+}
+
 class AiImportRepository(
     private val context: Context,
     private val database: AppDatabase,
@@ -75,6 +105,9 @@ class AiImportRepository(
 ) {
     private val aiImportDao = database.aiImportDao()
     private val queueMutex = Mutex()
+    private val acceptMutex = Mutex()
+
+    private val defaultGeminiClient: GeminiClient by lazy { GeminiClient() }
 
     @Volatile
     private var geminiClientOverride: GeminiClient? = null
@@ -85,7 +118,7 @@ class AiImportRepository(
     }
 
     fun getGeminiClient(): GeminiClient {
-        return geminiClientOverride ?: GeminiClient()
+        return geminiClientOverride ?: defaultGeminiClient
     }
 
     private val readingDispatcher = Executors.newSingleThreadExecutor { runnable ->
@@ -93,26 +126,72 @@ class AiImportRepository(
     }.asCoroutineDispatcher()
 
     suspend fun readPaperDocs(
-        paper: AiImportPaperEntity
+        paper: AiImportPaperEntity,
+        onPageProgress: (suspend (done: Int, total: Int) -> Unit)? = null
     ): Pair<ExtractedPaperDocument, ExtractedPaperDocument?> = withContext(readingDispatcher) {
+        val effectiveMode = AiKeyStoreManager.getEffectiveScannedPageReaderMode(context)
         val questionFiles = paper.getQuestionPaths().map { File(it) }
         val memoFiles = paper.getMemoPaths().map { File(it) }
 
-        val qDoc = AiPdfCutLocator.readOrLoadCachedDocument(
+        var qDoc = AiPdfCutLocator.readOrLoadCachedDocument(
             context = context,
             dao = aiImportDao,
             files = questionFiles,
-            isPdf = paper.questionIsPdf
+            isPdf = paper.questionIsPdf,
+            readerMode = effectiveMode,
+            onPageProgress = onPageProgress
         )
-        val mDoc = if (memoFiles.isNotEmpty() && paper.memoPageCount > 0) {
+        if (!qDoc.fallbackWholePagesOnly && qDoc.isPdf &&
+            AiQuestionFinder.extractPaperOutline(qDoc).isEmpty() &&
+            questionFiles.isNotEmpty()
+        ) {
+            qDoc = AiPdfCutLocator.tryFindHeadingsWithRotatedOcr(
+                context = context,
+                dao = aiImportDao,
+                pdfFile = questionFiles.first(),
+                doc = qDoc,
+                readerMode = effectiveMode
+            )
+        }
+        if (!qDoc.fallbackWholePagesOnly &&
+            effectiveMode == ScannedPageReaderMode.ML_KIT_THEN_TESSERACT &&
+            AiQuestionFinder.extractPaperOutline(qDoc).isEmpty() &&
+            qDoc.pages.any { it.usedOcr } &&
+            questionFiles.isNotEmpty()
+        ) {
+            val (updatedQ, _) = AiPdfCutLocator.tryTesseractFallbackForMissingHeading(
+                context = context,
+                dao = aiImportDao,
+                files = questionFiles,
+                isPdf = paper.questionIsPdf,
+                doc = qDoc,
+                requestedLabel = null
+            )
+            qDoc = updatedQ
+        }
+
+        var mDoc = if (memoFiles.isNotEmpty() && paper.memoPageCount > 0) {
             AiPdfCutLocator.readOrLoadCachedDocument(
                 context = context,
                 dao = aiImportDao,
                 files = memoFiles,
-                isPdf = paper.memoIsPdf
+                isPdf = paper.memoIsPdf,
+                readerMode = effectiveMode
             )
         } else {
             null
+        }
+        if (mDoc != null && !mDoc.fallbackWholePagesOnly && mDoc.isPdf &&
+            AiQuestionFinder.extractPaperOutline(mDoc).isEmpty() &&
+            memoFiles.isNotEmpty()
+        ) {
+            mDoc = AiPdfCutLocator.tryFindHeadingsWithRotatedOcr(
+                context = context,
+                dao = aiImportDao,
+                pdfFile = memoFiles.first(),
+                doc = mDoc,
+                readerMode = effectiveMode
+            )
         }
         qDoc to mDoc
     }
@@ -129,6 +208,9 @@ class AiImportRepository(
 
     fun getJobById(jobId: Long): Flow<AiImportJobEntity?> =
         aiImportDao.getJobById(jobId)
+
+    suspend fun getJobByIdSync(jobId: Long): AiImportJobEntity? =
+        aiImportDao.getJobByIdSync(jobId)
 
     fun getPapersForSubject(subjectId: Long): Flow<List<AiImportPaperEntity>> =
         aiImportDao.getPapersForSubject(subjectId)
@@ -175,8 +257,10 @@ class AiImportRepository(
         enqueueWorker: Boolean = true
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            if (promptText.isBlank()) {
-                throw IllegalArgumentException("Enter what you want Gemini to find.")
+            val topicName = database.topicDao().getTopicByIdSync(topicId)?.name.orEmpty().trim()
+            val effectivePrompt = promptText.trim().ifEmpty { topicName }
+            if (effectivePrompt.isBlank()) {
+                throw IllegalArgumentException("Enter what you want to find.")
             }
             if (draftPapers.isEmpty()) {
                 throw IllegalArgumentException("Add at least one question paper.")
@@ -184,27 +268,54 @@ class AiImportRepository(
             if (draftPapers.size > 50) {
                 throw IllegalArgumentException("You can queue up to 50 papers per batch.")
             }
-            if (!AiKeyStoreManager.hasApiKey(context)) {
+            val isNumberOnly = AiQuestionFinder.isNumberOnlyRequest(effectivePrompt)
+            if (!isNumberOnly && !AiKeyStoreManager.hasApiKey(context)) {
                 throw IllegalStateException("Add your Gemini key in Settings > AI import first.")
             }
 
             val modelId = AiKeyStoreManager.getSelectedModelId(context)
                 .ifBlank { "gemini-2.5-flash" }
 
+            // Rule 5: Deduplicate identical files by SHA-256 hash ("Same file twice: added once with a notice")
+            val seenQuestionHashes = HashSet<String>()
+            val dedupedPapers = mutableListOf<StagedPaperDraftInput>()
+            val dedupedHashes = mutableListOf<String>()
+            val duplicateSkippedHashes = HashSet<String>()
+            for (pair in draftPapers) {
+                val hash = pair.questionDoc.sha256Hash.ifBlank {
+                    AiPdfCutLocator.computeDocumentHash(
+                        pair.questionDoc.filePaths.map { File(it) },
+                        pair.questionDoc.isPdf
+                    )
+                }
+                if (hash.isNotBlank() && !seenQuestionHashes.add(hash)) {
+                    duplicateSkippedHashes.add(hash)
+                } else {
+                    dedupedPapers.add(pair)
+                    dedupedHashes.add(hash)
+                }
+            }
+
+            val initialJobMessage = if (duplicateSkippedHashes.isNotEmpty()) {
+                "Waiting in line • Duplicate file added once"
+            } else {
+                AiImportJobEntity.MESSAGE_WAITING_IN_LINE
+            }
+
             val createdJobId = database.withTransaction {
                 val jobId = aiImportDao.insertJob(
                     AiImportJobEntity(
                         subjectId = subjectId,
                         topicId = topicId,
-                        promptText = promptText,
+                        promptText = effectivePrompt,
                         modelId = modelId,
                         status = AiImportJobEntity.STATUS_QUEUED,
-                        statusMessage = AiImportJobEntity.MESSAGE_WAITING_IN_LINE,
-                        totalPapers = draftPapers.size,
+                        statusMessage = initialJobMessage,
+                        totalPapers = dedupedPapers.size,
                         completedPapers = 0
                     )
                 )
-                val paperEntities = draftPapers.mapIndexed { idx, pair ->
+                val paperEntities = dedupedPapers.mapIndexed { idx, pair ->
                     val movedQPaths = AiImportStorageManager.moveStagedPathsIntoJobDir(
                         context = context,
                         jobId = jobId,
@@ -217,6 +328,12 @@ class AiImportRepository(
                             sourcePaths = memo.filePaths
                         )
                     }.orEmpty()
+                    val qHash = dedupedHashes[idx]
+                    val dupNote = if (qHash in duplicateSkippedHashes) {
+                        "Added once (duplicate file skipped)"
+                    } else {
+                        null
+                    }
 
                     AiImportPaperEntity(
                         jobId = jobId,
@@ -233,7 +350,8 @@ class AiImportRepository(
                         memoDisplayName = pair.memoDoc?.displayName,
                         memoIsPdf = pair.memoDoc?.isPdf ?: false,
                         memoPageCount = pair.memoDoc?.pageCount ?: 0,
-                        status = AiImportPaperEntity.STATUS_WAITING
+                        status = AiImportPaperEntity.STATUS_WAITING,
+                        notes = dupNote
                     )
                 }
                 aiImportDao.insertPapers(paperEntities)
@@ -274,9 +392,113 @@ class AiImportRepository(
         aiImportDao.softDeleteJobById(jobId, System.currentTimeMillis())
     }
 
+    suspend fun clearJobToTrashWithUndo(
+        jobId: Long,
+        stopRunningRequest: Boolean = false
+    ): AiJobClearSnapshot? = withContext(Dispatchers.IO) {
+        val job = aiImportDao.getJobByIdSync(jobId) ?: return@withContext null
+        val papers = aiImportDao.getPapersForJobSync(jobId)
+        val snapshot = AiJobClearSnapshot(
+            job = job.copy(),
+            papers = papers.map { it.copy() }
+        )
+        val shouldStopRequest = stopRunningRequest || job.status == AiImportJobEntity.STATUS_RUNNING
+        if (shouldStopRequest) {
+            getGeminiClient().cancelActiveCallsForJob(jobId)
+        }
+        val now = System.currentTimeMillis()
+        database.withTransaction {
+            if (shouldStopRequest) {
+                aiImportDao.cancelJob(jobId, updatedAt = now)
+                aiImportDao.resetInFlightReadingPapers(jobId)
+            }
+            aiImportDao.softDeleteJobById(jobId, now)
+        }
+        snapshot
+    }
+
+    suspend fun clearFinishedJobsToTrash(subjectId: Long): List<AiJobClearSnapshot> =
+        withContext(Dispatchers.IO) {
+            val jobs = aiImportDao.getJobsForSubjectSync(subjectId)
+            if (jobs.isEmpty()) return@withContext emptyList()
+            val snapshots = mutableListOf<AiJobClearSnapshot>()
+            val now = System.currentTimeMillis()
+            database.withTransaction {
+                for (job in jobs) {
+                    val papers = aiImportDao.getPapersForJobSync(job.id)
+                    val results = aiImportDao.getAllResultsForJobSync(job.id)
+                    if (isJobClearableByClearFinished(job, papers, results)) {
+                        snapshots.add(
+                            AiJobClearSnapshot(
+                                job = job.copy(),
+                                papers = papers.map { it.copy() }
+                            )
+                        )
+                        aiImportDao.softDeleteJobById(job.id, now)
+                    }
+                }
+            }
+            snapshots
+        }
+
+    suspend fun restoreClearedJobsFromUndo(
+        snapshots: List<AiJobClearSnapshot>,
+        enqueueWorker: Boolean = true
+    ) = withContext(Dispatchers.IO) {
+        if (snapshots.isEmpty()) return@withContext
+        var shouldEnqueue = false
+        database.withTransaction {
+            snapshots.forEach { snap ->
+                getGeminiClient().clearCancelledInFlightFlag(snap.job.id)
+                val parentSubject = database.subjectDao().getSubjectByIdIncludingTrashSync(snap.job.subjectId)
+                if (parentSubject?.deletedAt != null) {
+                    database.subjectDao().restoreSubjectById(parentSubject.id)
+                }
+                val parentTopic = database.topicDao().getTopicByIdIncludingTrashSync(snap.job.topicId)
+                if (parentTopic?.deletedAt != null) {
+                    database.topicDao().restoreTopicById(parentTopic.id)
+                }
+                val restoredJob = snap.job.copy(deletedAt = null)
+                aiImportDao.updateJob(restoredJob)
+                snap.papers.forEach { paper ->
+                    val currentPaper = aiImportDao.getPaperByIdSync(paper.id)
+                    if (currentPaper != null) {
+                        val restoredStatus = if (
+                            paper.status == AiImportPaperEntity.STATUS_READING ||
+                            paper.status == AiImportPaperEntity.STATUS_ASKING_GEMINI
+                        ) {
+                            AiImportPaperEntity.STATUS_WAITING
+                        } else {
+                            paper.status
+                        }
+                        aiImportDao.updatePaperStatusWithFound(
+                            paperId = paper.id,
+                            status = restoredStatus,
+                            errorMessage = paper.errorMessage,
+                            notes = paper.notes,
+                            foundCount = paper.foundCount
+                        )
+                    }
+                }
+                if (!restoredJob.isCancelled && (
+                        restoredJob.status == AiImportJobEntity.STATUS_QUEUED ||
+                            restoredJob.status == AiImportJobEntity.STATUS_RUNNING ||
+                            restoredJob.status == AiImportJobEntity.STATUS_PAUSED_NETWORK
+                        )
+                ) {
+                    shouldEnqueue = true
+                }
+            }
+        }
+        if (enqueueWorker && shouldEnqueue) {
+            AiImportQueueManager.enqueueProcessing(context)
+        }
+    }
+
     suspend fun resumeJob(jobId: Long, enqueueWorker: Boolean = true) = withContext(Dispatchers.IO) {
         val job = aiImportDao.getJobByIdSync(jobId) ?: return@withContext
         if (job.isCancelled || job.deletedAt != null) return@withContext
+        getGeminiClient().clearCancelledInFlightFlag(jobId)
         aiImportDao.resetInFlightReadingPapers(jobId)
         aiImportDao.updateJobStatusFull(
             jobId = jobId,
@@ -293,6 +515,7 @@ class AiImportRepository(
         val keyPaused = aiImportDao.getKeyPausedJobsSync()
         if (keyPaused.isEmpty()) return@withContext
         keyPaused.forEach { job ->
+            getGeminiClient().clearCancelledInFlightFlag(job.id)
             aiImportDao.resetInFlightReadingPapers(job.id)
             aiImportDao.updateJobStatusFull(
                 jobId = job.id,
@@ -310,6 +533,7 @@ class AiImportRepository(
         val dailyPaused = aiImportDao.getDailyPausedJobsSync()
         if (dailyPaused.isEmpty()) return@withContext
         dailyPaused.forEach { job ->
+            getGeminiClient().clearCancelledInFlightFlag(job.id)
             aiImportDao.resetInFlightReadingPapers(job.id)
             aiImportDao.updateJobStatusFull(
                 jobId = job.id,
@@ -330,6 +554,7 @@ class AiImportRepository(
             dailyPaused.forEach { job ->
                 val until = job.pausedUntilEpochMs
                 if (until == null || until <= nowEpochMs) {
+                    getGeminiClient().clearCancelledInFlightFlag(job.id)
                     aiImportDao.resetInFlightReadingPapers(job.id)
                     aiImportDao.updateJobStatusFull(
                         jobId = job.id,
@@ -345,6 +570,7 @@ class AiImportRepository(
 
     suspend fun retryFailedPaper(paperId: Long, enqueueWorker: Boolean = true) = withContext(Dispatchers.IO) {
         val paper = aiImportDao.getPaperByIdSync(paperId) ?: return@withContext
+        getGeminiClient().clearCancelledInFlightFlag(paper.jobId)
         aiImportDao.resetPaperForRetry(paperId)
         aiImportDao.updateJobStatusFull(
             jobId = paper.jobId,
@@ -424,11 +650,186 @@ class AiImportRepository(
                 AiKeyStoreManager.getSelectedModelId(context).ifBlank { "gemini-2.5-flash" }
             }
 
+            val topicName = database.topicDao().getTopicByIdSync(job.topicId)?.name.orEmpty().trim()
+            val effectiveJobRequest = job.promptText.trim().ifEmpty { topicName.ifEmpty { "General" } }
+            val isNumberOnlyJob = AiQuestionFinder.isNumberOnlyRequest(effectiveJobRequest)
+
+            if (isNumberOnlyJob) {
+                val parsedLabels = AiQuestionFinder.parseNumberOnlyRequest(effectiveJobRequest)
+                var stoppedEarly = false
+                for ((index, paper) in papers.withIndex()) {
+                    job = aiImportDao.getJobByIdSync(job.id) ?: run {
+                        stoppedEarly = true
+                        break
+                    }
+                    if (job.isCancelled || job.deletedAt != null || job.status == AiImportJobEntity.STATUS_CANCELLED) {
+                        stoppedEarly = true
+                        break
+                    }
+                    if (job.pauseRequested) {
+                        aiImportDao.updateJobStatusFull(
+                            jobId = job.id,
+                            status = AiImportJobEntity.STATUS_PAUSED_USER,
+                            statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
+                            pausedUntilEpochMs = null
+                        )
+                        stoppedEarly = true
+                        break
+                    }
+                    if (paper.status != AiImportPaperEntity.STATUS_WAITING) {
+                        continue
+                    }
+
+                    val readMsg = "Reading on your phone, paper ${index + 1} of $total"
+                    aiImportDao.updateJobStatus(
+                        jobId = job.id,
+                        status = AiImportJobEntity.STATUS_RUNNING,
+                        statusMessage = readMsg
+                    )
+                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_READING, null, null)
+                    onReadProgress(index + 1, total, readMsg)
+
+                    val readOutcome = runCatching {
+                        readPaperDocs(paper) { done, totalPages ->
+                            val pageMsg = "Reading on your phone ($done/$totalPages pages)"
+                            aiImportDao.updateJobStatus(
+                                jobId = job.id,
+                                status = AiImportJobEntity.STATUS_RUNNING,
+                                statusMessage = pageMsg
+                            )
+                            onReadProgress(index + 1, total, pageMsg)
+                        }
+                    }
+                    if (readOutcome.isFailure) {
+                        val err = readOutcome.exceptionOrNull()
+                        if (err is CancellationException) throw err
+                        val errMsg = when (err) {
+                            is LockedPdfException -> "This PDF is locked"
+                            is DamagedPdfException -> "This PDF can't be opened"
+                            else -> sanitizeNoThinking(err?.localizedMessage) ?: "Could not read this paper on your phone."
+                        }
+                        aiImportDao.updatePaperStatusWithFound(
+                            paperId = paper.id,
+                            status = AiImportPaperEntity.STATUS_FAILED,
+                            errorMessage = errMsg,
+                            notes = paper.notes,
+                            foundCount = 0
+                        )
+                        aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                        continue
+                    }
+
+                    val postReadJob = aiImportDao.getJobByIdSync(job.id)
+                    if (postReadJob == null || postReadJob.isCancelled || postReadJob.deletedAt != null || postReadJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
+                        stoppedEarly = true
+                        break
+                    }
+
+                    val (qDoc, mDoc) = readOutcome.getOrThrow()
+                    if (qDoc.fallbackWholePagesOnly && qDoc.lineById.isEmpty()) {
+                        aiImportDao.updatePaperOutlineSummary(paper.id, "Whole pages (check cut)")
+                        handleWholePagesFallback(job, paper, qDoc, mDoc)
+                        recordPaperReadStats(paper.id, qDoc, mDoc)
+                        aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                        continue
+                    }
+
+                    val qOutline = AiQuestionFinder.extractPaperOutline(qDoc)
+                    aiImportDao.updatePaperOutlineSummary(
+                        paper.id,
+                        AiQuestionFinder.formatOutlineSummary(qOutline)
+                    )
+                    if (!qDoc.fallbackWholePagesOnly && qOutline.isEmpty()) {
+                        recordPaperReadStats(paper.id, qDoc, mDoc)
+                        AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+                        aiImportDao.updatePaperStatusWithFound(
+                            paperId = paper.id,
+                            status = AiImportPaperEntity.STATUS_FAILED,
+                            errorMessage = "Couldn't find questions",
+                            notes = paper.notes,
+                            foundCount = 0
+                        )
+                        aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                        continue
+                    }
+
+                    onProgress(index + 1, total, paper.displayName)
+                    handleNumberOnlyPaper(
+                        job = job,
+                        paper = paper,
+                        labels = parsedLabels,
+                        qDoc = qDoc,
+                        mDoc = mDoc
+                    )
+                    aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+
+                    val postPaperJob = aiImportDao.getJobByIdSync(job.id)
+                    if (postPaperJob == null || postPaperJob.isCancelled || postPaperJob.deletedAt != null || postPaperJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                        stoppedEarly = true
+                        break
+                    }
+                    if (postPaperJob.pauseRequested) {
+                        aiImportDao.updateJobStatusFull(
+                            jobId = job.id,
+                            status = AiImportJobEntity.STATUS_PAUSED_USER,
+                            statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
+                            pausedUntilEpochMs = null
+                        )
+                        stoppedEarly = true
+                        break
+                    }
+                }
+
+                if (!stoppedEarly) {
+                    val updatedJob = aiImportDao.getJobByIdSync(job.id)
+                    if (updatedJob != null && !updatedJob.isCancelled && updatedJob.deletedAt == null) {
+                        val finalPapers = aiImportDao.getPapersForJobSync(job.id)
+                        val finishedCount = finalPapers.count {
+                            it.status == AiImportPaperEntity.STATUS_DONE ||
+                                it.status == AiImportPaperEntity.STATUS_NOTHING_FOUND ||
+                                it.status == AiImportPaperEntity.STATUS_NEEDS_CHECK ||
+                                it.status == AiImportPaperEntity.STATUS_FAILED
+                        }
+                        val failedCount = finalPapers.count { it.status == AiImportPaperEntity.STATUS_FAILED }
+                        val pendingResults = aiImportDao.countPendingResultsForJobSync(job.id)
+                        val summaryMsg = when {
+                            failedCount > 0 -> "Needs attention"
+                            pendingResults > 0 -> if (pendingResults == 1) "1 result to review" else "$pendingResults results to review"
+                            else -> "Nothing found"
+                        }
+                        aiImportDao.updateJobCompletedPapers(job.id, finishedCount)
+                        aiImportDao.updateJobStatusFull(
+                            jobId = job.id,
+                            status = AiImportJobEntity.STATUS_COMPLETED,
+                            statusMessage = summaryMsg,
+                            pausedUntilEpochMs = null
+                        )
+                        if (pendingResults > 0) {
+                            AiImportNotificationManager.postJobReadyNotification(
+                                context = context,
+                                subjectId = updatedJob.subjectId,
+                                jobId = updatedJob.id,
+                                promptText = updatedJob.promptText,
+                                pendingCount = pendingResults
+                            )
+                        }
+                    }
+                }
+                continue
+            }
+
             // Check network allowance: if offline, read waiting papers locally on device
             // and save lines in Room, then pause with STATUS_PAUSED_NETWORK.
             val initialNetCheck = networkChecker()
             if (!initialNetCheck.allowed) {
+                var stoppedWhileOffline = false
                 for ((index, paper) in papers.withIndex()) {
+                    val curJob = aiImportDao.getJobByIdSync(job.id)
+                    if (curJob == null || curJob.isCancelled || curJob.deletedAt != null || curJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                        stoppedWhileOffline = true
+                        break
+                    }
                     if (paper.status != AiImportPaperEntity.STATUS_WAITING) continue
                     val readMsg = "Reading on your phone, paper ${index + 1} of $total"
                     aiImportDao.updateJobStatus(
@@ -441,6 +842,11 @@ class AiImportRepository(
 
                     readPaperDocs(paper)
                     aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
+                }
+
+                val postOfflineJob = aiImportDao.getJobByIdSync(job.id)
+                if (stoppedWhileOffline || postOfflineJob == null || postOfflineJob.isCancelled || postOfflineJob.deletedAt != null || postOfflineJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                    continue
                 }
 
                 aiImportDao.updateJobStatusFull(
@@ -471,12 +877,24 @@ class AiImportRepository(
 
             val earlyOutcome: JobQueueExecutionOutcome? = try {
                 supervisorScope<JobQueueExecutionOutcome?> {
+                    var activeProgressPaperId: Long? = null
+                    var activeProgressPaperIdx = 0
                     fun schedulePaperRead(
                         targetPaper: AiImportPaperEntity
                     ): Deferred<Pair<ExtractedPaperDocument, ExtractedPaperDocument?>> {
                         return readAheadJobs.getOrPut(targetPaper.id) {
                             async(readingDispatcher) {
-                                readPaperDocs(targetPaper)
+                                readPaperDocs(targetPaper) { done, totalPages ->
+                                    if (activeProgressPaperId == targetPaper.id) {
+                                        val pageMsg = "Reading on your phone ($done/$totalPages pages)"
+                                        aiImportDao.updateJobStatus(
+                                            jobId = job.id,
+                                            status = AiImportJobEntity.STATUS_RUNNING,
+                                            statusMessage = pageMsg
+                                        )
+                                        onReadProgress(activeProgressPaperIdx, total, pageMsg)
+                                    }
+                                }
                             }
                         }
                     }
@@ -520,6 +938,8 @@ class AiImportRepository(
                         upcomingWaiting.take(2).forEach { schedulePaperRead(it) }
 
                         // Current paper: ensure scheduled & get extracted docs
+                        activeProgressPaperId = paper.id
+                        activeProgressPaperIdx = index + 1
                         val readMsg = "Reading on your phone, paper ${index + 1} of $total"
                         val deferred = schedulePaperRead(paper)
                         if (!deferred.isCompleted) {
@@ -528,7 +948,7 @@ class AiImportRepository(
                                 status = AiImportJobEntity.STATUS_RUNNING,
                                 statusMessage = readMsg
                             )
-                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_READING, null, null)
+                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_READING, null, paper.notes)
                             onReadProgress(index + 1, total, readMsg)
                         }
 
@@ -536,21 +956,91 @@ class AiImportRepository(
                         if (readOutcome.isFailure) {
                             val err = readOutcome.exceptionOrNull()
                             if (err is CancellationException) throw err
+                            val errMsg = when (err) {
+                                is LockedPdfException -> "This PDF is locked"
+                                is DamagedPdfException -> "This PDF can't be opened"
+                                else -> sanitizeNoThinking(err?.localizedMessage) ?: "Could not read this paper on your phone."
+                            }
                             aiImportDao.updatePaperStatusWithFound(
                                 paperId = paper.id,
                                 status = AiImportPaperEntity.STATUS_FAILED,
-                                errorMessage = err?.localizedMessage ?: "Could not read this paper on your phone.",
-                                notes = null,
+                                errorMessage = errMsg,
+                                notes = paper.notes,
                                 foundCount = 0
                             )
                             aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
                             continue
                         }
+                        val postReadJob = aiImportDao.getJobByIdSync(job.id)
+                        if (postReadJob == null || postReadJob.isCancelled || postReadJob.deletedAt != null || postReadJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
+                            stoppedJobEarly = true
+                            break
+                        }
                         val (qDoc, mDoc) = readOutcome.getOrThrow()
 
                 // Fallback whole pages check: if PDFBox or OCR failed to start and extracted 0 lines
                 if (qDoc.fallbackWholePagesOnly && qDoc.lineById.isEmpty()) {
+                    aiImportDao.updatePaperOutlineSummary(paper.id, "Whole pages (check cut)")
                     handleWholePagesFallback(job, paper, qDoc, mDoc)
+                    recordPaperReadStats(paper.id, qDoc, mDoc)
+                    val doneCount = countTerminalPapers(job.id)
+                    aiImportDao.updateJobCompletedPapers(job.id, doneCount)
+                    continue
+                }
+
+                val qOutline = AiQuestionFinder.extractPaperOutline(qDoc)
+                aiImportDao.updatePaperOutlineSummary(
+                    paper.id,
+                    AiQuestionFinder.formatOutlineSummary(qOutline)
+                )
+                if (!qDoc.fallbackWholePagesOnly && qOutline.isEmpty()) {
+                    recordPaperReadStats(paper.id, qDoc, mDoc)
+                    AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+                    aiImportDao.updatePaperStatusWithFound(
+                        paperId = paper.id,
+                        status = AiImportPaperEntity.STATUS_FAILED,
+                        errorMessage = "Couldn't find questions",
+                        notes = paper.notes,
+                        foundCount = 0
+                    )
+                    aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                    continue
+                }
+
+                // Section 3: Number-only requests make NO Gemini request
+                if (AiQuestionFinder.isNumberOnlyRequest(job.promptText)) {
+                    val labels = AiQuestionFinder.parseNumberOnlyRequest(job.promptText)
+                    handleNumberOnlyPaper(
+                        job = job,
+                        paper = paper,
+                        labels = labels,
+                        qDoc = qDoc,
+                        mDoc = mDoc
+                    )
+                    val doneCount = countTerminalPapers(job.id)
+                    aiImportDao.updateJobCompletedPapers(job.id, doneCount)
+                    continue
+                }
+
+                val subjectName = database.subjectDao().getSubjectByIdSync(job.subjectId)?.name ?: "School subject"
+                val topicName = database.topicDao().getTopicByIdSync(job.topicId)?.name ?: "General"
+                val effectiveRequest = job.promptText.trim().ifEmpty { topicName }
+
+                // Section 4: Cache Gemini's labels in Room per paper and request
+                val cached = aiImportDao.getCachedGeminiRequest(
+                    paperHash = qDoc.contentHash,
+                    requestText = effectiveRequest
+                )
+                if (cached != null) {
+                    val cachedItems = decodeCachedLabelsJson(cached.labelsJson)
+                    handleSuccessfulPaperResponse(
+                        job = job,
+                        paper = paper,
+                        locate = GeminiLocateResponse(items = cachedItems, notes = cached.notes.orEmpty()),
+                        qDoc = qDoc,
+                        mDoc = mDoc
+                    )
                     val doneCount = countTerminalPapers(job.id)
                     aiImportDao.updateJobCompletedPapers(job.id, doneCount)
                     continue
@@ -598,16 +1088,40 @@ class AiImportRepository(
                     val response = client.analyzePaperText(
                         apiKey = apiKey,
                         modelId = currentModel,
-                        userRequest = job.promptText,
+                        userRequest = effectiveRequest,
                         numberedPaperText = numberedPaperText,
+                        subject = subjectName,
+                        topic = topicName,
                         allowThinkingConfig = allowThinking,
                         onThinkingConfigUnsupported = { unsupportedModel ->
                             AiKeyStoreManager.markThinkingUnsupportedForModel(context, unsupportedModel)
-                        }
+                        },
+                        jobId = job.id
                     )
 
+                    val postCallJob = aiImportDao.getJobByIdSync(job.id)
+                    if (response is GeminiAnalyzeResult.Cancelled || postCallJob == null || postCallJob.deletedAt != null) {
+                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
+                        stoppedJobEarly = true
+                        break
+                    }
+
                     when (response) {
+                        is GeminiAnalyzeResult.Cancelled -> {
+                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
+                            stoppedJobEarly = true
+                            break
+                        }
                         is GeminiAnalyzeResult.Success -> {
+                            aiImportDao.upsertCachedGeminiRequest(
+                                AiCachedGeminiRequestEntity(
+                                    paperHash = qDoc.contentHash,
+                                    requestText = effectiveRequest,
+                                    labelsJson = encodeLabelsJson(response.response.items),
+                                    notes = response.response.notes,
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                            )
                             handleSuccessfulPaperResponse(
                                 job = job,
                                 paper = paper,
@@ -705,6 +1219,7 @@ class AiImportRepository(
                                     aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
                                     finishedPaper = true
                                 } else {
+                                    aiImportDao.updatePaperRetryCount(paper.id, retryCount)
                                     val expBackoffSec = (5L shl (retryCount - 1)).coerceAtMost(300L)
                                     val waitSeconds = maxOf(response.retryAfterSeconds ?: 0L, expBackoffSec).coerceAtLeast(1L)
                                     aiImportDao.updateJobStatus(
@@ -730,6 +1245,7 @@ class AiImportRepository(
                                 aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
                                 finishedPaper = true
                             } else {
+                                aiImportDao.updatePaperRetryCount(paper.id, retryCount)
                                 val expBackoffSec = (5L shl (retryCount - 1)).coerceAtMost(300L)
                                 val waitSeconds = maxOf(response.retryAfterSeconds ?: 0L, expBackoffSec).coerceAtLeast(1L)
                                 sleepFn(waitSeconds * 1000L)
@@ -765,7 +1281,7 @@ class AiImportRepository(
                             aiImportDao.updatePaperStatusWithFound(
                                 paperId = paper.id,
                                 status = AiImportPaperEntity.STATUS_FAILED,
-                                errorMessage = response.reason,
+                                errorMessage = sanitizeNoThinking(response.reason) ?: "Gemini could not process this paper.",
                                 notes = null,
                                 foundCount = 0
                             )
@@ -856,6 +1372,15 @@ class AiImportRepository(
     private fun resolveOfflineMessage(): String {
         val check = checkCurrentNetworkAllowance()
         return check.reason ?: AiImportJobEntity.MESSAGE_WAITING_INTERNET
+    }
+
+    private fun sanitizeNoThinking(raw: String?): String? {
+        if (raw.isNullOrBlank()) return raw
+        return if (raw.contains("thinking", ignoreCase = true)) {
+            "This Gemini model could not handle that request right now. Please try again."
+        } else {
+            raw
+        }
     }
 
     companion object {
@@ -951,6 +1476,327 @@ class AiImportRepository(
         )
     }
 
+    private suspend fun recordPaperReadStats(
+        paperId: Long,
+        qDoc: ExtractedPaperDocument,
+        mDoc: ExtractedPaperDocument?,
+        anyResultFoundByTesseract: Boolean = false
+    ) {
+        val totalPages = (qDoc.pageCount + (mDoc?.pageCount ?: 0)).coerceAtLeast(1)
+        val totalMs = (qDoc.readDurationMs + (mDoc?.readDurationMs ?: 0L)).coerceAtLeast(1L)
+        val secondsPerPage = (totalMs.toDouble() / 1000.0) / totalPages.toDouble()
+        val label = when {
+            anyResultFoundByTesseract ||
+                qDoc.pages.any { it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT } ||
+                mDoc?.pages?.any { it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT } == true ->
+                "Read by Tesseract"
+            qDoc.usedOcr ||
+                mDoc?.usedOcr == true ||
+                qDoc.pages.any { it.usedOcr || it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_MLKIT } ||
+                mDoc?.pages?.any { it.usedOcr || it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_MLKIT } == true ->
+                "Read by ML Kit"
+            else -> "Read as text"
+        }
+        aiImportDao.updatePaperReadStats(
+            paperId = paperId,
+            readEngineLabel = label,
+            secondsPerPage = secondsPerPage
+        )
+    }
+
+    private suspend fun handleNumberOnlyPaper(
+        job: AiImportJobEntity,
+        paper: AiImportPaperEntity,
+        labels: List<String>,
+        qDoc: ExtractedPaperDocument,
+        mDoc: ExtractedPaperDocument?
+    ) {
+        val qPaths = paper.getQuestionPaths()
+        val mPaths = paper.getMemoPaths()
+        val qFiles = qPaths.map { File(it) }
+        val mFiles = mPaths.map { File(it) }
+        val hasMemo = paper.memoPageCount > 0 && mPaths.isNotEmpty() && (mDoc != null && mDoc.pageCount > 0)
+        val effectiveMode = AiKeyStoreManager.getEffectiveScannedPageReaderMode(context)
+
+        var activeQDoc = qDoc
+        var activeMDoc = mDoc
+        var anyResultFoundByTesseract = false
+        val cutAutomatically = AiKeyStoreManager.isCutQuestionsAutomatically(context)
+        val qRenderer = openRendererOrNull(qPaths, paper.questionIsPdf, paper.displayName)
+        val mRenderer = if (hasMemo) openRendererOrNull(mPaths, paper.memoIsPdf, paper.memoDisplayName) else null
+
+        val entities = try {
+            val list = mutableListOf<AiImportResultEntity>()
+            for (label in labels) {
+                var qSpans = AiQuestionFinder.findQuestions(activeQDoc, label, cutAutomatically)
+                var foundQWithTesseract = false
+                if (qSpans.isEmpty() &&
+                    effectiveMode == ScannedPageReaderMode.ML_KIT_THEN_TESSERACT &&
+                    qFiles.isNotEmpty()
+                ) {
+                    val (updatedQ, improvedQ) = AiPdfCutLocator.tryTesseractFallbackForMissingHeading(
+                        context = context,
+                        dao = aiImportDao,
+                        files = qFiles,
+                        isPdf = paper.questionIsPdf,
+                        doc = activeQDoc,
+                        requestedLabel = label,
+                        cutAutomatically = cutAutomatically
+                    )
+                    activeQDoc = updatedQ
+                    if (improvedQ) {
+                        qSpans = AiQuestionFinder.findQuestions(activeQDoc, label, cutAutomatically)
+                        foundQWithTesseract = qSpans.isNotEmpty()
+                        if (foundQWithTesseract) anyResultFoundByTesseract = true
+                    }
+                }
+
+                var mSpans = if (hasMemo && activeMDoc != null) {
+                    AiQuestionFinder.findQuestions(activeMDoc, label, cutAutomatically)
+                } else {
+                    emptyList()
+                }
+                var foundMWithTesseract = false
+                if (hasMemo &&
+                    activeMDoc != null &&
+                    mSpans.isEmpty() &&
+                    effectiveMode == ScannedPageReaderMode.ML_KIT_THEN_TESSERACT &&
+                    mFiles.isNotEmpty()
+                ) {
+                    val currentM = activeMDoc!!
+                    val (updatedM, improvedM) = AiPdfCutLocator.tryTesseractFallbackForMissingHeading(
+                        context = context,
+                        dao = aiImportDao,
+                        files = mFiles,
+                        isPdf = paper.memoIsPdf,
+                        doc = currentM,
+                        requestedLabel = label,
+                        cutAutomatically = cutAutomatically
+                    )
+                    activeMDoc = updatedM
+                    if (improvedM) {
+                        mSpans = AiQuestionFinder.findQuestions(updatedM, label, cutAutomatically)
+                        foundMWithTesseract = mSpans.isNotEmpty()
+                        if (foundMWithTesseract) anyResultFoundByTesseract = true
+                    }
+                }
+
+                val qOutline = AiQuestionFinder.extractPaperOutline(activeQDoc)
+
+                if (qSpans.isEmpty()) {
+                    val missingOutlineNotice = AiQuestionFinder.detectOutlineGapNotice(qOutline, label)
+                    list.add(
+                        AiImportResultEntity(
+                            jobId = job.id,
+                            paperItemId = paper.id,
+                            subjectId = job.subjectId,
+                            topicId = job.topicId,
+                            paperName = paper.displayName,
+                            questionLabel = label,
+                            topicGuess = job.promptText,
+                            qFromPage = 1,
+                            qToPage = activeQDoc.pageCount.coerceAtLeast(1),
+                            memoFromPage = null,
+                            memoToPage = null,
+                            confidence = AiImportResultEntity.CONFIDENCE_MEDIUM,
+                            reason = "Found on your phone",
+                            needsCheck = true,
+                            checkMessage = if (missingOutlineNotice != null) "Check cut" else "Check pages: $label not found",
+                            status = AiImportResultEntity.STATUS_PENDING,
+                            trimTop = 0f,
+                            trimBottom = 1f,
+                            memoTrimTop = 0f,
+                            memoTrimBottom = 1f,
+                            qStartLine = "",
+                            qStartYPercent = 0.0,
+                            qNextLine = null,
+                            qEndYPercent = 100.0,
+                            qStartYFraction = 0f,
+                            qEndYFraction = 1f,
+                            memoStartLine = null,
+                            memoStartYPercent = null,
+                            memoNextLine = null,
+                            memoEndYPercent = null,
+                            memoStartYFraction = 0f,
+                            memoEndYFraction = 1f,
+                            hasPageError = true,
+                            isCutUncertain = true,
+                            qCutPreviewPath = null,
+                            memoCutPreviewPath = null,
+                            qStartLineId = null,
+                            qNextLineId = null,
+                            memoStartLineId = null,
+                            memoNextLineId = null,
+                            isWholePages = !cutAutomatically,
+                            numberingNotice = null,
+                            outlineNotice = missingOutlineNotice,
+                            ocrTag = null
+                        )
+                    )
+                } else {
+                    qSpans.forEachIndexed { qIdx, qSpan ->
+                        val mSpan = mSpans.getOrElse(qIdx) { mSpans.firstOrNull() }
+                        val memoNotFound = hasMemo && mSpan == null
+
+                        val qFrom = qSpan.startPage
+                        val qTo = qSpan.endPage
+                        val mFrom = mSpan?.startPage
+                        val mTo = mSpan?.endPage
+
+                        val (qTrimTop, qTrimBottom) = if (cutAutomatically && qRenderer != null) {
+                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                renderer = qRenderer,
+                                startPage = qFrom,
+                                endPage = qTo,
+                                startYFraction = qSpan.startYFraction,
+                                endYFraction = qSpan.endYFraction
+                            )
+                        } else {
+                            0f to 1f
+                        }
+
+                        val (mTrimTop, mTrimBottom) = if (cutAutomatically && mRenderer != null && mSpan != null && mFrom != null && mTo != null) {
+                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                renderer = mRenderer,
+                                startPage = mFrom,
+                                endPage = mTo,
+                                startYFraction = mSpan.startYFraction,
+                                endYFraction = mSpan.endYFraction
+                            )
+                        } else {
+                            0f to 1f
+                        }
+
+                        val numberingReport = if (activeMDoc != null && mSpan != null) {
+                            AiNumberingChecker.checkResultNumbering(
+                                qDoc = activeQDoc,
+                                qStartLineId = qSpan.startLine.id,
+                                qNextLineId = qSpan.nextLine?.id,
+                                mDoc = activeMDoc!!,
+                                mStartLineId = mSpan.startLine.id,
+                                mNextLineId = mSpan.nextLine?.id
+                            )
+                        } else {
+                            NumberingCheckReport()
+                        }
+
+                        val outlineNotice = AiQuestionFinder.detectOutlineGapNotice(qOutline, qSpan.label)
+                        val refSuggestion = AiQuestionFinder.findOutsideReference(
+                            qDoc = activeQDoc,
+                            startLineId = qSpan.startLine.id,
+                            nextLineId = qSpan.nextLine?.id,
+                            cutFromPage = qFrom,
+                            cutToPage = qTo,
+                            extraPages = emptyList()
+                        )
+                        val needsCheck = memoNotFound || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null
+                        val checkMessage = when {
+                            memoNotFound -> "Memo not found"
+                            outlineNotice != null -> "Check cut"
+                            qSpan.isCutUncertain -> qSpan.uncertainReason ?: "Check cut"
+                            mSpan?.isCutUncertain == true -> mSpan.uncertainReason ?: "Check cut"
+                            else -> null
+                        }
+
+                        val confidence = when {
+                            qSpan.label.contains(" of ") -> AiImportResultEntity.CONFIDENCE_MEDIUM
+                            numberingReport.hasIssues -> AiImportResultEntity.CONFIDENCE_MEDIUM
+                            outlineNotice != null -> AiImportResultEntity.CONFIDENCE_MEDIUM
+                            else -> AiImportResultEntity.CONFIDENCE_HIGH
+                        }
+
+                        val usedTesseractHere = foundQWithTesseract || foundMWithTesseract ||
+                            activeQDoc.pages.any { it.pageNumber in qFrom..qTo && it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT } ||
+                            (mFrom != null && mTo != null && activeMDoc?.pages?.any {
+                                it.pageNumber in mFrom..mTo && it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT
+                            } == true)
+
+                        list.add(
+                            AiImportResultEntity(
+                                jobId = job.id,
+                                paperItemId = paper.id,
+                                subjectId = job.subjectId,
+                                topicId = job.topicId,
+                                paperName = paper.displayName,
+                                questionLabel = qSpan.label,
+                                topicGuess = job.promptText,
+                                qFromPage = qFrom,
+                                qToPage = qTo,
+                                memoFromPage = mFrom,
+                                memoToPage = mTo,
+                                confidence = confidence,
+                                reason = "Found on your phone",
+                                needsCheck = needsCheck,
+                                checkMessage = checkMessage,
+                                status = AiImportResultEntity.STATUS_PENDING,
+                                trimTop = qTrimTop,
+                                trimBottom = qTrimBottom,
+                                memoTrimTop = mTrimTop,
+                                memoTrimBottom = mTrimBottom,
+                                qStartLine = qSpan.startLine.id,
+                                qStartYPercent = 0.0,
+                                qNextLine = qSpan.nextLine?.id,
+                                qEndYPercent = 100.0,
+                                qStartYFraction = qSpan.startYFraction,
+                                qEndYFraction = qSpan.endYFraction,
+                                memoStartLine = mSpan?.startLine?.id,
+                                memoStartYPercent = null,
+                                memoNextLine = mSpan?.nextLine?.id,
+                                memoEndYPercent = null,
+                                memoStartYFraction = mSpan?.startYFraction ?: 0f,
+                                memoEndYFraction = mSpan?.endYFraction ?: 1f,
+                                hasPageError = false,
+                                isCutUncertain = qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
+                                qCutPreviewPath = null,
+                                memoCutPreviewPath = null,
+                                qStartLineId = qSpan.startLine.id,
+                                qNextLineId = qSpan.nextLine?.id,
+                                memoStartLineId = mSpan?.startLine?.id,
+                                memoNextLineId = mSpan?.nextLine?.id,
+                                isWholePages = !cutAutomatically,
+                                numberingNotice = numberingReport.notice,
+                                outlineNotice = outlineNotice,
+                                referenceNotice = refSuggestion?.let {
+                                    "This question uses ${it.refName} on page ${it.pageNumber}. Add page ${it.pageNumber}?"
+                                },
+                                suggestedRefPage = refSuggestion?.pageNumber,
+                                ocrTag = if (usedTesseractHere) "Read by Tesseract" else null
+                            )
+                        )
+                    }
+                }
+            }
+            list
+        } finally {
+            qRenderer?.close()
+            mRenderer?.close()
+        }
+
+        if (activeQDoc !== qDoc) {
+            aiImportDao.updatePaperOutlineSummary(
+                paper.id,
+                AiQuestionFinder.formatOutlineSummary(AiQuestionFinder.extractPaperOutline(activeQDoc))
+            )
+        }
+        if (entities.any { it.needsCheck && (it.hasPageError || it.outlineNotice != null || it.checkMessage?.contains("not found", ignoreCase = true) == true) }) {
+            AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+        }
+
+        aiImportDao.insertResults(entities)
+        recordPaperReadStats(paper.id, activeQDoc, activeMDoc, anyResultFoundByTesseract)
+        val anyNeedsCheck = entities.any { it.needsCheck }
+        val finalNote = paper.notes?.takeIf { it.isNotBlank() }?.let { prev ->
+            if (prev.equals("Found on your phone", ignoreCase = true)) prev else "Found on your phone • $prev"
+        } ?: "Found on your phone"
+        aiImportDao.updatePaperStatusWithFound(
+            paperId = paper.id,
+            status = if (anyNeedsCheck) AiImportPaperEntity.STATUS_NEEDS_CHECK else AiImportPaperEntity.STATUS_DONE,
+            errorMessage = null,
+            notes = finalNote,
+            foundCount = entities.size
+        )
+    }
+
     private suspend fun handleSuccessfulPaperResponse(
         job: AiImportJobEntity,
         paper: AiImportPaperEntity,
@@ -960,174 +1806,311 @@ class AiImportRepository(
     ) {
         val qPaths = paper.getQuestionPaths()
         val mPaths = paper.getMemoPaths()
+        val qFiles = qPaths.map { File(it) }
+        val mFiles = mPaths.map { File(it) }
         val hasMemo = paper.memoPageCount > 0 && mPaths.isNotEmpty() && (mDoc != null && mDoc.pageCount > 0)
+        val effectiveMode = AiKeyStoreManager.getEffectiveScannedPageReaderMode(context)
 
         if (locate.items.isEmpty()) {
+            recordPaperReadStats(paper.id, qDoc, mDoc)
             aiImportDao.updatePaperStatus(
                 paperId = paper.id,
                 status = AiImportPaperEntity.STATUS_NOTHING_FOUND,
                 errorMessage = null,
-                notes = locate.notes.ifBlank { "Nothing found" }
+                notes = locate.notes.ifBlank { paper.notes ?: "Nothing found" }
             )
             return
         }
 
+        var activeQDoc = qDoc
+        var activeMDoc = mDoc
+        var anyResultFoundByTesseract = false
         val cutAutomatically = AiKeyStoreManager.isCutQuestionsAutomatically(context)
-        val qRenderer = openRendererOrNull(qPaths, paper.questionIsPdf)
-        val mRenderer = if (hasMemo) openRendererOrNull(mPaths, paper.memoIsPdf) else null
-        val emptyDoc = ExtractedPaperDocument("", false, 0, false, emptyList(), emptyMap())
+        val qRenderer = openRendererOrNull(qPaths, paper.questionIsPdf, paper.displayName)
+        val mRenderer = if (hasMemo) openRendererOrNull(mPaths, paper.memoIsPdf, paper.memoDisplayName) else null
 
         val entities = try {
-            locate.items.map { item ->
-                val qSpan = item.question
-                val mSpan = item.memo
+            val list = mutableListOf<AiImportResultEntity>()
+            for (item in locate.items) {
+                var qSpans = AiQuestionFinder.findQuestions(activeQDoc, item.label, cutAutomatically)
+                var foundQWithTesseract = false
+                if (qSpans.isEmpty() &&
+                    effectiveMode == ScannedPageReaderMode.ML_KIT_THEN_TESSERACT &&
+                    qFiles.isNotEmpty()
+                ) {
+                    val (updatedQ, improvedQ) = AiPdfCutLocator.tryTesseractFallbackForMissingHeading(
+                        context = context,
+                        dao = aiImportDao,
+                        files = qFiles,
+                        isPdf = paper.questionIsPdf,
+                        doc = activeQDoc,
+                        requestedLabel = item.label,
+                        cutAutomatically = cutAutomatically
+                    )
+                    activeQDoc = updatedQ
+                    if (improvedQ) {
+                        qSpans = AiQuestionFinder.findQuestions(activeQDoc, item.label, cutAutomatically)
+                        foundQWithTesseract = qSpans.isNotEmpty()
+                        if (foundQWithTesseract) anyResultFoundByTesseract = true
+                    }
+                }
 
-                val qCut = AiPdfCutLocator.resolveLineSpanCut(
-                    span = qSpan,
-                    doc = qDoc,
-                    hasDocument = qDoc.pageCount > 0,
-                    cutAutomatically = cutAutomatically,
-                    roleLabel = "Question"
-                )
-                val mCut = if (mSpan != null) {
-                    AiPdfCutLocator.resolveLineSpanCut(
-                        span = mSpan,
-                        doc = mDoc ?: emptyDoc,
-                        hasDocument = hasMemo,
-                        cutAutomatically = cutAutomatically,
-                        roleLabel = "Memo"
+                var mSpans = if (hasMemo && activeMDoc != null) {
+                    AiQuestionFinder.findQuestions(activeMDoc, item.label, cutAutomatically)
+                } else {
+                    emptyList()
+                }
+                var foundMWithTesseract = false
+                if (hasMemo &&
+                    activeMDoc != null &&
+                    mSpans.isEmpty() &&
+                    effectiveMode == ScannedPageReaderMode.ML_KIT_THEN_TESSERACT &&
+                    mFiles.isNotEmpty()
+                ) {
+                    val currentM = activeMDoc!!
+                    val (updatedM, improvedM) = AiPdfCutLocator.tryTesseractFallbackForMissingHeading(
+                        context = context,
+                        dao = aiImportDao,
+                        files = mFiles,
+                        isPdf = paper.memoIsPdf,
+                        doc = currentM,
+                        requestedLabel = item.label,
+                        cutAutomatically = cutAutomatically
+                    )
+                    activeMDoc = updatedM
+                    if (improvedM) {
+                        mSpans = AiQuestionFinder.findQuestions(updatedM, item.label, cutAutomatically)
+                        foundMWithTesseract = mSpans.isNotEmpty()
+                        if (foundMWithTesseract) anyResultFoundByTesseract = true
+                    }
+                }
+
+                val qOutline = AiQuestionFinder.extractPaperOutline(activeQDoc)
+
+                if (qSpans.isEmpty()) {
+                    val missingOutlineNotice = AiQuestionFinder.detectOutlineGapNotice(qOutline, item.label)
+                    list.add(
+                        AiImportResultEntity(
+                            jobId = job.id,
+                            paperItemId = paper.id,
+                            subjectId = job.subjectId,
+                            topicId = job.topicId,
+                            paperName = paper.displayName,
+                            questionLabel = item.label,
+                            topicGuess = item.topicGuess.ifBlank { job.promptText },
+                            qFromPage = 1,
+                            qToPage = activeQDoc.pageCount.coerceAtLeast(1),
+                            memoFromPage = null,
+                            memoToPage = null,
+                            confidence = if (missingOutlineNotice != null) {
+                                AiImportResultEntity.CONFIDENCE_MEDIUM
+                            } else {
+                                item.confidence.ifBlank { AiImportResultEntity.CONFIDENCE_HIGH }
+                            },
+                            reason = item.reason.ifBlank { "Check pages: Label not found" },
+                            needsCheck = true,
+                            checkMessage = if (missingOutlineNotice != null) "Check cut" else "Check pages: Label '${item.label}' not found",
+                            status = AiImportResultEntity.STATUS_PENDING,
+                            trimTop = 0f,
+                            trimBottom = 1f,
+                            memoTrimTop = 0f,
+                            memoTrimBottom = 1f,
+                            qStartLine = "",
+                            qStartYPercent = 0.0,
+                            qNextLine = null,
+                            qEndYPercent = 100.0,
+                            qStartYFraction = 0f,
+                            qEndYFraction = 1f,
+                            memoStartLine = null,
+                            memoStartYPercent = null,
+                            memoNextLine = null,
+                            memoEndYPercent = null,
+                            memoStartYFraction = 0f,
+                            memoEndYFraction = 1f,
+                            hasPageError = true,
+                            isCutUncertain = true,
+                            qCutPreviewPath = null,
+                            memoCutPreviewPath = null,
+                            qStartLineId = null,
+                            qNextLineId = null,
+                            memoStartLineId = null,
+                            memoNextLineId = null,
+                            isWholePages = !cutAutomatically,
+                            numberingNotice = null,
+                            outlineNotice = missingOutlineNotice,
+                            ocrTag = null
+                        )
                     )
                 } else {
-                    null
+                    qSpans.forEachIndexed { qIdx, qSpan ->
+                        val mSpan = mSpans.getOrElse(qIdx) { mSpans.firstOrNull() }
+                        val memoNotFound = hasMemo && mSpan == null
+
+                        val qFrom = qSpan.startPage
+                        val qTo = qSpan.endPage
+                        val mFrom = mSpan?.startPage
+                        val mTo = mSpan?.endPage
+
+                        val (qTrimTop, qTrimBottom) = if (cutAutomatically && qRenderer != null) {
+                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                renderer = qRenderer,
+                                startPage = qFrom,
+                                endPage = qTo,
+                                startYFraction = qSpan.startYFraction,
+                                endYFraction = qSpan.endYFraction
+                            )
+                        } else {
+                            0f to 1f
+                        }
+
+                        val (mTrimTop, mTrimBottom) = if (cutAutomatically && mRenderer != null && mSpan != null && mFrom != null && mTo != null) {
+                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                renderer = mRenderer,
+                                startPage = mFrom,
+                                endPage = mTo,
+                                startYFraction = mSpan.startYFraction,
+                                endYFraction = mSpan.endYFraction
+                            )
+                        } else {
+                            0f to 1f
+                        }
+
+                        val numberingReport = if (activeMDoc != null && mSpan != null) {
+                            AiNumberingChecker.checkResultNumbering(
+                                qDoc = activeQDoc,
+                                qStartLineId = qSpan.startLine.id,
+                                qNextLineId = qSpan.nextLine?.id,
+                                mDoc = activeMDoc!!,
+                                mStartLineId = mSpan.startLine.id,
+                                mNextLineId = mSpan.nextLine?.id
+                            )
+                        } else {
+                            NumberingCheckReport()
+                        }
+
+                        val outlineNotice = AiQuestionFinder.detectOutlineGapNotice(qOutline, qSpan.label)
+                        val refSuggestion = AiQuestionFinder.findOutsideReference(
+                            qDoc = activeQDoc,
+                            startLineId = qSpan.startLine.id,
+                            nextLineId = qSpan.nextLine?.id,
+                            cutFromPage = qFrom,
+                            cutToPage = qTo,
+                            extraPages = emptyList()
+                        )
+                        val needsCheck = memoNotFound || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null
+                        val checkMessage = when {
+                            memoNotFound -> "Memo not found"
+                            outlineNotice != null -> "Check cut"
+                            qSpan.isCutUncertain -> qSpan.uncertainReason ?: "Check cut"
+                            mSpan?.isCutUncertain == true -> mSpan.uncertainReason ?: "Check cut"
+                            else -> null
+                        }
+
+                        val finalConfidence = when {
+                            qSpan.label.contains(" of ") -> AiImportResultEntity.CONFIDENCE_MEDIUM
+                            (numberingReport.hasIssues || outlineNotice != null) &&
+                                item.confidence.equals(AiImportResultEntity.CONFIDENCE_HIGH, ignoreCase = true) ->
+                                AiImportResultEntity.CONFIDENCE_MEDIUM
+                            else -> item.confidence
+                        }
+
+                        val usedTesseractHere = foundQWithTesseract || foundMWithTesseract ||
+                            activeQDoc.pages.any { it.pageNumber in qFrom..qTo && it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT } ||
+                            (mFrom != null && mTo != null && activeMDoc?.pages?.any {
+                                it.pageNumber in mFrom..mTo && it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT
+                            } == true)
+
+                        list.add(
+                            AiImportResultEntity(
+                                jobId = job.id,
+                                paperItemId = paper.id,
+                                subjectId = job.subjectId,
+                                topicId = job.topicId,
+                                paperName = paper.displayName,
+                                questionLabel = qSpan.label,
+                                topicGuess = item.topicGuess.ifBlank { job.promptText },
+                                qFromPage = qFrom,
+                                qToPage = qTo,
+                                memoFromPage = mFrom,
+                                memoToPage = mTo,
+                                confidence = finalConfidence,
+                                reason = item.reason,
+                                needsCheck = needsCheck,
+                                checkMessage = checkMessage,
+                                status = AiImportResultEntity.STATUS_PENDING,
+                                trimTop = qTrimTop,
+                                trimBottom = qTrimBottom,
+                                memoTrimTop = mTrimTop,
+                                memoTrimBottom = mTrimBottom,
+                                qStartLine = qSpan.startLine.id,
+                                qStartYPercent = 0.0,
+                                qNextLine = qSpan.nextLine?.id,
+                                qEndYPercent = 100.0,
+                                qStartYFraction = qSpan.startYFraction,
+                                qEndYFraction = qSpan.endYFraction,
+                                memoStartLine = mSpan?.startLine?.id,
+                                memoStartYPercent = null,
+                                memoNextLine = mSpan?.nextLine?.id,
+                                memoEndYPercent = null,
+                                memoStartYFraction = mSpan?.startYFraction ?: 0f,
+                                memoEndYFraction = mSpan?.endYFraction ?: 1f,
+                                hasPageError = false,
+                                isCutUncertain = qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
+                                qCutPreviewPath = null,
+                                memoCutPreviewPath = null,
+                                qStartLineId = qSpan.startLine.id,
+                                qNextLineId = qSpan.nextLine?.id,
+                                memoStartLineId = mSpan?.startLine?.id,
+                                memoNextLineId = mSpan?.nextLine?.id,
+                                isWholePages = !cutAutomatically,
+                                numberingNotice = numberingReport.notice,
+                                outlineNotice = outlineNotice,
+                                referenceNotice = refSuggestion?.let {
+                                    "This question uses ${it.refName} on page ${it.pageNumber}. Add page ${it.pageNumber}?"
+                                },
+                                suggestedRefPage = refSuggestion?.pageNumber,
+                                ocrTag = if (usedTesseractHere) "Read by Tesseract" else null
+                            )
+                        )
+                    }
                 }
-
-                val pageErrorParts = listOfNotNull(
-                    if (!qCut.isValid) qCut.errorMessage else null,
-                    if (mCut != null && !mCut.isValid) mCut.errorMessage else null
-                )
-                val hasPageError = pageErrorParts.isNotEmpty()
-                val isCutUncertain = !hasPageError && (qCut.isCutUncertain || (mCut?.isCutUncertain == true) || qDoc.fallbackWholePagesOnly || (mDoc?.fallbackWholePagesOnly == true))
-                val needsCheck = hasPageError || isCutUncertain
-                val checkMessage = when {
-                    hasPageError -> "Check pages: ${pageErrorParts.joinToString(" ")}"
-                    isCutUncertain -> listOfNotNull(qCut.uncertainReason, mCut?.uncertainReason)
-                        .joinToString(" ")
-                        .ifBlank { "Check cut" }
-                    else -> null
-                }
-
-                val qFrom = if (qCut.isValid) qCut.startPage else -1
-                val qTo = if (qCut.isValid) qCut.endPage else -1
-                val mFrom = if (mSpan == null) null else if (mCut?.isValid == true) mCut.startPage else -1
-                val mTo = if (mSpan == null) null else if (mCut?.isValid == true) mCut.endPage else -1
-                val isWholePages = !cutAutomatically || qDoc.fallbackWholePagesOnly || (mDoc?.fallbackWholePagesOnly == true)
-
-                val (qTrimTop, qTrimBottom) = if (!hasPageError && cutAutomatically && qRenderer != null) {
-                    AiPdfCutLocator.computeCombinedStrandTrimFractions(
-                        renderer = qRenderer,
-                        startPage = qFrom,
-                        endPage = qTo,
-                        startYFraction = qCut.startYFraction,
-                        endYFraction = qCut.endYFraction
-                    )
-                } else {
-                    0f to 1f
-                }
-
-                val (mTrimTop, mTrimBottom) = if (!hasPageError && cutAutomatically && mRenderer != null && mCut != null && mFrom != null && mTo != null) {
-                    AiPdfCutLocator.computeCombinedStrandTrimFractions(
-                        renderer = mRenderer,
-                        startPage = mFrom,
-                        endPage = mTo,
-                        startYFraction = mCut.startYFraction,
-                        endYFraction = mCut.endYFraction
-                    )
-                } else {
-                    0f to 1f
-                }
-
-                // Pure on-device numbering check comparing question and memo lines
-                val numberingReport = AiNumberingChecker.checkResultNumbering(
-                    qDoc = qDoc,
-                    qStartLineId = qSpan.startLineId,
-                    qNextLineId = qSpan.nextLineId,
-                    mDoc = mDoc,
-                    mStartLineId = mSpan?.startLineId,
-                    mNextLineId = mSpan?.nextLineId
-                )
-
-                // Numbering notice downgrades confidence to "medium" so bulk accept skips it, but never blocks saving
-                val finalConfidence = if (numberingReport.hasIssues && item.confidence.equals(AiImportResultEntity.CONFIDENCE_HIGH, ignoreCase = true)) {
-                    AiImportResultEntity.CONFIDENCE_MEDIUM
-                } else {
-                    item.confidence
-                }
-
-                AiImportResultEntity(
-                    jobId = job.id,
-                    paperItemId = paper.id,
-                    subjectId = job.subjectId,
-                    topicId = job.topicId,
-                    paperName = paper.displayName,
-                    questionLabel = item.label,
-                    topicGuess = item.topicGuess.ifBlank { job.promptText },
-                    qFromPage = qFrom,
-                    qToPage = qTo,
-                    memoFromPage = mFrom,
-                    memoToPage = mTo,
-                    confidence = finalConfidence,
-                    reason = item.reason,
-                    needsCheck = needsCheck,
-                    checkMessage = checkMessage,
-                    status = AiImportResultEntity.STATUS_PENDING,
-                    trimTop = qTrimTop,
-                    trimBottom = qTrimBottom,
-                    memoTrimTop = mTrimTop,
-                    memoTrimBottom = mTrimBottom,
-                    qStartLine = qSpan.startLineId,
-                    qStartYPercent = 0.0,
-                    qNextLine = qSpan.nextLineId,
-                    qEndYPercent = 100.0,
-                    qStartYFraction = qCut.startYFraction,
-                    qEndYFraction = qCut.endYFraction,
-                    memoStartLine = mSpan?.startLineId,
-                    memoStartYPercent = null,
-                    memoNextLine = mSpan?.nextLineId,
-                    memoEndYPercent = null,
-                    memoStartYFraction = mCut?.startYFraction ?: 0f,
-                    memoEndYFraction = mCut?.endYFraction ?: 1f,
-                    hasPageError = hasPageError,
-                    isCutUncertain = isCutUncertain,
-                    qCutPreviewPath = null, // Results hold cut positions only during job; lazy thumbnail on first show
-                    memoCutPreviewPath = null,
-                    qStartLineId = qSpan.startLineId,
-                    qNextLineId = qSpan.nextLineId,
-                    memoStartLineId = mSpan?.startLineId,
-                    memoNextLineId = mSpan?.nextLineId,
-                    isWholePages = isWholePages,
-                    numberingNotice = numberingReport.notice
-                )
             }
+            list
         } finally {
             qRenderer?.close()
             mRenderer?.close()
         }
 
+        if (activeQDoc !== qDoc) {
+            aiImportDao.updatePaperOutlineSummary(
+                paper.id,
+                AiQuestionFinder.formatOutlineSummary(AiQuestionFinder.extractPaperOutline(activeQDoc))
+            )
+        }
+        if (entities.any { it.needsCheck && (it.hasPageError || it.outlineNotice != null || it.checkMessage?.contains("not found", ignoreCase = true) == true) }) {
+            AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+        }
+
         aiImportDao.insertResults(entities)
+        recordPaperReadStats(paper.id, activeQDoc, activeMDoc, anyResultFoundByTesseract)
         val anyNeedsCheck = entities.any { it.needsCheck }
+        val finalNote = listOfNotNull(
+            locate.notes.takeIf { it.isNotBlank() },
+            paper.notes?.takeIf { it.isNotBlank() }
+        ).joinToString(" • ").takeIf { it.isNotBlank() }
         aiImportDao.updatePaperStatusWithFound(
             paperId = paper.id,
             status = if (anyNeedsCheck) AiImportPaperEntity.STATUS_NEEDS_CHECK else AiImportPaperEntity.STATUS_DONE,
             errorMessage = null,
-            notes = locate.notes.takeIf { it.isNotBlank() },
+            notes = finalNote,
             foundCount = entities.size
         )
     }
 
-    private fun openRendererOrNull(paths: List<String>, isPdf: Boolean): DocumentRenderer? {
+    private fun openRendererOrNull(paths: List<String>, isPdf: Boolean, titleOverride: String? = null): DocumentRenderer? {
         if (paths.isEmpty()) return null
         val renderer = DocumentRenderer(context)
-        val load = renderer.openFromCachedPaths(paths, isPdfHint = isPdf)
+        val load = renderer.openFromCachedPaths(paths, isPdfHint = isPdf, titleOverride = titleOverride)
         return if (load is DocumentLoadResult.Success) {
             renderer
         } else {
@@ -1187,6 +2170,7 @@ class AiImportRepository(
             )
 
             val previewDir = AiImportStorageManager.getJobDir(context, result.jobId)
+            val extraPages = result.getExtraQuestionPages()
             val qPreviewPath = if (!validation.needsCheck) {
                 stitchFromCutOrTrim(
                     paths = paper.getQuestionPaths(),
@@ -1200,7 +2184,9 @@ class AiImportRepository(
                     targetDir = previewDir,
                     prefix = "inbox_q",
                     quality = CompressionQuality.BALANCED.webpQuality,
-                    deduplicateExisting = false
+                    deduplicateExisting = false,
+                    titleOverride = paper.displayName,
+                    extraPages = extraPages
                 ).result?.filePath
             } else null
 
@@ -1217,7 +2203,8 @@ class AiImportRepository(
                     targetDir = previewDir,
                     prefix = "inbox_m",
                     quality = CompressionQuality.BALANCED.webpQuality,
-                    deduplicateExisting = false
+                    deduplicateExisting = false,
+                    titleOverride = paper.memoDisplayName
                 ).result?.filePath
             } else null
 
@@ -1265,6 +2252,7 @@ class AiImportRepository(
 
         var qPreviewPath = result.qCutPreviewPath
         var mPreviewPath = result.memoCutPreviewPath
+        val extraPages = result.getExtraQuestionPages()
         if (paper != null && !result.hasPageError) {
             val previewDir = AiImportStorageManager.getJobDir(context, result.jobId)
             qPreviewPath = stitchFromCutOrTrim(
@@ -1279,7 +2267,8 @@ class AiImportRepository(
                 targetDir = previewDir,
                 prefix = "inbox_q",
                 quality = CompressionQuality.BALANCED.webpQuality,
-                deduplicateExisting = false
+                deduplicateExisting = false,
+                extraPages = extraPages
             ).result?.filePath ?: qPreviewPath
 
             val hasMemo = paper.memoPageCount > 0 && paper.getMemoPaths().isNotEmpty()
@@ -1310,6 +2299,56 @@ class AiImportRepository(
             qCutPreviewPath = qPreviewPath,
             memoCutPreviewPath = mPreviewPath
         )
+    }
+
+    suspend fun addReferencePageToResult(
+        resultId: Long,
+        pageNumber: Int
+    ): Result<AiImportResultEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val result = aiImportDao.getResultByIdSync(resultId)
+                ?: throw IllegalStateException("Result not found.")
+            val paper = aiImportDao.getPaperByIdSync(result.paperItemId)
+                ?: throw IllegalStateException("Source paper not found.")
+            if (pageNumber < 1 || (paper.questionPageCount > 0 && pageNumber > paper.questionPageCount)) {
+                throw IllegalArgumentException("Page $pageNumber is outside paper bounds.")
+            }
+
+            val updatedExtra = (result.getExtraQuestionPages() + pageNumber).distinct().sorted()
+            val qFiles = paper.getQuestionPaths().map { File(it) }
+            val qDoc = runCatching {
+                AiPdfCutLocator.readOrLoadCachedDocument(
+                    context = context,
+                    dao = aiImportDao,
+                    files = qFiles,
+                    isPdf = paper.questionIsPdf
+                )
+            }.getOrNull()
+            val nextRef = qDoc?.let {
+                AiQuestionFinder.findOutsideReference(
+                    qDoc = it,
+                    startLineId = result.qStartLineId,
+                    nextLineId = result.qNextLineId,
+                    cutFromPage = result.qFromPage,
+                    cutToPage = result.qToPage,
+                    extraPages = updatedExtra
+                )
+            }
+            val nextRefNotice = nextRef?.let {
+                "This question uses ${it.refName} on page ${it.pageNumber}. Add page ${it.pageNumber}?"
+            }
+            val csv = updatedExtra.joinToString(",").takeIf { it.isNotBlank() }
+            val updatedEntity = result.copy(
+                extraQuestionPagesCsv = csv,
+                referenceNotice = nextRefNotice,
+                suggestedRefPage = nextRef?.pageNumber,
+                trimTop = 0f,
+                trimBottom = 1f,
+                qCutPreviewPath = null
+            )
+            aiImportDao.updateResult(updatedEntity)
+            updatedEntity
+        }
     }
 
     suspend fun renderResultStrandPreview(
@@ -1343,6 +2382,7 @@ class AiImportRepository(
             val bottomTrim = if (useCutBounds) {
                 if (forMemo) result.memoTrimBottom else result.trimBottom
             } else 1f
+            val extraPages = if (!forMemo) result.getExtraQuestionPages() else emptyList()
 
             val previewDir = File(context.cacheDir, "ai_trim_preview").apply { mkdirs() }
             val outcome = stitchFromCutOrTrim(
@@ -1357,7 +2397,8 @@ class AiImportRepository(
                 targetDir = previewDir,
                 prefix = if (forMemo) "preview_m" else "preview_q",
                 quality = CompressionQuality.BALANCED.webpQuality,
-                deduplicateExisting = false
+                deduplicateExisting = false,
+                extraPages = extraPages
             )
             outcome.result?.filePath
                 ?: throw IllegalStateException(outcome.errorReason ?: "Could not render preview.")
@@ -1387,6 +2428,7 @@ class AiImportRepository(
         val endY = if (forMemo) result.memoEndYFraction else result.qEndYFraction
         val topTrim = if (forMemo) result.memoTrimTop else result.trimTop
         val bottomTrim = if (forMemo) result.memoTrimBottom else result.trimBottom
+        val extraPages = if (!forMemo) result.getExtraQuestionPages() else emptyList()
 
         val outcome = stitchLowResPreview(
             paths = targetPaths,
@@ -1399,7 +2441,8 @@ class AiImportRepository(
             trimBottom = bottomTrim,
             targetDir = previewDir,
             prefix = if (forMemo) "thumb_m_${result.id}" else "thumb_q_${result.id}",
-            isWholePages = result.isWholePages
+            isWholePages = result.isWholePages,
+            extraPages = extraPages
         )
         val savedPath = outcome.result?.filePath
         if (!savedPath.isNullOrBlank()) {
@@ -1423,7 +2466,8 @@ class AiImportRepository(
         trimBottom: Float,
         targetDir: File,
         prefix: String,
-        isWholePages: Boolean
+        isWholePages: Boolean,
+        extraPages: List<Int> = emptyList()
     ): com.example.data.util.StitchOutcome {
         val renderer = DocumentRenderer(context)
         return try {
@@ -1437,12 +2481,14 @@ class AiImportRepository(
                 return com.example.data.util.StitchOutcome(errorReason = "Selected pages are outside document bounds.")
             }
             val hasPageLevelCut = !isWholePages && (startYFraction > 0.001f || endYFraction < 0.999f)
-            val fragments = if (hasPageLevelCut) {
-                AiPdfCutLocator.buildPageFragmentsForCut(
+            val fragments = if (hasPageLevelCut || extraPages.isNotEmpty()) {
+                AiPdfCutLocator.buildPageFragmentsForCutAndExtraPages(
                     startPage = fromPage,
                     endPage = toPage,
-                    startYFraction = startYFraction,
-                    endYFraction = endYFraction
+                    startYFraction = if (hasPageLevelCut) startYFraction else 0f,
+                    endYFraction = if (hasPageLevelCut) endYFraction else 1f,
+                    extraPages = extraPages,
+                    maxPageCount = renderer.pageCount
                 )
             } else {
                 validIndices.map { CropFragment(pageIndex = it) }
@@ -1460,7 +2506,7 @@ class AiImportRepository(
                 quality = 65,
                 deduplicateExisting = false,
                 maxWidthPx = 420,
-                autoTrimMargins = !(hasPageLevelCut || isWholePages)
+                autoTrimMargins = !(hasPageLevelCut || isWholePages || extraPages.isNotEmpty())
             )
         } finally {
             renderer.close()
@@ -1472,120 +2518,130 @@ class AiImportRepository(
         allowDuplicate: Boolean = false,
         onProgress: ((AiAcceptProgress) -> Unit)? = null
     ): AcceptAiResultOutcome = withContext(Dispatchers.IO) {
-        onProgress?.invoke(
-            AiAcceptProgress(
-                isRunning = true,
-                processed = 0,
-                total = 1,
-                currentLabel = "Creating question strand..."
+        acceptMutex.withLock {
+            onProgress?.invoke(
+                AiAcceptProgress(
+                    isRunning = true,
+                    processed = 0,
+                    total = 1,
+                    currentLabel = "Creating question strand..."
+                )
             )
-        )
-        val result = aiImportDao.getResultByIdSync(resultId)
-            ?: run {
-                onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
-                return@withContext AcceptAiResultOutcome.Failed("Result no longer exists.")
+            val result = aiImportDao.getResultByIdSync(resultId)
+                ?: run {
+                    onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
+                    return@withContext AcceptAiResultOutcome.Failed("Result no longer exists.")
+                }
+
+            val paper = aiImportDao.getPaperByIdSync(result.paperItemId)
+                ?: run {
+                    onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
+                    return@withContext AcceptAiResultOutcome.Failed("Source paper files could not be found.")
+                }
+
+            val hasMemo = paper.memoPageCount > 0 && paper.getMemoPaths().isNotEmpty()
+            val hasInvalidQuestionBounds = paper.questionPageCount <= 0 ||
+                result.qFromPage < 1 ||
+                result.qToPage > paper.questionPageCount ||
+                result.qFromPage > result.qToPage
+            val hasInvalidMemoBounds = if (result.memoFromPage != null || result.memoToPage != null) {
+                !hasMemo ||
+                    paper.memoPageCount <= 0 ||
+                    result.memoFromPage == null ||
+                    result.memoToPage == null ||
+                    result.memoFromPage < 1 ||
+                    result.memoToPage > paper.memoPageCount ||
+                    result.memoFromPage > result.memoToPage
+            } else {
+                false
             }
-
-        val paper = aiImportDao.getPaperByIdSync(result.paperItemId)
-            ?: run {
+            if (result.hasPageError || hasInvalidQuestionBounds || hasInvalidMemoBounds) {
                 onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
-                return@withContext AcceptAiResultOutcome.Failed("Source paper files could not be found.")
-            }
-
-        val hasMemo = paper.memoPageCount > 0 && paper.getMemoPaths().isNotEmpty()
-        val recheck = AiImportValidator.validateRanges(
-            qFromPage = result.qFromPage,
-            qToPage = result.qToPage,
-            questionPageCount = paper.questionPageCount,
-            memoFromPage = result.memoFromPage,
-            memoToPage = result.memoToPage,
-            hasMemo = hasMemo,
-            memoPageCount = paper.memoPageCount
-        )
-        if (result.hasPageError || recheck.needsCheck) {
-            onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
-            return@withContext AcceptAiResultOutcome.NeedsCheckBlocked(
-                recheck.checkMessage ?: result.checkMessage ?: "Check pages before accepting this question."
-            )
-        }
-
-        val vaultDir = StorageManager.getVaultDir(context)
-        val quality = StorageSettings.getQuality(context)
-
-        val qOutcome = stitchFromCutOrTrim(
-            paths = paper.getQuestionPaths(),
-            isPdf = paper.questionIsPdf,
-            fromPage = result.qFromPage,
-            toPage = result.qToPage,
-            startYFraction = result.qStartYFraction,
-            endYFraction = result.qEndYFraction,
-            trimTop = result.trimTop,
-            trimBottom = result.trimBottom,
-            targetDir = vaultDir,
-            prefix = "q",
-            quality = quality.webpQuality,
-            deduplicateExisting = true
-        )
-        val qSaved = qOutcome.result
-            ?: run {
-                onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
-                return@withContext AcceptAiResultOutcome.Failed(
-                    qOutcome.errorReason ?: "Could not cut question pages."
+                return@withContext AcceptAiResultOutcome.NeedsCheckBlocked(
+                    result.checkMessage ?: "Check pages before accepting this question."
                 )
             }
 
-        if (!allowDuplicate) {
-            val duplicate = vaultRepository.findDuplicateQuestionInTopic(
-                topicId = result.topicId,
-                candidateHash = qSaved.sha256Hash
-            )
-            if (duplicate != null) {
-                onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
-                return@withContext AcceptAiResultOutcome.DuplicateDetected(duplicate)
-            }
-        }
+            val vaultDir = StorageManager.getVaultDir(context)
+            val quality = StorageSettings.getQuality(context)
+            val extraPages = result.getExtraQuestionPages()
 
-        var memoPath: String? = null
-        if (hasMemo && result.memoFromPage != null && result.memoToPage != null) {
-            val mOutcome = stitchFromCutOrTrim(
-                paths = paper.getMemoPaths(),
-                isPdf = paper.memoIsPdf,
-                fromPage = result.memoFromPage,
-                toPage = result.memoToPage,
-                startYFraction = result.memoStartYFraction,
-                endYFraction = result.memoEndYFraction,
-                trimTop = result.memoTrimTop,
-                trimBottom = result.memoTrimBottom,
+            val qOutcome = stitchFromCutOrTrim(
+                paths = paper.getQuestionPaths(),
+                isPdf = paper.questionIsPdf,
+                fromPage = result.qFromPage,
+                toPage = result.qToPage,
+                startYFraction = result.qStartYFraction,
+                endYFraction = result.qEndYFraction,
+                trimTop = result.trimTop,
+                trimBottom = result.trimBottom,
                 targetDir = vaultDir,
-                prefix = "a",
+                prefix = "q",
                 quality = quality.webpQuality,
-                deduplicateExisting = true
+                deduplicateExisting = true,
+                extraPages = extraPages
             )
-            memoPath = mOutcome.result?.filePath
-        }
+            val qSaved = qOutcome.result
+                ?: run {
+                    onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
+                    return@withContext AcceptAiResultOutcome.Failed(
+                        qOutcome.errorReason ?: "Could not cut question pages."
+                    )
+                }
 
-        val savedId = runCatching {
-            vaultRepository.insertQuestion(
-                topicId = result.topicId,
-                questionImagePath = qSaved.filePath,
-                answerImagePath = memoPath,
-                label = null,
-                isFavourite = false,
-                subjectId = result.subjectId,
-                marks = null,
-                paperYear = null,
-                paperType = null
-            )
-        }.getOrElse { err ->
-            onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
-            return@withContext AcceptAiResultOutcome.Failed(
-                err.localizedMessage ?: "Could not save question to topic."
-            )
-        }
+            if (!allowDuplicate) {
+                val duplicate = vaultRepository.findDuplicateQuestionInTopic(
+                    topicId = result.topicId,
+                    candidateHash = qSaved.sha256Hash
+                )
+                if (duplicate != null) {
+                    onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
+                    return@withContext AcceptAiResultOutcome.DuplicateDetected(duplicate)
+                }
+            }
 
-        aiImportDao.markResultAccepted(result.id, savedId)
-        onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 1, total = 1, currentLabel = "Saved"))
-        AcceptAiResultOutcome.Saved(savedId)
+            var memoPath: String? = null
+            if (hasMemo && result.memoFromPage != null && result.memoToPage != null) {
+                val mOutcome = stitchFromCutOrTrim(
+                    paths = paper.getMemoPaths(),
+                    isPdf = paper.memoIsPdf,
+                    fromPage = result.memoFromPage,
+                    toPage = result.memoToPage,
+                    startYFraction = result.memoStartYFraction,
+                    endYFraction = result.memoEndYFraction,
+                    trimTop = result.memoTrimTop,
+                    trimBottom = result.memoTrimBottom,
+                    targetDir = vaultDir,
+                    prefix = "a",
+                    quality = quality.webpQuality,
+                    deduplicateExisting = true
+                )
+                memoPath = mOutcome.result?.filePath
+            }
+
+            val savedId = runCatching {
+                vaultRepository.insertQuestion(
+                    topicId = result.topicId,
+                    questionImagePath = qSaved.filePath,
+                    answerImagePath = memoPath,
+                    label = null,
+                    isFavourite = false,
+                    subjectId = result.subjectId,
+                    marks = null,
+                    paperYear = null,
+                    paperType = null
+                )
+            }.getOrElse { err ->
+                onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 0, total = 1))
+                return@withContext AcceptAiResultOutcome.Failed(
+                    err.localizedMessage ?: "Could not save question to topic."
+                )
+            }
+
+            aiImportDao.markResultAccepted(result.id, savedId)
+            onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = 1, total = 1, currentLabel = "Saved"))
+            AcceptAiResultOutcome.Saved(savedId)
+        }
     }
 
     suspend fun acceptAllHighConfidence(
@@ -1678,11 +2734,13 @@ class AiImportRepository(
         targetDir: File,
         prefix: String,
         quality: Int,
-        deduplicateExisting: Boolean
+        deduplicateExisting: Boolean,
+        titleOverride: String? = null,
+        extraPages: List<Int> = emptyList()
     ): com.example.data.util.StitchOutcome {
         val renderer = DocumentRenderer(context)
         return try {
-            val load = renderer.openFromCachedPaths(paths, isPdfHint = isPdf)
+            val load = renderer.openFromCachedPaths(paths, isPdfHint = isPdf, titleOverride = titleOverride)
             if (load !is DocumentLoadResult.Success) {
                 val msg = (load as? DocumentLoadResult.Error)?.message ?: "Could not open stored paper file."
                 return com.example.data.util.StitchOutcome(errorReason = msg)
@@ -1692,12 +2750,14 @@ class AiImportRepository(
                 return com.example.data.util.StitchOutcome(errorReason = "Selected pages are outside document bounds.")
             }
             val hasPageLevelCut = startYFraction > 0.001f || endYFraction < 0.999f
-            if (hasPageLevelCut) {
-                val fragments = AiPdfCutLocator.buildPageFragmentsForCut(
+            if (hasPageLevelCut || extraPages.isNotEmpty()) {
+                val fragments = AiPdfCutLocator.buildPageFragmentsForCutAndExtraPages(
                     startPage = fromPage,
                     endPage = toPage,
-                    startYFraction = startYFraction,
-                    endYFraction = endYFraction
+                    startYFraction = if (hasPageLevelCut) startYFraction else 0f,
+                    endYFraction = if (hasPageLevelCut) endYFraction else 1f,
+                    extraPages = extraPages,
+                    maxPageCount = renderer.pageCount
                 )
                 val tTop = trimTop.coerceIn(0f, 0.99f)
                 val tBottom = trimBottom.coerceIn((tTop + 0.01f).coerceAtMost(1f), 1f)
@@ -1729,6 +2789,40 @@ class AiImportRepository(
         } finally {
             renderer.close()
         }
+    }
+
+    private fun encodeLabelsJson(items: List<GeminiLocateItem>): String {
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(
+                JSONObject().apply {
+                    put("label", item.label)
+                    put("topicGuess", item.topicGuess)
+                    put("confidence", item.confidence)
+                    put("reason", item.reason)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeCachedLabelsJson(json: String): List<GeminiLocateItem> {
+        return runCatching {
+            val arr = JSONArray(json)
+            val list = mutableListOf<GeminiLocateItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    GeminiLocateItem(
+                        label = obj.optString("label", "Question"),
+                        topicGuess = obj.optString("topicGuess", ""),
+                        confidence = obj.optString("confidence", "medium"),
+                        reason = obj.optString("reason", "")
+                    )
+                )
+            }
+            list
+        }.getOrDefault(emptyList())
     }
 }
 

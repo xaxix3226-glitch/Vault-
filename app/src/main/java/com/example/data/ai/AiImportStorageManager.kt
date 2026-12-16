@@ -8,6 +8,9 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import com.example.data.local.dao.AiImportDao
 import com.example.data.util.StorageManager
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -19,7 +22,13 @@ data class StagedAiDocument(
     val filePaths: List<String>,
     val isPdf: Boolean,
     val pageCount: Int,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val sha256Hash: String = ""
+)
+
+data class StagedPdfBatchResult(
+    val docs: List<StagedAiDocument>,
+    val notices: List<String> = emptyList()
 )
 
 /**
@@ -70,44 +79,108 @@ object AiImportStorageManager {
         }
     }
 
-    fun stagePickedPdfUris(
+    fun stagePickedPdfBatch(
         context: Context,
         draftId: String,
-        uris: List<Uri>
-    ): Result<List<StagedAiDocument>> {
-        if (uris.isEmpty()) return Result.success(emptyList())
+        uris: List<Uri>,
+        existingHashes: Set<String> = emptySet()
+    ): Result<StagedPdfBatchResult> {
+        if (uris.isEmpty()) return Result.success(StagedPdfBatchResult(emptyList(), emptyList()))
         val estimatedBytes = StorageManager.estimateUriSizeBytes(context, uris)
         val spaceCheck = StorageManager.checkFreeSpace(context, estimatedBytes, multiplier = 2L)
         if (!spaceCheck.hasEnoughSpace) {
             return Result.failure(IllegalStateException(spaceCheck.buildMessage()))
         }
 
+        runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
+
         val draftDir = getDraftDir(context, draftId)
         val staged = mutableListOf<StagedAiDocument>()
-        return try {
-            for (uri in uris) {
-                val rawName = resolveDisplayName(context, uri, fallback = "paper.pdf")
-                val copied = copyUriToPrivateFile(context, uri, draftDir, forcePdf = true, suggestedName = rawName)
-                val pages = inspectPdfPageCount(copied)
-                if (pages <= 0) {
-                    runCatching { copied.delete() }
-                    throw IllegalStateException("Could not open PDF \"$rawName\" (empty or password-protected).")
-                }
-                staged.add(
-                    StagedAiDocument(
-                        displayName = rawName.removeSuffix(".pdf").ifBlank { "Paper" },
-                        filePaths = listOf(copied.absolutePath),
-                        isPdf = true,
-                        pageCount = pages,
-                        totalBytes = copied.length()
-                    )
-                )
+        val notices = mutableListOf<String>()
+        val seenHashes = existingHashes.toMutableSet()
+
+        for (uri in uris) {
+            val rawName = resolveDisplayName(context, uri, fallback = "paper.pdf")
+            val displayStem = rawName.replace(Regex("(?i)\\.pdf$"), "").ifBlank { "Paper" }
+            val copied = try {
+                copyUriToPrivateFile(context, uri, draftDir, forcePdf = true, suggestedName = rawName)
+            } catch (_: Throwable) {
+                notices.add("$displayStem: This PDF can't be opened")
+                continue
             }
-            Result.success(staged)
-        } catch (t: Throwable) {
-            staged.flatMap { it.filePaths }.forEach { runCatching { File(it).delete() } }
-            Result.failure(t)
+
+            val hash = AiPdfCutLocator.computeDocumentHash(listOf(copied), isPdf = true)
+            if (hash.isNotBlank() && !seenHashes.add(hash)) {
+                runCatching { copied.delete() }
+                notices.add("$displayStem added once (duplicate file skipped)")
+                continue
+            }
+
+            val validationOutcome = validatePdfFile(copied)
+            when (validationOutcome) {
+                is PdfValidationOutcome.Valid -> {
+                    staged.add(
+                        StagedAiDocument(
+                            displayName = displayStem,
+                            filePaths = listOf(copied.absolutePath),
+                            isPdf = true,
+                            pageCount = validationOutcome.pageCount,
+                            totalBytes = copied.length(),
+                            sha256Hash = hash
+                        )
+                    )
+                }
+                PdfValidationOutcome.Locked -> {
+                    runCatching { copied.delete() }
+                    notices.add("$displayStem: This PDF is locked")
+                }
+                PdfValidationOutcome.Damaged -> {
+                    runCatching { copied.delete() }
+                    notices.add("$displayStem: This PDF can't be opened")
+                }
+            }
         }
+        return Result.success(StagedPdfBatchResult(docs = staged, notices = notices))
+    }
+
+    private sealed interface PdfValidationOutcome {
+        data class Valid(val pageCount: Int) : PdfValidationOutcome
+        data object Locked : PdfValidationOutcome
+        data object Damaged : PdfValidationOutcome
+    }
+
+    private fun validatePdfFile(pdfFile: File): PdfValidationOutcome {
+        if (!pdfFile.exists() || pdfFile.length() <= 0L) return PdfValidationOutcome.Damaged
+        return try {
+            PDDocument.load(pdfFile).use { doc ->
+                if (doc.isEncrypted) {
+                    // Check if encrypted with non-empty user password; PDDocument.load already throws
+                    // InvalidPasswordException if user password required, so encrypted with empty
+                    // password still allows reading unless pages <= 0.
+                }
+                val pages = doc.numberOfPages
+                if (pages > 0) PdfValidationOutcome.Valid(pages) else PdfValidationOutcome.Damaged
+            }
+        } catch (_: InvalidPasswordException) {
+            PdfValidationOutcome.Locked
+        } catch (_: Throwable) {
+            val fallbackPages = inspectPdfPageCount(pdfFile)
+            if (fallbackPages > 0) PdfValidationOutcome.Valid(fallbackPages) else PdfValidationOutcome.Damaged
+        }
+    }
+
+    fun stagePickedPdfUris(
+        context: Context,
+        draftId: String,
+        uris: List<Uri>
+    ): Result<List<StagedAiDocument>> {
+        val batch = stagePickedPdfBatch(context, draftId, uris).getOrElse {
+            return Result.failure(it)
+        }
+        if (batch.docs.isEmpty() && batch.notices.isNotEmpty()) {
+            return Result.failure(IllegalStateException(batch.notices.joinToString("\n")))
+        }
+        return Result.success(batch.docs)
     }
 
     fun stagePickedImageUris(
@@ -184,13 +257,21 @@ object AiImportStorageManager {
             } else if (src.parentFile?.absolutePath == jobDir.absolutePath) {
                 src.absolutePath
             } else {
+                val rootPath = getRootDir(context).canonicalPath
+                val srcCanonical = runCatching { src.canonicalPath }.getOrDefault(src.absolutePath)
+                val isManagedStagedFile = srcCanonical.startsWith(rootPath + File.separator)
                 val dest = File(jobDir, "${UUID.randomUUID().toString().take(8)}_${src.name}")
-                val moved = src.renameTo(dest)
-                if (moved && dest.exists() && dest.length() > 0L) {
-                    dest.absolutePath
+                if (isManagedStagedFile) {
+                    val moved = src.renameTo(dest)
+                    if (moved && dest.exists() && dest.length() > 0L) {
+                        dest.absolutePath
+                    } else {
+                        src.copyTo(dest, overwrite = true)
+                        runCatching { src.delete() }
+                        dest.absolutePath
+                    }
                 } else {
                     src.copyTo(dest, overwrite = true)
-                    runCatching { src.delete() }
                     dest.absolutePath
                 }
             }

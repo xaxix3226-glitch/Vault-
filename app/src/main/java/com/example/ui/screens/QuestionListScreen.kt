@@ -111,23 +111,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
 
-private const val PRACTICE_DONE_PREFS = "studyvault_practice_done_prefs"
-private const val KEY_DONE_IDS = "done_question_ids"
-
-private fun loadDoneQuestionIds(context: Context): Set<Long> {
-    val raw = context.getSharedPreferences(PRACTICE_DONE_PREFS, Context.MODE_PRIVATE)
-        .getStringSet(KEY_DONE_IDS, emptySet())
-        ?: emptySet()
-    return raw.mapNotNull { it.toLongOrNull() }.toSet()
-}
-
-private fun saveDoneQuestionIds(context: Context, ids: Set<Long>) {
-    context.getSharedPreferences(PRACTICE_DONE_PREFS, Context.MODE_PRIVATE)
-        .edit()
-        .putStringSet(KEY_DONE_IDS, ids.map { it.toString() }.toSet())
-        .apply()
-}
-
 private val longSetSaver = listSaver<Set<Long>, Long>(
     save = { it.toList() },
     restore = { it.toSet() }
@@ -150,7 +133,7 @@ fun QuestionListScreen(
     onEditTextQuestion: (questionId: Long) -> Unit = {},
     onToggleFavourite: (QuestionEntity) -> Unit,
     onToggleRevisit: (QuestionEntity) -> Unit = {},
-    onMarkAnswerRevealed: (QuestionEntity) -> Unit = {},
+    onToggleDone: (QuestionEntity) -> Unit = {},
     onUpdateLabel: (id: Long, label: String?) -> Unit,
     onUpdateMarks: (id: Long, marks: Int?) -> Unit = { _, _ -> },
     onUpdateLabelAndMarks: (id: Long, label: String?, marks: Int?) -> Unit = { id, label, marks ->
@@ -188,7 +171,6 @@ fun QuestionListScreen(
     var deletingQuestion by remember { mutableStateOf<QuestionEntity?>(null) }
     var expandedAnswerIds by rememberSaveable(stateSaver = longSetSaver) { mutableStateOf(emptySet()) }
     var selectedQuestionIds by rememberSaveable(stateSaver = longSetSaver) { mutableStateOf(emptySet()) }
-    var doneQuestionIds by remember { mutableStateOf(loadDoneQuestionIds(context)) }
     var showBulkMoveDialog by remember { mutableStateOf(false) }
     var showBulkDeleteConfirmDialog by remember { mutableStateOf(false) }
     var pendingExportQuestions by remember { mutableStateOf<List<QuestionEntity>>(emptyList()) }
@@ -252,16 +234,6 @@ fun QuestionListScreen(
 
     val selectedQuestions = remember(questions, selectedQuestionIds) {
         questions.filter { it.id in selectedQuestionIds }
-    }
-
-    fun toggleDone(questionId: Long) {
-        val next = if (questionId in doneQuestionIds) {
-            doneQuestionIds - questionId
-        } else {
-            doneQuestionIds + questionId
-        }
-        doneQuestionIds = next
-        saveDoneQuestionIds(context, next)
     }
 
     Scaffold(
@@ -474,7 +446,7 @@ fun QuestionListScreen(
                     ) { index, question ->
                         val isAnswerExpanded = question.id in expandedAnswerIds
                         val isSelected = question.id in selectedQuestionIds
-                        val isDone = question.id in doneQuestionIds
+                        val isDone = question.isDone
                         val toggleSelect = {
                             selectedQuestionIds = if (isSelected) {
                                 selectedQuestionIds - question.id
@@ -491,11 +463,8 @@ fun QuestionListScreen(
                             isAnswerExpanded = isAnswerExpanded,
                             showBottomDivider = false,
                             onToggleSelect = toggleSelect,
-                            onToggleDone = { toggleDone(question.id) },
+                            onToggleDone = { onToggleDone(question) },
                             onToggleExpandAnswer = {
-                                if (!isAnswerExpanded) {
-                                    onMarkAnswerRevealed(question)
-                                }
                                 expandedAnswerIds = if (isAnswerExpanded) {
                                     expandedAnswerIds - question.id
                                 } else {

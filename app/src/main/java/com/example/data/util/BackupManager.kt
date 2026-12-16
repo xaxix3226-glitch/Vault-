@@ -212,11 +212,17 @@ object BackupManager {
         var documentCount = 0
         var paperCount = 0
 
+        val tempSnapshotDb = File(context.cacheDir, "backup_snapshot_${System.currentTimeMillis()}.db")
+        var snapshotReady = false
+        var snapshotHasWal = false
         try {
             val db = AppDatabase.getInstance(context)
             val writable = db.openHelper.writableDatabase
-            writable.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->
-                cursor.moveToFirst()
+            try {
+                writable.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->
+                    cursor.moveToFirst()
+                }
+            } catch (_: Throwable) {
             }
             subjectCount = queryActiveCount(writable, "subjects")
             topicCount = queryActiveCount(writable, "topics")
@@ -224,52 +230,59 @@ object BackupManager {
             noteCount = queryActiveCount(writable, "notes")
             documentCount = queryActiveCount(writable, "note_documents")
             paperCount = queryActiveCount(writable, "papers")
+
+            snapshotReady = try {
+                if (tempSnapshotDb.exists()) tempSnapshotDb.delete()
+                writable.execSQL("VACUUM INTO ?", arrayOf<Any>(tempSnapshotDb.absolutePath))
+                tempSnapshotDb.exists() && tempSnapshotDb.length() > 0L
+            } catch (_: Throwable) {
+                false
+            }
         } catch (e: Exception) {
             e.printStackTrace()
         }
 
         var entryCount = 0
-        ZipOutputStream(outputStream).use { zipOut ->
-            // 0. Pack manifest JSON
-            val manifestJson = JSONObject().apply {
-                put("formatVersion", CURRENT_FORMAT_VERSION)
-                put("appVersionCode", BuildConfig.VERSION_CODE)
-                put("dbVersion", AppDatabase.DATABASE_VERSION)
-                put("createdAt", System.currentTimeMillis())
-                put("subjectCount", subjectCount)
-                put("topicCount", topicCount)
-                put("questionCount", questionCount)
-                put("noteCount", noteCount)
-                put("documentCount", documentCount)
-                put("paperCount", paperCount)
-            }.toString(2).toByteArray(Charsets.UTF_8)
+        try {
+            ZipOutputStream(outputStream).use { zipOut ->
+                // 0. Pack manifest JSON
+                val manifestJson = JSONObject().apply {
+                    put("formatVersion", CURRENT_FORMAT_VERSION)
+                    put("appVersionCode", BuildConfig.VERSION_CODE)
+                    put("dbVersion", AppDatabase.DATABASE_VERSION)
+                    put("createdAt", System.currentTimeMillis())
+                    put("subjectCount", subjectCount)
+                    put("topicCount", topicCount)
+                    put("questionCount", questionCount)
+                    put("noteCount", noteCount)
+                    put("documentCount", documentCount)
+                    put("paperCount", paperCount)
+                }.toString(2).toByteArray(Charsets.UTF_8)
 
-            val manifestEntry = ZipEntry(MANIFEST_ENTRY_PATH).apply {
-                method = ZipEntry.DEFLATED
-            }
-            zipOut.putNextEntry(manifestEntry)
-            zipOut.write(manifestJson)
-            zipOut.closeEntry()
-            entryCount++
-
-            // 1. Pack database file (DEFLATED)
-            val dbFile = context.getDatabasePath("study_vault.db")
-            if (dbFile.exists()) {
-                addFileToZip(zipOut, dbFile, DATABASE_ENTRY_PATH)
+                val manifestEntry = ZipEntry(MANIFEST_ENTRY_PATH).apply {
+                    method = ZipEntry.DEFLATED
+                }
+                zipOut.putNextEntry(manifestEntry)
+                zipOut.write(manifestJson)
+                zipOut.closeEntry()
                 entryCount++
-            }
 
-            val walFile = File(dbFile.parentFile, "study_vault.db-wal")
-            if (walFile.exists()) {
-                addFileToZip(zipOut, walFile, "database/study_vault.db-wal")
-                entryCount++
-            }
+                // 1. Pack database file (DEFLATED)
+                val dbFile = context.getDatabasePath("study_vault.db")
+                val dbSourceFile = if (snapshotReady) tempSnapshotDb else dbFile
+                if (dbSourceFile.exists()) {
+                    addFileToZip(zipOut, dbSourceFile, DATABASE_ENTRY_PATH)
+                    entryCount++
+                }
 
-            val shmFile = File(dbFile.parentFile, "study_vault.db-shm")
-            if (shmFile.exists()) {
-                addFileToZip(zipOut, shmFile, "database/study_vault.db-shm")
-                entryCount++
-            }
+                if (!snapshotReady) {
+                    val walFile = File(dbFile.parentFile, "study_vault.db-wal")
+                    if (walFile.exists() && walFile.length() > 0L) {
+                        addFileToZip(zipOut, walFile, "database/study_vault.db-wal")
+                        entryCount++
+                        snapshotHasWal = true
+                    }
+                }
 
             // 2. Pack cropped images & embedded media directories
             val imagesDir = File(context.filesDir, "question_vault")
@@ -323,15 +336,18 @@ object BackupManager {
                     }
                 }
             }
-            val paperCoversDir = File(context.filesDir, "paper_covers")
-            if (paperCoversDir.exists() && paperCoversDir.isDirectory) {
-                paperCoversDir.listFiles()?.forEach { coverFile ->
-                    if (coverFile.isFile) {
-                        addFileToZip(zipOut, coverFile, "paper_covers/${coverFile.name}")
-                        entryCount++
+                val paperCoversDir = File(context.filesDir, "paper_covers")
+                if (paperCoversDir.exists() && paperCoversDir.isDirectory) {
+                    paperCoversDir.listFiles()?.forEach { coverFile ->
+                        if (coverFile.isFile) {
+                            addFileToZip(zipOut, coverFile, "paper_covers/${coverFile.name}")
+                            entryCount++
+                        }
                     }
                 }
             }
+        } finally {
+            runCatching { tempSnapshotDb.delete() }
         }
         return entryCount
     }
@@ -447,12 +463,13 @@ object BackupManager {
                                 zipIn.copyTo(out)
                                 out.fd.sync()
                             }
+                            if (stagedWalFile.length() == 0L) {
+                                stagedWalFile.delete()
+                            }
                         }
                         "database/study_vault.db-shm" -> {
-                            FileOutputStream(stagedShmFile).use { out ->
-                                zipIn.copyTo(out)
-                                out.fd.sync()
-                            }
+                            // Never unpack volatile -shm files; SQLite rebuilds them if a non-empty WAL exists
+                            stagedShmFile.delete()
                         }
                     }
                 }
@@ -695,8 +712,12 @@ object BackupManager {
         try {
             onProgress("Unpacking study vault...", 0.55f)
             AppDatabase.closeAndResetInstance()
+            val journalFile = File(dbParent, "study_vault.db-journal")
+            val tempRestoreDb = File(dbParent, "study_vault.db.restore.tmp")
             walFile.delete()
             shmFile.delete()
+            journalFile.delete()
+            tempRestoreDb.delete()
 
             val imagesDir = File(context.filesDir, "question_vault").apply { mkdirs() }
             val embeddedDir = File(context.filesDir, "embedded_media").apply { mkdirs() }
@@ -712,8 +733,8 @@ object BackupManager {
                         val entryName = entry.name
                         val targetFile: File? = when {
                             entryName == "database/study_vault.db-wal" -> walFile
-                            entryName == "database/study_vault.db-shm" -> shmFile
-                            entryName == DATABASE_ENTRY_PATH -> liveDbFile
+                            entryName == "database/study_vault.db-shm" -> null
+                            entryName == DATABASE_ENTRY_PATH -> tempRestoreDb
                             entryName.startsWith("images/") ->
                                 safeChildFile(imagesDir, entryName.substringAfter("images/"))
                             entryName.startsWith("embedded_media/") ->
@@ -736,14 +757,26 @@ object BackupManager {
                                 zipIn.copyTo(out)
                                 out.fd.sync()
                             }
-                            if (!existedBefore && targetFile != liveDbFile && targetFile != walFile && targetFile != shmFile) {
-                                newlyCreatedFiles.add(targetFile)
+                            if (targetFile == walFile && walFile.length() == 0L) {
+                                walFile.delete()
+                            } else {
+                                if (!existedBefore && targetFile != tempRestoreDb && targetFile != liveDbFile && targetFile != walFile && targetFile != shmFile) {
+                                    newlyCreatedFiles.add(targetFile)
+                                }
+                                restoredCount++
                             }
-                            restoredCount++
                         }
                     }
                     zipIn.closeEntry()
                     entry = zipIn.nextEntry
+                }
+            }
+
+            if (tempRestoreDb.exists()) {
+                liveDbFile.delete()
+                if (!tempRestoreDb.renameTo(liveDbFile)) {
+                    tempRestoreDb.copyTo(liveDbFile, overwrite = true)
+                    tempRestoreDb.delete()
                 }
             }
 
@@ -1071,6 +1104,7 @@ object BackupManager {
                     val sourceTextIdx = c.getColumnIndex("sourceText")
                     val answerSourceTextIdx = c.getColumnIndex("answerSourceText")
                     val rendererVersionIdx = c.getColumnIndex("rendererVersion")
+                    val isDoneIdx = c.getColumnIndex("isDone")
 
                     while (c.moveToNext()) {
                         val oldId = c.getLong(idIdx)
@@ -1103,7 +1137,8 @@ object BackupManager {
                             sortIndex = if (sortIndexIdx >= 0 && !c.isNull(sortIndexIdx)) c.getInt(sortIndexIdx) else 0,
                             sourceText = if (sourceTextIdx >= 0 && !c.isNull(sourceTextIdx)) c.getString(sourceTextIdx) else null,
                             answerSourceText = if (answerSourceTextIdx >= 0 && !c.isNull(answerSourceTextIdx)) c.getString(answerSourceTextIdx) else null,
-                            rendererVersion = if (rendererVersionIdx >= 0 && !c.isNull(rendererVersionIdx)) c.getInt(rendererVersionIdx) else 1
+                            rendererVersion = if (rendererVersionIdx >= 0 && !c.isNull(rendererVersionIdx)) c.getInt(rendererVersionIdx) else 1,
+                            isDone = if (isDoneIdx >= 0 && !c.isNull(isDoneIdx)) c.getInt(isDoneIdx) != 0 else false
                         )
                         questionIdMap[oldId] = newQId
                         mergedCount++
@@ -1383,7 +1418,8 @@ object BackupManager {
         sortIndex: Int = 0,
         sourceText: String? = null,
         answerSourceText: String? = null,
-        rendererVersion: Int = 1
+        rendererVersion: Int = 1,
+        isDone: Boolean = false
     ): Long {
         val cv = android.content.ContentValues().apply {
             put("subjectId", subjectId)
@@ -1404,6 +1440,7 @@ object BackupManager {
             if (sourceText != null) put("sourceText", sourceText)
             if (answerSourceText != null) put("answerSourceText", answerSourceText)
             put("rendererVersion", rendererVersion)
+            put("isDone", if (isDone) 1 else 0)
         }
         return db.insert("questions", SQLiteDatabase.CONFLICT_NONE, cv)
     }

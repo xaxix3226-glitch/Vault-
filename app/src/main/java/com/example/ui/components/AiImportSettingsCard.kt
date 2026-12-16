@@ -30,10 +30,13 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -47,6 +50,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +66,10 @@ import androidx.compose.ui.unit.sp
 import com.example.data.ai.AiKeyStoreManager
 import com.example.data.ai.AiSettingsState
 import com.example.data.ai.GeminiModelOption
+import com.example.data.ai.ScannedPageReaderMode
+import com.example.data.ai.TesseractDownloadUiState
+import com.example.data.ai.TesseractLanguage
+import com.example.data.ai.TesseractOcrManager
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
@@ -108,11 +116,16 @@ fun AiImportSettingsCard(
     aiSettings: AiSettingsState,
     initialKeyText: String,
     keyTestState: AiKeyTestUiState,
+    tesseractState: TesseractDownloadUiState = TesseractDownloadUiState(),
     onSaveKey: (String) -> Unit,
     onTestKey: (String) -> Unit,
     onSelectModel: (GeminiModelOption) -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit,
     onToggleCutAutomatically: (Boolean) -> Unit = {},
+    onSelectReaderMode: (ScannedPageReaderMode) -> Unit = {},
+    onDownloadTesseractLang: (TesseractLanguage) -> Unit = {},
+    onCancelTesseractDownload: (TesseractLanguage) -> Unit = {},
+    onRemoveTesseractLang: (TesseractLanguage) -> Unit = {},
     onRemoveKey: () -> Unit,
     onDismissModelSwitchedNotice: () -> Unit,
     modifier: Modifier = Modifier
@@ -583,6 +596,241 @@ fun AiImportSettingsCard(
                             ),
                             modifier = Modifier.testTag("ai_cut_automatically_switch")
                         )
+                    }
+                }
+            }
+        }
+
+        // READING SCANNED PAGES section
+        val hasTesseractDownloaded = tesseractState.isAnyDownloaded
+        val effectiveReaderMode = aiSettings.effectiveReaderMode(hasTesseractDownloaded)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "READING SCANNED PAGES",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_reading_scanned_pages_card")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Reading scanned pages",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp)
+                    )
+                    ScannedPageReaderMode.entries.forEachIndexed { idx, mode ->
+                        if (idx > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                        val optionEnabled = mode == ScannedPageReaderMode.ML_KIT_ONLY || hasTesseractDownloaded
+                        val modeTag = when (mode) {
+                            ScannedPageReaderMode.ML_KIT_ONLY -> "ai_reader_mode_mlkit_only"
+                            ScannedPageReaderMode.ML_KIT_THEN_TESSERACT -> "ai_reader_mode_mlkit_then_tesseract"
+                            ScannedPageReaderMode.TESSERACT_ONLY -> "ai_reader_mode_tesseract_only"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable(enabled = optionEnabled) { onSelectReaderMode(mode) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .alpha(if (optionEnabled) 1f else 0.45f)
+                                .testTag(modeTag),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = effectiveReaderMode == mode,
+                                onClick = if (optionEnabled) {
+                                    { onSelectReaderMode(mode) }
+                                } else null,
+                                enabled = optionEnabled,
+                                colors = RadioButtonDefaults.colors(selectedColor = DeepTeal)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (effectiveReaderMode == mode) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (!optionEnabled) {
+                                    Text(
+                                        text = "Download Tesseract first",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // TESSERACT DOWNLOAD section
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "TESSERACT",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_tesseract_download_card")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Tesseract",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp)
+                    )
+                    TesseractLanguage.entries.forEachIndexed { idx, lang ->
+                        if (idx > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                        val langState = tesseractState.stateFor(lang)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .testTag("tesseract_lang_row_${lang.code}")
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = lang.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val subtitleText = when {
+                                        langState.isDownloaded -> {
+                                            val sizeBytes = langState.downloadedBytes.takeIf { it > 0L } ?: lang.approxSizeBytes
+                                            "Downloaded · ${TesseractOcrManager.formatBytes(sizeBytes)}"
+                                        }
+                                        langState.isDownloading -> {
+                                            val totalLabel = TesseractOcrManager.formatBytes(
+                                                langState.totalBytes.takeIf { it > 0L } ?: lang.approxSizeBytes
+                                            )
+                                            "${TesseractOcrManager.formatBytes(langState.bytesDownloaded)} / $totalLabel"
+                                        }
+                                        else -> "~${lang.approxSizeLabel}"
+                                    }
+                                    Text(
+                                        text = subtitleText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (langState.errorMessage != null && !langState.isDownloading) {
+                                        Text(
+                                            text = langState.errorMessage,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = DangerRed,
+                                            modifier = Modifier.testTag("tesseract_error_${lang.code}")
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                when {
+                                    langState.isDownloading -> {
+                                        TextButton(
+                                            onClick = { onCancelTesseractDownload(lang) },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("tesseract_cancel_${lang.code}")
+                                        ) {
+                                            Text(
+                                                text = "Cancel",
+                                                color = DangerRed,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    langState.isDownloaded -> {
+                                        OutlinedButton(
+                                            onClick = { onRemoveTesseractLang(lang) },
+                                            shape = RoundedCornerShape(12.dp),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("tesseract_remove_${lang.code}")
+                                        ) {
+                                            Text(
+                                                text = "Remove",
+                                                color = DangerRed,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    else -> {
+                                        Button(
+                                            onClick = { onDownloadTesseractLang(lang) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                                            shape = RoundedCornerShape(12.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("tesseract_download_${lang.code}")
+                                        ) {
+                                            Text(
+                                                text = "Download",
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (langState.isDownloading) {
+                                val fraction = langState.progressFraction
+                                if (fraction != null) {
+                                    LinearProgressIndicator(
+                                        progress = { fraction },
+                                        color = DeepTeal,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp)
+                                            .testTag("tesseract_progress_${lang.code}")
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        color = DeepTeal,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp)
+                                            .testTag("tesseract_progress_${lang.code}")
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

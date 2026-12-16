@@ -171,22 +171,159 @@ class StudyVaultUpdateFeaturesTest {
         assertEquals(2, statsBefore.totalCount)
         assertEquals(0, statsBefore.practisedCount)
 
-        // Revealing answer marks question practised once and counts 1 of 2 practised
-        repo.markQuestionAnswerRevealed(q1, sId)
-        val afterReveal = database.questionDao().getQuestionByIdSync(q1)!!
-        assertNotNull(afterReveal.practisedAt)
-        val firstPractisedAt = afterReveal.practisedAt!!
+        // Bundle A Test 1: Viewing an answer/memo does NOT change practisedAt or subject.lastPractisedAt
+        // (markQuestionAnswerRevealed is removed; reading question/subject keeps practisedAt null)
+        val q1Before = database.questionDao().getQuestionByIdSync(q1)!!
+        val subjBefore = database.subjectDao().getSubjectByIdSync(sId)!!
+        assertNull(q1Before.practisedAt)
+        assertNull(subjBefore.lastPractisedAt)
+        assertEquals(false, q1Before.isDone)
+
+        // Bundle A Test 2: Ticking Done sets isDone, practisedAt, and subject.lastPractisedAt
+        repo.setQuestionDone(q1, true)
+        val afterDone = database.questionDao().getQuestionByIdSync(q1)!!
+        assertEquals(true, afterDone.isDone)
+        assertNotNull(afterDone.practisedAt)
+        val firstPractisedAt = afterDone.practisedAt!!
         val subjAfter = database.subjectDao().getSubjectByIdSync(sId)!!
         assertNotNull(subjAfter.lastPractisedAt)
 
-        // Second reveal updates timestamp cleanly without double-counting in topic stats
-        repo.markQuestionAnswerRevealed(q1, sId)
-        val secondPractisedAt = database.questionDao().getQuestionByIdSync(q1)!!.practisedAt!!
-        assertTrue(secondPractisedAt >= firstPractisedAt)
+        // Recording an attempt on q2 also marks practisedAt and updates subject.lastPractisedAt
+        repo.recordQuestionAttempt(q2, timeTakenSeconds = 90, targetSeconds = 120, marks = 18)
+        val q2AfterAttempt = database.questionDao().getQuestionByIdSync(q2)!!
+        assertNotNull(q2AfterAttempt.practisedAt)
+        assertTrue(database.subjectDao().getSubjectByIdSync(sId)!!.lastPractisedAt!! >= firstPractisedAt)
 
         val statsAfter = repo.getTopicPracticeStatsForSubject(sId).first()[tId]!!
         assertEquals(2, statsAfter.totalCount)
-        assertEquals(1, statsAfter.practisedCount)
+        assertEquals(2, statsAfter.practisedCount)
+    }
+
+    @Test
+    fun `bundle A tests 1 to 5 - done migration from prefs, practice tracking, and backup restore compatibility`(): Unit = runBlocking(Dispatchers.IO) {
+        val db = AppDatabase.getInstance(context)
+        db.clearAllTables()
+        val vaultDir = StorageManager.getVaultDir(context).apply { listFiles()?.forEach { it.delete() } }
+        val repo = StudyVaultRepository(db)
+
+        // Reset migration prefs state
+        context.getSharedPreferences("studyvault_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        val legacyPrefs = context.getSharedPreferences("studyvault_practice_done_prefs", Context.MODE_PRIVATE)
+        legacyPrefs.edit().clear().commit()
+
+        val sId = repo.insertSubject("Maths", 0xFF0F766E)
+        val tId = repo.insertTopic(sId, "Calculus")
+        val q1 = repo.insertQuestion(tId, null, null, "Q1", subjectId = sId)
+        val q2 = repo.insertQuestion(tId, null, null, "Q2", subjectId = sId)
+        val folderId = repo.ensureDefaultPaperFolderForSubject(sId)
+        val pId = db.paperDao().insertPaper(
+            com.example.data.local.entity.PaperEntity(
+                subjectId = sId,
+                folderId = folderId,
+                name = "Nov 2024 P1",
+                paperPdfPath = "/tmp/p1.pdf",
+                pageCount = 12,
+                paperSizeBytes = 1024L
+            )
+        )
+
+        // Seed legacy SharedPreferences done ticks for q1 only -> Bundle A Test 3
+        legacyPrefs.edit().putStringSet("done_question_ids", setOf(q1.toString())).commit()
+        repo.migrateLegacyDonePrefsIfNeeded(context)
+        assertEquals(true, db.questionDao().getQuestionByIdSync(q1)!!.isDone)
+        assertEquals(false, db.questionDao().getQuestionByIdSync(q2)!!.isDone)
+
+        // Subsequent launch does NOT re-read prefs even if prefs is mutated
+        legacyPrefs.edit().putStringSet("done_question_ids", setOf(q2.toString())).commit()
+        repo.migrateLegacyDonePrefsIfNeeded(context)
+        assertEquals(false, db.questionDao().getQuestionByIdSync(q2)!!.isDone)
+
+        // Bundle A Test 1 & 2 (paper attempt): updating lastPage (viewing paper/memo) creates no attempt;
+        // saving attempt does.
+        repo.updatePaperLastPage(pId, 4)
+        assertNull(db.paperDao().getPaperByIdSync(pId)!!.lastAttemptAt)
+        repo.recordPaperAttempt(pId, 300)
+        assertNotNull(db.paperDao().getPaperByIdSync(pId)!!.lastAttemptAt)
+        assertEquals(300, db.paperDao().getPaperByIdSync(pId)!!.lastTimeTakenSeconds)
+
+        // Bundle A Test 4: Export backup and test both REPLACE and ADD_TO_EXISTING preserve isDone
+        val backupZip = File(context.cacheDir, "bundle_a_backup_${System.nanoTime()}.zip")
+        val expRes = BackupManager.exportBackup(context, Uri.fromFile(backupZip))
+        assertTrue(expRes.isSuccess)
+
+        // REPLACE restore
+        db.clearAllTables()
+        val replaceRes1 = BackupManager.importBackup(context, Uri.fromFile(backupZip), BackupRestoreMode.REPLACE, createSafetyCopy = false)
+        assertTrue("REPLACE restore failed: ${replaceRes1.exceptionOrNull()?.stackTraceToString()}", replaceRes1.isSuccess)
+        val dbAfterReplace = AppDatabase.getInstance(context)
+        val restoredReplaceQs = dbAfterReplace.questionDao().getQuestionsForTopic(tId).first()
+        assertEquals(true, restoredReplaceQs.first { it.label == "Q1" }.isDone)
+        assertEquals(false, restoredReplaceQs.first { it.label == "Q2" }.isDone)
+
+        // ADD_TO_EXISTING restore into DB containing another subject
+        dbAfterReplace.clearAllTables()
+        val repoAfterReplace = StudyVaultRepository(dbAfterReplace)
+        val sOther = repoAfterReplace.insertSubject("Biology", 0xFF2563EB)
+        val tOther = repoAfterReplace.insertTopic(sOther, "Genetics")
+        repoAfterReplace.insertQuestion(tOther, null, null, "Bio Q1", subjectId = sOther)
+        val mergeRes1 = BackupManager.importBackup(context, Uri.fromFile(backupZip), BackupRestoreMode.ADD_TO_EXISTING, createSafetyCopy = false)
+        assertTrue("ADD_TO_EXISTING restore failed: ${mergeRes1.exceptionOrNull()?.stackTraceToString()}", mergeRes1.isSuccess)
+        val addedMathsSubj = dbAfterReplace.subjectDao().getAllSubjectsSync().first { it.name == "Maths" }
+        val addedMathsQs = dbAfterReplace.questionDao().getQuestionsForSubject(addedMathsSubj.id).first()
+        assertEquals(true, addedMathsQs.first { it.label == "Q1" }.isDone)
+        assertEquals(false, addedMathsQs.first { it.label == "Q2" }.isDone)
+
+        // Bundle A Test 5: Older backup (v10 DB without isDone column) restores cleanly via both REPLACE and ADD_TO_EXISTING with isDone=false
+        val legacyJsonZip = File(context.cacheDir, "bundle_a_legacy_${System.nanoTime()}.zip")
+        val legacySqlFile = File(context.cacheDir, "legacy_v10_${System.nanoTime()}.db")
+        SQLiteDatabase.openOrCreateDatabase(legacySqlFile, null).use { raw ->
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `subjects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `deletedAt` INTEGER, `lastPractisedAt` INTEGER)")
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `topics` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `color` INTEGER NOT NULL DEFAULT 4279203438, `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_topics_subjectId` ON `topics` (`subjectId`)")
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `notes` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `title` TEXT NOT NULL, `body` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `attachmentsJson` TEXT NOT NULL DEFAULT '[]', `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_notes_subjectId` ON `notes` (`subjectId`)")
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `note_folders` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `name` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_note_folders_subjectId` ON `note_folders` (`subjectId`)")
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `note_documents` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `folderId` INTEGER, `displayName` TEXT NOT NULL, `filePath` TEXT NOT NULL, `coverPath` TEXT, `pageCount` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `sha256Hash` TEXT NOT NULL DEFAULT '', `addedAt` INTEGER NOT NULL, `lastOpenedAt` INTEGER NOT NULL DEFAULT 0, `lastPage` INTEGER NOT NULL DEFAULT 0, `deletedAt` INTEGER, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`folderId`) REFERENCES `note_folders`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_subjectId` ON `note_documents` (`subjectId`)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_note_documents_folderId` ON `note_documents` (`folderId`)")
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `questions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `topicId` INTEGER NOT NULL, `questionImagePath` TEXT, `answerImagePath` TEXT, `isFavourite` INTEGER NOT NULL, `label` TEXT, `subjectId` INTEGER NOT NULL DEFAULT 0, `marks` INTEGER, `timeTakenSeconds` INTEGER, `lastAttemptAt` INTEGER, `questionHash` TEXT, `deletedAt` INTEGER, FOREIGN KEY(`topicId`) REFERENCES `topics`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_questions_topicId` ON `questions` (`topicId`)")
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `question_attempts` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `questionId` INTEGER NOT NULL, `timeTakenSeconds` INTEGER NOT NULL, `targetSeconds` INTEGER, `marks` INTEGER, `completedAt` INTEGER NOT NULL, FOREIGN KEY(`questionId`) REFERENCES `questions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_question_attempts_questionId` ON `question_attempts` (`questionId`)")
+            raw.execSQL("CREATE TABLE IF NOT EXISTS `quiz_results` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `subjectId` INTEGER NOT NULL, `score` INTEGER NOT NULL, `total` INTEGER NOT NULL, `takenAt` INTEGER NOT NULL, FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX IF NOT EXISTS `index_quiz_results_subjectId` ON `quiz_results` (`subjectId`)")
+            raw.execSQL("INSERT INTO subjects (id, name, color, createdAt) VALUES (1, 'History', 4279203438, 100)")
+            raw.execSQL("INSERT INTO topics (id, subjectId, name, color) VALUES (1, 1, 'Essays', 4279203438)")
+            raw.execSQL("INSERT INTO questions (id, topicId, questionImagePath, answerImagePath, isFavourite, label, subjectId) VALUES (1, 1, NULL, NULL, 0, 'Old Q1', 1)")
+            raw.version = 10
+        }
+        ZipOutputStream(FileOutputStream(legacyJsonZip)).use { zout ->
+            zout.putNextEntry(ZipEntry("backup_manifest.json"))
+            zout.write("""{"formatVersion":2,"dbVersion":10,"appVersionCode":1,"createdAt":1700000000000}""".toByteArray(Charsets.UTF_8))
+            zout.closeEntry()
+            zout.putNextEntry(ZipEntry("database/study_vault.db"))
+            legacySqlFile.inputStream().use { it.copyTo(zout) }
+            zout.closeEntry()
+        }
+        val legacyAddRes = BackupManager.importBackup(context, Uri.fromFile(legacyJsonZip), BackupRestoreMode.ADD_TO_EXISTING, createSafetyCopy = false)
+        assertTrue("Legacy ADD_TO_EXISTING restore failed: ${legacyAddRes.exceptionOrNull()?.stackTraceToString()}", legacyAddRes.isSuccess)
+        val mergedHistorySubj = dbAfterReplace.subjectDao().getAllSubjectsSync().first { it.name == "History" }
+        val mergedOldQ = dbAfterReplace.questionDao().getQuestionsForSubject(mergedHistorySubj.id).first().single()
+        assertEquals("Old Q1", mergedOldQ.label)
+        assertEquals(false, mergedOldQ.isDone)
+
+        val legacyRes = BackupManager.importBackup(context, Uri.fromFile(legacyJsonZip), BackupRestoreMode.REPLACE, createSafetyCopy = false)
+        assertTrue("Legacy REPLACE restore failed: ${legacyRes.exceptionOrNull()?.stackTraceToString()}", legacyRes.isSuccess)
+        val dbAfterLegacy = AppDatabase.getInstance(context)
+        val legacyRestored = dbAfterLegacy.questionDao().getAllQuestionsSync()
+        assertEquals(1, legacyRestored.size)
+        assertEquals("Old Q1", legacyRestored.single().label)
+        assertEquals(false, legacyRestored.single().isDone)
+
+        backupZip.delete()
+        legacyJsonZip.delete()
+        legacySqlFile.delete()
     }
 
     @Test

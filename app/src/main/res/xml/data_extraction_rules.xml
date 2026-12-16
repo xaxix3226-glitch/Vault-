@@ -3,9 +3,11 @@
     <cloud-backup>
         <exclude domain="sharedpref" path="studyvault_ai_secrets.xml" />
         <exclude domain="file" path="ai_import_jobs" />
+        <exclude domain="file" path="tessdata" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="studyvault_ai_secrets.xml" />
         <exclude domain="file" path="ai_import_jobs" />
+        <exclude domain="file" path="tessdata" />
     </device-transfer>
 </data-extraction-rules>

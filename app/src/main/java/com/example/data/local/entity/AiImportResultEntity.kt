@@ -73,8 +73,22 @@ data class AiImportResultEntity(
     val memoStartLineId: String? = null,
     val memoNextLineId: String? = null,
     val isWholePages: Boolean = false,
-    val numberingNotice: String? = null
+    val numberingNotice: String? = null,
+    val outlineNotice: String? = null,
+    val referenceNotice: String? = null,
+    val suggestedRefPage: Int? = null,
+    val extraQuestionPagesCsv: String? = null,
+    val ocrTag: String? = null
 ) {
+    fun getExtraQuestionPages(): List<Int> {
+        val raw = extraQuestionPagesCsv ?: return emptyList()
+        return raw.split(',')
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it > 0 }
+            .distinct()
+            .sorted()
+    }
+
     companion object {
         const val STATUS_PENDING = "PENDING"
         const val STATUS_ACCEPTED = "ACCEPTED"

@@ -385,6 +385,7 @@ private fun StudyVaultAppContent(
     val trashPromptState by viewModel.trashPromptState.collectAsStateWithLifecycle()
     val selectedPaperFolders by viewModel.selectedPaperFolderBySubject.collectAsStateWithLifecycle()
     val aiSettings by viewModel.aiSettingsState.collectAsStateWithLifecycle()
+    val tesseractState by viewModel.tesseractUiState.collectAsStateWithLifecycle()
 
     var pendingCrashReport by remember {
         mutableStateOf(CrashRecoveryManager.getPendingCrashReport(app))
@@ -783,6 +784,11 @@ private fun StudyVaultAppContent(
                     onSelectAiModel = { viewModel.selectAiModel(it) },
                     onToggleAiWifiOnly = { viewModel.setAiWifiOnly(it) },
                     onToggleAiCutAutomatically = { viewModel.setAiCutQuestionsAutomatically(it) },
+                    tesseractState = tesseractState,
+                    onSelectAiReaderMode = { viewModel.setScannedPageReaderMode(it) },
+                    onDownloadTesseractLang = { viewModel.downloadTesseractLanguage(it) },
+                    onCancelTesseractDownload = { viewModel.cancelTesseractDownload(it) },
+                    onRemoveTesseractLang = { viewModel.removeTesseractLanguage(it) },
                     onRemoveAiKey = { viewModel.removeAiKey() },
                     onDismissAiModelNotice = { viewModel.dismissAiModelNotice() }
                 )
@@ -1256,8 +1262,8 @@ private fun StudyVaultAppContent(
                     onToggleRevisit = { question ->
                         viewModel.toggleQuestionRevisit(question.id, question.isRevisit)
                     },
-                    onMarkAnswerRevealed = { question ->
-                        viewModel.markQuestionAnswerRevealed(question)
+                    onToggleDone = { question ->
+                        viewModel.toggleQuestionDone(question)
                     },
                     onUpdateLabel = { id, label ->
                         viewModel.updateQuestionLabel(id, label)
@@ -1399,9 +1405,6 @@ private fun StudyVaultAppContent(
                     },
                     onToggleRevisit = { question ->
                         viewModel.toggleQuestionRevisit(question.id, question.isRevisit)
-                    },
-                    onMarkAnswerRevealed = { question ->
-                        viewModel.markQuestionAnswerRevealed(question)
                     },
                     onAttachAnswer = { questionId ->
                         viewModel.navigateTo(
@@ -1587,18 +1590,33 @@ private fun StudyVaultAppContent(
                     ?: subjects.firstOrNull { it.id == screen.subjectId }
 
                 val aiReviewId = screen.aiReviewResultId
+                val aiFailedPaperId = screen.aiFailedPaperId
                 var aiReviewData by remember(aiReviewId) { mutableStateOf<AiReviewInitData?>(null) }
-                var aiReviewLoaded by remember(aiReviewId) { mutableStateOf(aiReviewId == null) }
+                var aiFailedPaper by remember(aiFailedPaperId) { mutableStateOf<com.example.data.local.entity.AiImportPaperEntity?>(null) }
+                var aiReviewLoaded by remember(aiReviewId, aiFailedPaperId) {
+                    mutableStateOf(aiReviewId == null && aiFailedPaperId == null)
+                }
 
-                LaunchedEffect(aiReviewId) {
-                    if (aiReviewId != null) {
-                        aiReviewLoaded = false
-                        val pair = viewModel.getAiResultAndPaperForReview(aiReviewId)
-                        aiReviewData = pair?.let { AiReviewInitData(it.first, it.second) }
-                        aiReviewLoaded = true
-                    } else {
-                        aiReviewData = null
-                        aiReviewLoaded = true
+                LaunchedEffect(aiReviewId, aiFailedPaperId) {
+                    when {
+                        aiReviewId != null -> {
+                            aiReviewLoaded = false
+                            val pair = viewModel.getAiResultAndPaperForReview(aiReviewId)
+                            aiReviewData = pair?.let { AiReviewInitData(it.first, it.second) }
+                            aiFailedPaper = null
+                            aiReviewLoaded = true
+                        }
+                        aiFailedPaperId != null -> {
+                            aiReviewLoaded = false
+                            aiReviewData = null
+                            aiFailedPaper = viewModel.getAiPaperByIdSync(aiFailedPaperId)
+                            aiReviewLoaded = true
+                        }
+                        else -> {
+                            aiReviewData = null
+                            aiFailedPaper = null
+                            aiReviewLoaded = true
+                        }
                     }
                 }
 
@@ -1609,8 +1627,8 @@ private fun StudyVaultAppContent(
                     ) {
                         CircularProgressIndicator(color = DeepTeal)
                     }
-                } else if (aiReviewId != null && aiReviewData == null) {
-                    LaunchedEffect(aiReviewId) {
+                } else if ((aiReviewId != null && aiReviewData == null) || (aiFailedPaperId != null && aiFailedPaper == null)) {
+                    LaunchedEffect(aiReviewId, aiFailedPaperId) {
                         viewModel.navigateBack()
                     }
                 } else {
@@ -1631,8 +1649,12 @@ private fun StudyVaultAppContent(
                         allSubjects = subjects,
                         getTopicsForSubject = { sId -> viewModel.getTopicsForSubject(sId) },
                         aiReviewData = aiReviewData,
+                        aiFailedPaper = aiFailedPaper,
                         onAiReviewAccepted = { resId, savedQId ->
                             viewModel.markAiResultAcceptedFromReview(resId, savedQId)
+                        },
+                        onAiAddReferencePage = { resId, pageNum ->
+                            viewModel.addAiReferencePageAndGetSync(resId, pageNum)
                         },
                         onBack = { viewModel.navigateBack() },
                         onSaveQuestion = { savedSubjectId, topicId, qCropPath, aCropPath, label, marks, paperYear, paperType ->
@@ -1796,12 +1818,15 @@ private fun StudyVaultAppContent(
                     topics = topics,
                     initialTopicId = screen.targetTopicId,
                     aiSettings = aiSettings,
+                    tesseractState = tesseractState,
                     activeQueueCount = activeAiQueueCount,
                     onBack = { viewModel.navigateBack() },
                     onAddNewTopic = { targetSubjectId, name, onAdded ->
                         viewModel.addTopic(targetSubjectId, name, onAdded = onAdded)
                     },
                     onAcceptPrivacyConsent = { viewModel.acceptAiPrivacyConsent() },
+                    onMarkTesseractPromptHandled = { viewModel.markTesseractPromptHandled() },
+                    onDownloadTesseractPack = { viewModel.downloadTesseractDefaultPack() },
                     onMarkNotificationPermissionAsked = { viewModel.markAiNotificationPermissionAsked() },
                     onStartJob = { sId, tId, prompt, drafts, cb ->
                         viewModel.startAiImportJob(sId, tId, prompt, drafts, cb)
@@ -1830,6 +1855,8 @@ private fun StudyVaultAppContent(
                     papersForSubject = papersForSubject,
                     resultsForSubject = allResultsForSubject,
                     topics = topics,
+                    showTesseractHint = aiSettings.tesseractHintVisible && !tesseractState.isAnyDownloaded,
+                    onDismissTesseractHint = { viewModel.dismissTesseractHint() },
                     onBack = { viewModel.navigateBack() },
                     onNewAiJob = {
                         viewModel.navigateTo(StudyVaultScreen.AiImportSetup(subjectId = screen.subjectId))
@@ -1837,7 +1864,10 @@ private fun StudyVaultAppContent(
                     onPauseJob = { viewModel.pauseAiJob(it) },
                     onResumeJob = { viewModel.resumeAiJob(it) },
                     onTryNowDailyPaused = { viewModel.tryDailyPausedAiJobsNow() },
-                    onOpenSettings = { viewModel.openSettingsAtAiImport() },
+                    onOpenSettings = {
+                        viewModel.dismissTesseractHint()
+                        viewModel.openSettingsAtAiImport()
+                    },
                     onCancelJob = { viewModel.cancelAiJob(it) },
                     onReviewJobResults = { targetJobId ->
                         viewModel.navigateTo(
@@ -1848,7 +1878,20 @@ private fun StudyVaultAppContent(
                         )
                     },
                     onRetryPaper = { viewModel.retryFailedAiPaper(it) },
-                    onClearFinishedJob = { viewModel.clearAiJobToTrash(it) }
+                    onOpenFailedPaperPages = { paper ->
+                        val jobTopicId = jobs.firstOrNull { it.id == paper.jobId }?.topicId
+                            ?: topics.firstOrNull()?.id
+                        viewModel.navigateTo(
+                            StudyVaultScreen.ImportEngine(
+                                subjectId = screen.subjectId,
+                                targetTopicId = jobTopicId,
+                                aiFailedPaperId = paper.id
+                            )
+                        )
+                    },
+                    onClearFinishedJob = { viewModel.clearAiJobToTrash(it, stopRunning = false) },
+                    onStopAndClearJob = { viewModel.clearAiJobToTrash(it, stopRunning = true) },
+                    onClearAllFinished = { viewModel.clearFinishedAiJobsToTrash(screen.subjectId) }
                 )
             }
 
@@ -1900,6 +1943,9 @@ private fun StudyVaultAppContent(
                     acceptProgress = acceptProgress,
                     onEnsureLowResPreview = { resId, forMemo ->
                         viewModel.ensureAiResultLowResPreview(resId, forMemo)
+                    },
+                    onAddReferencePage = { resId, pageNum ->
+                        viewModel.addAiReferencePageToResult(resId, pageNum)
                     },
                     onBack = { viewModel.navigateBack() },
                     onAcceptResult = { resId, allowDup, onOutcome ->

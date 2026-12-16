@@ -44,7 +44,8 @@ sealed interface StudyVaultScreen {
         val replaceQuestionId: Long? = null,
         val isReplacingAnswer: Boolean = false,
         val resumeSessionId: String? = null,
-        val aiReviewResultId: Long? = null
+        val aiReviewResultId: Long? = null,
+        val aiFailedPaperId: Long? = null
     ) : StudyVaultScreen
     data class TextQuestionEditor(
         val subjectId: Long,
@@ -147,6 +148,7 @@ sealed interface StudyVaultScreen {
                     put("isReplacingAnswer", isReplacingAnswer)
                     if (resumeSessionId != null) put("resumeSessionId", resumeSessionId)
                     if (aiReviewResultId != null) put("aiReviewResultId", aiReviewResultId)
+                    if (aiFailedPaperId != null) put("aiFailedPaperId", aiFailedPaperId)
                 }
                 is TextQuestionEditor -> {
                     put("type", "TextQuestionEditor")
@@ -265,7 +267,8 @@ sealed interface StudyVaultScreen {
                         replaceQuestionId = if (obj.has("replaceQuestionId")) obj.getLong("replaceQuestionId") else null,
                         isReplacingAnswer = obj.optBoolean("isReplacingAnswer", false),
                         resumeSessionId = if (obj.has("resumeSessionId")) obj.getString("resumeSessionId") else null,
-                        aiReviewResultId = if (obj.has("aiReviewResultId")) obj.getLong("aiReviewResultId") else null
+                        aiReviewResultId = if (obj.has("aiReviewResultId")) obj.getLong("aiReviewResultId") else null,
+                        aiFailedPaperId = if (obj.has("aiFailedPaperId")) obj.getLong("aiFailedPaperId") else null
                     )
                 }
                 "TextQuestionEditor" -> TextQuestionEditor(

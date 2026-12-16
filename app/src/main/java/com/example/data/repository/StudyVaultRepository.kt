@@ -346,16 +346,38 @@ class StudyVaultRepository(private val database: AppDatabase) {
         subjectDao.updateLastPractisedAt(subjectId, System.currentTimeMillis())
     }
 
-    suspend fun markQuestionAnswerRevealed(questionId: Long, subjectId: Long) {
+    suspend fun setQuestionDone(questionId: Long, isDone: Boolean) {
+        if (questionId <= 0L) return
         val now = System.currentTimeMillis()
         database.withTransaction {
-            if (questionId > 0L) {
+            questionDao.updateQuestionDone(questionId, isDone)
+            if (isDone) {
                 questionDao.markQuestionPractisedAt(questionId, now)
-            }
-            if (subjectId > 0L) {
-                subjectDao.updateLastPractisedAt(subjectId, now)
+                val q = questionDao.getQuestionByIdSync(questionId)
+                val resolvedSubjectId = if (q != null) {
+                    if (q.subjectId > 0L) q.subjectId else (topicDao.getTopicByIdSync(q.topicId)?.subjectId ?: 0L)
+                } else 0L
+                if (resolvedSubjectId > 0L) {
+                    subjectDao.updateLastPractisedAt(resolvedSubjectId, now)
+                }
             }
         }
+    }
+
+    suspend fun migrateLegacyDonePrefsIfNeeded(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_LEGACY_DONE_MIGRATED, false)) return
+        val legacyPrefs = context.getSharedPreferences(LEGACY_PRACTICE_DONE_PREFS, Context.MODE_PRIVATE)
+        val rawIds = legacyPrefs.getStringSet(KEY_LEGACY_DONE_IDS, emptySet()) ?: emptySet()
+        val ids = rawIds.mapNotNull { it.toLongOrNull() }.filter { it > 0L }.distinct()
+        if (ids.isNotEmpty()) {
+            database.withTransaction {
+                ids.chunked(500).forEach { batch ->
+                    questionDao.markQuestionsDoneByIds(batch)
+                }
+            }
+        }
+        prefs.edit().putBoolean(KEY_LEGACY_DONE_MIGRATED, true).commit()
     }
 
     // ---------------- Topics ----------------
@@ -805,9 +827,13 @@ class StudyVaultRepository(private val database: AppDatabase) {
         }
     }
 
-    suspend fun recordPaperAttempt(paperId: Long, timeTakenSeconds: Int) {
+    suspend fun recordPaperAttempt(paperId: Long, timeTakenSeconds: Int) = database.withTransaction {
         val now = System.currentTimeMillis()
         paperDao.recordPaperAttempt(paperId, timeTakenSeconds.coerceAtLeast(0), now)
+        val paper = paperDao.getPaperByIdSync(paperId)
+        if (paper != null && paper.subjectId > 0L) {
+            subjectDao.updateLastPractisedAt(paper.subjectId, now)
+        }
     }
 
     suspend fun updatePaperLastPage(paperId: Long, lastPage: Int) {
@@ -964,6 +990,14 @@ class StudyVaultRepository(private val database: AppDatabase) {
         val now = System.currentTimeMillis()
         val safeElapsed = timeTakenSeconds.coerceAtLeast(0)
         questionDao.updateQuestionAttemptSummary(questionId, safeElapsed, now)
+        questionDao.markQuestionPractisedAt(questionId, now)
+        val q = questionDao.getQuestionByIdSync(questionId)
+        val resolvedSubjectId = if (q != null) {
+            if (q.subjectId > 0L) q.subjectId else (topicDao.getTopicByIdSync(q.topicId)?.subjectId ?: 0L)
+        } else 0L
+        if (resolvedSubjectId > 0L) {
+            subjectDao.updateLastPractisedAt(resolvedSubjectId, now)
+        }
         questionAttemptDao.insertAttempt(
             QuestionAttemptEntity(
                 questionId = questionId,
@@ -1753,5 +1787,12 @@ class StudyVaultRepository(private val database: AppDatabase) {
         trashedNotes.forEach { n ->
             n.getAttachments().forEach { PdfPrefsManager.deleteDocumentPrefs(context, it.id) }
         }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "studyvault_prefs"
+        private const val KEY_LEGACY_DONE_MIGRATED = "done_prefs_migrated_v23"
+        private const val LEGACY_PRACTICE_DONE_PREFS = "studyvault_practice_done_prefs"
+        private const val KEY_LEGACY_DONE_IDS = "done_question_ids"
     }
 }
