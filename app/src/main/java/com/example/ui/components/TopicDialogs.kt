@@ -33,7 +33,7 @@ import com.example.ui.theme.pickFurthestUnusedColor
 @Composable
 fun AddEditTopicDialog(
     initialTopic: TopicEntity? = null,
-    existingTopicColors: Set<Long> = emptySet(),
+    existingTopicColors: Collection<Long> = emptyList(),
     previousTopicColor: Long? = null,
     onDismiss: () -> Unit,
     onConfirm: (name: String, color: Long) -> Unit
@@ -84,7 +84,7 @@ fun AddEditTopicDialog(
                     selectedColor = selectedColor,
                     onColorSelected = { selectedColor = it },
                     label = "Topic Color",
-                    usedColors = existingTopicColors,
+                    usedColors = existingTopicColors.toSet(),
                     editableOwnColor = initialTopic?.color
                 )
             }

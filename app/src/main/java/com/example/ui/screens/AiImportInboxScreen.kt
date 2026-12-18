@@ -804,6 +804,21 @@ private fun AiInboxResultRow(
                     }
                 }
                 if (result.needsCheck) {
+                    if (result.checkMessage?.startsWith("Contains Question ") == true) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = LightAmber,
+                            modifier = Modifier.testTag("ai_inbox_needs_attention_${result.id}")
+                        ) {
+                            Text(
+                                text = "Needs attention",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = OnAmberText,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = LightAmber,

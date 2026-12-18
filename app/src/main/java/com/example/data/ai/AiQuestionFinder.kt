@@ -142,6 +142,101 @@ object AiQuestionFinder {
     }
 
     /**
+     * Splits a job prompt (and optional explicit chip list [promptRequestsJson]) into ordered
+     * individual requests so multiple questions/topics never get merged into one request or cut.
+     */
+    fun parseRequestedQuestions(
+        promptText: String,
+        promptRequestsJson: String? = null
+    ): List<String> {
+        val explicitChips = com.example.data.local.entity.AiImportJobEntity
+            .decodePromptRequests(promptRequestsJson)
+        if (explicitChips.isNotEmpty()) {
+            val expanded = mutableListOf<String>()
+            for (chip in explicitChips) {
+                val numberItems = parseNumberOnlyRequest(chip)
+                if (numberItems.size >= 2) {
+                    expanded.addAll(numberItems)
+                } else if (numberItems.size == 1 && isNumberOnlyRequest(chip)) {
+                    expanded.add(numberItems.single())
+                } else {
+                    expanded.add(chip)
+                }
+            }
+            return expanded.distinct()
+        }
+
+        val trimmed = promptText.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val pureNumberItems = parseNumberOnlyRequest(trimmed)
+        if (pureNumberItems.isNotEmpty()) {
+            return pureNumberItems
+        }
+
+        // Split on newlines, semicolons, or commas into individual items,
+        // and expand any number-only token inside mixed lists (e.g. "1 to 3, Kinematics").
+        val rawSegments = trimmed.split(Regex("""[\n;,]+"""))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        val out = mutableListOf<String>()
+        for (segment in rawSegments) {
+            val segNumbers = parseNumberOnlyRequest(segment)
+            if (segNumbers.isNotEmpty()) {
+                out.addAll(segNumbers)
+            } else {
+                // Handle mixed conjunctions like "Question 1 and Question 2" or "Q1 and Projectile motion"
+                val conjParts = segment.split(Regex("""(?i)\s+(?:and|&)\s+"""))
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (conjParts.size >= 2 && conjParts.any { parseNumberOnlyRequest(it).isNotEmpty() }) {
+                    for (part in conjParts) {
+                        val subNums = parseNumberOnlyRequest(part)
+                        if (subNums.isNotEmpty()) out.addAll(subNums) else out.add(part)
+                    }
+                } else {
+                    out.add(segment)
+                }
+            }
+        }
+        return out.distinct()
+    }
+
+    /**
+     * Checks if [result] belongs to the requested chip [requestedLabel],
+     * matching explicit `requestText` when recorded or question label otherwise.
+     */
+    fun matchesRequestedResult(
+        result: com.example.data.local.entity.AiImportResultEntity,
+        requestedLabel: String
+    ): Boolean {
+        val reqText = result.requestText?.trim().orEmpty()
+        if (reqText.isNotEmpty()) {
+            if (reqText.equals(requestedLabel.trim(), ignoreCase = true)) return true
+            if (matchesRequestedQuestionLabel(reqText, requestedLabel)) return true
+        }
+        return matchesRequestedQuestionLabel(result.questionLabel, requestedLabel)
+    }
+
+    /**
+     * Returns true when [resultLabel] (e.g. "Question 1", "Question 1 (1 of 2)", or "1.2")
+     * corresponds to the requested question chip label [requestedLabel] (e.g. "Question 1", "1.2").
+     */
+    fun matchesRequestedQuestionLabel(resultLabel: String, requestedLabel: String): Boolean {
+        val cleanRes = resultLabel.trim()
+        val cleanReq = requestedLabel.trim()
+        if (cleanRes.isEmpty() || cleanReq.isEmpty()) return false
+        if (cleanRes.equals(cleanReq, ignoreCase = true)) return true
+        if (cleanRes.startsWith("$cleanReq (", ignoreCase = true)) return true
+        val resWithoutMultiSuffix = cleanRes.replace(Regex("""\s*\(\d+\s+of\s+\d+\)$""", RegexOption.IGNORE_CASE), "").trim()
+        if (resWithoutMultiSuffix.equals(cleanReq, ignoreCase = true)) return true
+        val resTarget = parseLabelTarget(resWithoutMultiSuffix)
+        val reqTarget = parseLabelTarget(cleanReq)
+        return resTarget != null && reqTarget != null && resTarget == reqTarget
+    }
+
+    /**
      * Checks if [line] is a main question heading for question [n] (Rule 5a).
      */
     fun isMainQuestionHeading(line: PaperTextLine, n: Int): Boolean {
@@ -511,6 +606,8 @@ object AiQuestionFinder {
         val headingIndices = findHeadingIndicesForMainQuestion(allLines, mainN)
         if (headingIndices.isEmpty()) return emptyList()
 
+        val foreignHeadingByLineIdx = collectForeignHeadingMap(allLines, excludeN = mainN)
+
         val isDuplicate = headingIndices.size > 1
         val baseDisplayLabel = subTarget ?: "Question $mainN"
 
@@ -522,7 +619,8 @@ object AiQuestionFinder {
                 mainN = mainN,
                 subTarget = subTarget,
                 headingIndex = headingIdx,
-                cutAutomatically = cutAutomatically
+                cutAutomatically = cutAutomatically,
+                foreignHeadingByLineIdx = foreignHeadingByLineIdx
             )
         }
 
@@ -535,6 +633,48 @@ object AiQuestionFinder {
         }
     }
 
+    private fun collectForeignHeadingMap(
+        allLines: List<PaperTextLine>,
+        excludeN: Int
+    ): Map<Int, Int> {
+        val map = LinkedHashMap<Int, Int>()
+        for (qNum in 1..25) {
+            if (qNum == excludeN) continue
+            val indices = findHeadingIndicesForMainQuestion(allLines, qNum)
+            for (idx in indices) {
+                map.putIfAbsent(idx, qNum)
+            }
+        }
+        return map
+    }
+
+    private fun detectAnyOtherMainHeadingAt(
+        allLines: List<PaperTextLine>,
+        lineIndex: Int,
+        mainN: Int,
+        foreignHeadingByLineIdx: Map<Int, Int>
+    ): Int? {
+        foreignHeadingByLineIdx[lineIndex]?.let { return it }
+        val line = allLines[lineIndex]
+        if (isMainQuestionHeading(line, mainN + 1)) return mainN + 1
+        // Also catch any strict standalone QUESTION/VRAAG/Q heading for another question number
+        // that might not have appeared in 1..25 clusters (e.g. Q6 after Q4 when Q5 wasn't present).
+        val clean = line.text.trimStart { !it.isLetterOrDigit() }.trim()
+        val words = clean.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val isShortOrAllCaps = words.size <= 5 || clean.filter { it.isLetter() }.let { letters ->
+            letters.isNotEmpty() && letters.all { it.isUpperCase() }
+        }
+        if (isShortOrAllCaps) {
+            for (otherN in 1..25) {
+                if (otherN == mainN) continue
+                if (isMainQuestionHeading(line, otherN)) {
+                    return otherN
+                }
+            }
+        }
+        return null
+    }
+
     private fun locateQuestionSpanForHeading(
         allLines: List<PaperTextLine>,
         pages: List<PaperPageText>,
@@ -542,18 +682,20 @@ object AiQuestionFinder {
         mainN: Int,
         subTarget: String?,
         headingIndex: Int,
-        cutAutomatically: Boolean
+        cutAutomatically: Boolean,
+        foreignHeadingByLineIdx: Map<Int, Int>
     ): LocatedQuestionSpan? {
         if (headingIndex !in allLines.indices) return null
         val heading = allLines[headingIndex]
 
-        // Find end of main question: first later heading of question n+1 or a stop line (Rules 5a/5b).
+        // Find end of main question: first later heading of ANY other question number or a stop line (Rules 5a/5b + cross-question safety).
         var endIdxOfMain = allLines.lastIndex
         var nextLineOfMain: PaperTextLine? = null
 
         for (i in (headingIndex + 1) until allLines.size) {
             val line = allLines[i]
-            if (isMainQuestionHeading(line, mainN + 1) || isStopLine(line.text)) {
+            val foreignN = detectAnyOtherMainHeadingAt(allLines, i, mainN, foreignHeadingByLineIdx)
+            if (foreignN != null || isStopLine(line.text)) {
                 nextLineOfMain = line
                 endIdxOfMain = (i - 1).coerceAtLeast(headingIndex)
                 break
@@ -561,7 +703,7 @@ object AiQuestionFinder {
         }
 
         if (subTarget == null) {
-            return buildLocatedSpan(
+            val rawSpan = buildLocatedSpan(
                 label = "Question $mainN",
                 allLines = allLines,
                 pages = pages,
@@ -570,6 +712,20 @@ object AiQuestionFinder {
                 nextLine = nextLineOfMain,
                 docPageCount = docPageCount,
                 cutAutomatically = cutAutomatically
+            )
+            return verifyAndTrimForeignQuestionHeading(
+                doc = ExtractedPaperDocument(
+                    isPdf = true,
+                    contentHash = "",
+                    pageCount = docPageCount,
+                    usedOcr = pages.any { it.usedOcr },
+                    pages = pages,
+                    lineById = allLines.associateBy { it.id }
+                ),
+                span = rawSpan,
+                targetLabel = "Question $mainN",
+                cutAutomatically = cutAutomatically,
+                precomputedForeignMap = foreignHeadingByLineIdx
             )
         }
 
@@ -627,7 +783,7 @@ object AiQuestionFinder {
             }
         }
 
-        return buildLocatedSpan(
+        val rawSubSpan = buildLocatedSpan(
             label = subTarget,
             allLines = allLines,
             pages = pages,
@@ -636,6 +792,20 @@ object AiQuestionFinder {
             nextLine = nextLine,
             docPageCount = docPageCount,
             cutAutomatically = cutAutomatically
+        )
+        return verifyAndTrimForeignQuestionHeading(
+            doc = ExtractedPaperDocument(
+                isPdf = true,
+                contentHash = "",
+                pageCount = docPageCount,
+                usedOcr = pages.any { it.usedOcr },
+                pages = pages,
+                lineById = allLines.associateBy { it.id }
+            ),
+            span = rawSubSpan,
+            targetLabel = subTarget,
+            cutAutomatically = cutAutomatically,
+            precomputedForeignMap = foreignHeadingByLineIdx
         )
     }
 
@@ -842,6 +1012,116 @@ object AiQuestionFinder {
             isWholePages = !cutAutomatically,
             isCutUncertain = uncertain,
             uncertainReason = uncertainReason
+        )
+    }
+
+    /**
+     * Safety check on EVERY cut (question and memo):
+     * If the cut contains the heading of a different question number N:
+     * 1) Cut cleanly before that heading when possible;
+     * 2) Otherwise mark the span uncertain with reason "Contains Question N".
+     */
+    fun verifyAndTrimForeignQuestionHeading(
+        doc: ExtractedPaperDocument,
+        span: LocatedQuestionSpan,
+        targetLabel: String = span.label,
+        cutAutomatically: Boolean = !span.isWholePages,
+        precomputedForeignMap: Map<Int, Int>? = null
+    ): LocatedQuestionSpan {
+        val allLines = doc.pages.flatMap { it.lines }
+        if (allLines.isEmpty()) return span
+
+        val targetClean = targetLabel.replace(Regex("""\s*\(\d+\s+of\s+\d+\)$""", RegexOption.IGNORE_CASE), "").trim()
+        val labelClean = span.label.replace(Regex("""\s*\(\d+\s+of\s+\d+\)$""", RegexOption.IGNORE_CASE), "").trim()
+        val mainN = parseLabelTarget(labelClean)?.first ?: parseLabelTarget(targetClean)?.first
+            ?: return span
+
+        val startIdx = allLines.indexOfFirst { it.id == span.startLine.id }.takeIf { it >= 0 } ?: return span
+        val nextIdxExclusive = span.nextLine?.id?.let { nId ->
+            allLines.indexOfFirst { it.id == nId }.takeIf { it > startIdx }
+        } ?: allLines.size
+
+        val foreignMap = precomputedForeignMap ?: collectForeignHeadingMap(allLines, excludeN = mainN)
+
+        fun isInsideActiveVisualSlice(line: PaperTextLine): Boolean {
+            if (line.page !in span.startPage..span.endPage) return false
+            if (span.isWholePages) return false
+            val sliceTop = if (line.page == span.startPage) span.startYFraction else 0f
+            val sliceBottom = if (line.page == span.endPage) span.endYFraction else 1f
+            val midY = (line.top + line.bottom) * 0.5f
+            return midY >= sliceTop + 0.005f && midY <= sliceBottom - 0.005f
+        }
+
+        // Skip bilingual second heading belonging to startLine's own question cluster
+        val firstForeignEntry = allLines.indices
+            .asSequence()
+            .filter { idx ->
+                val line = allLines[idx]
+                val inLineSpan = idx > startIdx && idx < nextIdxExclusive
+                val inVisualSlice = idx != startIdx && isInsideActiveVisualSlice(line)
+                inLineSpan || inVisualSlice
+            }
+            .mapNotNull { idx ->
+                detectAnyOtherMainHeadingAt(allLines, idx, mainN, foreignMap)?.let { otherN ->
+                    idx to otherN
+                }
+            }
+            .firstOrNull()
+            ?: return span
+
+        val (foreignIdx, foreignN) = firstForeignEntry
+        val foreignLine = allLines[foreignIdx]
+
+        // Can we cleanly cut BEFORE foreignLine?
+        val canCutBefore = cutAutomatically &&
+            foreignIdx > startIdx &&
+            (foreignLine.page > span.startLine.page ||
+                (foreignLine.page == span.startLine.page && foreignLine.top > (span.startLine.top + 0.015f)))
+
+        if (canCutBefore) {
+            val trimmedSpan = buildLocatedSpan(
+                label = span.label,
+                allLines = allLines,
+                pages = doc.pages,
+                startLine = span.startLine,
+                endLine = allLines[(foreignIdx - 1).coerceAtLeast(startIdx)],
+                nextLine = foreignLine,
+                docPageCount = doc.pageCount,
+                cutAutomatically = true
+            )
+            // Verify the trimmed slice itself doesn't still visually include a foreign heading
+            val stillContainsForeign = allLines.indices.any { idx ->
+                val line = allLines[idx]
+                val detected = detectAnyOtherMainHeadingAt(allLines, idx, mainN, foreignMap)
+                if (detected == null) {
+                    false
+                } else {
+                    val trimmedNextIdx = trimmedSpan.nextLine?.id?.let { nid ->
+                        allLines.indexOfFirst { it.id == nid }
+                    } ?: allLines.size
+                    val inSpanAfter = idx > startIdx && idx < trimmedNextIdx
+                    val inVisualAfter = idx != startIdx &&
+                        line.page in trimmedSpan.startPage..trimmedSpan.endPage &&
+                        run {
+                            val st = if (line.page == trimmedSpan.startPage) trimmedSpan.startYFraction else 0f
+                            val sb = if (line.page == trimmedSpan.endPage) trimmedSpan.endYFraction else 1f
+                            val mid = (line.top + line.bottom) * 0.5f
+                            mid >= st + 0.005f && mid <= sb - 0.005f
+                        }
+                    inSpanAfter || inVisualAfter
+                }
+            }
+            if (!stillContainsForeign) {
+                return trimmedSpan.copy(
+                    isCutUncertain = trimmedSpan.isCutUncertain || span.isCutUncertain,
+                    uncertainReason = trimmedSpan.uncertainReason ?: span.uncertainReason
+                )
+            }
+        }
+
+        return span.copy(
+            isCutUncertain = true,
+            uncertainReason = "Contains Question $foreignN"
         )
     }
 

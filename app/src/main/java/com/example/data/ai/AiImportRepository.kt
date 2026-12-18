@@ -254,11 +254,22 @@ class AiImportRepository(
         topicId: Long,
         promptText: String,
         draftPapers: List<StagedPaperDraftInput>,
-        enqueueWorker: Boolean = true
+        enqueueWorker: Boolean = true,
+        promptRequests: List<String> = emptyList()
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val topicName = database.topicDao().getTopicByIdSync(topicId)?.name.orEmpty().trim()
-            val effectivePrompt = promptText.trim().ifEmpty { topicName }
+            val cleanedChips = promptRequests.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val encodedRequestsJson = if (cleanedChips.isNotEmpty()) {
+                AiImportJobEntity.encodePromptRequests(cleanedChips)
+            } else {
+                null
+            }
+            val effectivePrompt = when {
+                cleanedChips.isNotEmpty() -> cleanedChips.joinToString(", ")
+                promptText.trim().isNotEmpty() -> promptText.trim()
+                else -> topicName
+            }
             if (effectivePrompt.isBlank()) {
                 throw IllegalArgumentException("Enter what you want to find.")
             }
@@ -268,8 +279,12 @@ class AiImportRepository(
             if (draftPapers.size > 50) {
                 throw IllegalArgumentException("You can queue up to 50 papers per batch.")
             }
-            val isNumberOnly = AiQuestionFinder.isNumberOnlyRequest(effectivePrompt)
-            if (!isNumberOnly && !AiKeyStoreManager.hasApiKey(context)) {
+            val parsedRequests = AiQuestionFinder.parseRequestedQuestions(
+                promptText = effectivePrompt,
+                promptRequestsJson = encodedRequestsJson
+            ).ifEmpty { listOf(effectivePrompt) }
+            val allNumberOnly = parsedRequests.all { AiQuestionFinder.isNumberOnlyRequest(it) }
+            if (!allNumberOnly && !AiKeyStoreManager.hasApiKey(context)) {
                 throw IllegalStateException("Add your Gemini key in Settings > AI import first.")
             }
 
@@ -312,7 +327,8 @@ class AiImportRepository(
                         status = AiImportJobEntity.STATUS_QUEUED,
                         statusMessage = initialJobMessage,
                         totalPapers = dedupedPapers.size,
-                        completedPapers = 0
+                        completedPapers = 0,
+                        promptRequestsJson = encodedRequestsJson
                     )
                 )
                 val paperEntities = dedupedPapers.mapIndexed { idx, pair ->
@@ -571,6 +587,7 @@ class AiImportRepository(
     suspend fun retryFailedPaper(paperId: Long, enqueueWorker: Boolean = true) = withContext(Dispatchers.IO) {
         val paper = aiImportDao.getPaperByIdSync(paperId) ?: return@withContext
         getGeminiClient().clearCancelledInFlightFlag(paper.jobId)
+        aiImportDao.deleteNonAcceptedResultsForPaper(paperId)
         aiImportDao.resetPaperForRetry(paperId)
         aiImportDao.updateJobStatusFull(
             jobId = paper.jobId,
@@ -650,228 +667,26 @@ class AiImportRepository(
                 AiKeyStoreManager.getSelectedModelId(context).ifBlank { "gemini-2.5-flash" }
             }
 
+            val subjectName = database.subjectDao().getSubjectByIdSync(job.subjectId)?.name ?: "School subject"
             val topicName = database.topicDao().getTopicByIdSync(job.topicId)?.name.orEmpty().trim()
             val effectiveJobRequest = job.promptText.trim().ifEmpty { topicName.ifEmpty { "General" } }
-            val isNumberOnlyJob = AiQuestionFinder.isNumberOnlyRequest(effectiveJobRequest)
+            val requestedItems = AiQuestionFinder.parseRequestedQuestions(
+                promptText = effectiveJobRequest,
+                promptRequestsJson = job.promptRequestsJson
+            ).ifEmpty { listOf(effectiveJobRequest) }
+            val isMultiRequestJob = requestedItems.size > 1
 
-            if (isNumberOnlyJob) {
-                val parsedLabels = AiQuestionFinder.parseNumberOnlyRequest(effectiveJobRequest)
-                var stoppedEarly = false
-                for ((index, paper) in papers.withIndex()) {
-                    job = aiImportDao.getJobByIdSync(job.id) ?: run {
-                        stoppedEarly = true
-                        break
-                    }
-                    if (job.isCancelled || job.deletedAt != null || job.status == AiImportJobEntity.STATUS_CANCELLED) {
-                        stoppedEarly = true
-                        break
-                    }
-                    if (job.pauseRequested) {
-                        aiImportDao.updateJobStatusFull(
-                            jobId = job.id,
-                            status = AiImportJobEntity.STATUS_PAUSED_USER,
-                            statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
-                            pausedUntilEpochMs = null
-                        )
-                        stoppedEarly = true
-                        break
-                    }
-                    if (paper.status != AiImportPaperEntity.STATUS_WAITING) {
-                        continue
-                    }
+            // Papers already in a terminal state at job start (e.g. non-retried papers on retryFailedPaper)
+            val initiallyFinishedPaperIds = papers
+                .filter { it.status != AiImportPaperEntity.STATUS_WAITING }
+                .mapTo(HashSet()) { it.id }
+            val unrecoverableFailedPaperIds = HashSet<Long>()
+            val wholePagesHandledPaperIds = HashSet<Long>()
+            val loadedDocsByPaperId = HashMap<Long, Pair<ExtractedPaperDocument, ExtractedPaperDocument?>>()
+            val paperUsedTesseractAny = HashMap<Long, Boolean>()
+            val paperExtraNotes = HashMap<Long, MutableList<String>>()
+            val paperErrorMessages = HashMap<Long, String>()
 
-                    val readMsg = "Reading on your phone, paper ${index + 1} of $total"
-                    aiImportDao.updateJobStatus(
-                        jobId = job.id,
-                        status = AiImportJobEntity.STATUS_RUNNING,
-                        statusMessage = readMsg
-                    )
-                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_READING, null, null)
-                    onReadProgress(index + 1, total, readMsg)
-
-                    val readOutcome = runCatching {
-                        readPaperDocs(paper) { done, totalPages ->
-                            val pageMsg = "Reading on your phone ($done/$totalPages pages)"
-                            aiImportDao.updateJobStatus(
-                                jobId = job.id,
-                                status = AiImportJobEntity.STATUS_RUNNING,
-                                statusMessage = pageMsg
-                            )
-                            onReadProgress(index + 1, total, pageMsg)
-                        }
-                    }
-                    if (readOutcome.isFailure) {
-                        val err = readOutcome.exceptionOrNull()
-                        if (err is CancellationException) throw err
-                        val errMsg = when (err) {
-                            is LockedPdfException -> "This PDF is locked"
-                            is DamagedPdfException -> "This PDF can't be opened"
-                            else -> sanitizeNoThinking(err?.localizedMessage) ?: "Could not read this paper on your phone."
-                        }
-                        aiImportDao.updatePaperStatusWithFound(
-                            paperId = paper.id,
-                            status = AiImportPaperEntity.STATUS_FAILED,
-                            errorMessage = errMsg,
-                            notes = paper.notes,
-                            foundCount = 0
-                        )
-                        aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                        continue
-                    }
-
-                    val postReadJob = aiImportDao.getJobByIdSync(job.id)
-                    if (postReadJob == null || postReadJob.isCancelled || postReadJob.deletedAt != null || postReadJob.status == AiImportJobEntity.STATUS_CANCELLED) {
-                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                        stoppedEarly = true
-                        break
-                    }
-
-                    val (qDoc, mDoc) = readOutcome.getOrThrow()
-                    if (qDoc.fallbackWholePagesOnly && qDoc.lineById.isEmpty()) {
-                        aiImportDao.updatePaperOutlineSummary(paper.id, "Whole pages (check cut)")
-                        handleWholePagesFallback(job, paper, qDoc, mDoc)
-                        recordPaperReadStats(paper.id, qDoc, mDoc)
-                        aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                        continue
-                    }
-
-                    val qOutline = AiQuestionFinder.extractPaperOutline(qDoc)
-                    aiImportDao.updatePaperOutlineSummary(
-                        paper.id,
-                        AiQuestionFinder.formatOutlineSummary(qOutline)
-                    )
-                    if (!qDoc.fallbackWholePagesOnly && qOutline.isEmpty()) {
-                        recordPaperReadStats(paper.id, qDoc, mDoc)
-                        AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
-                        aiImportDao.updatePaperStatusWithFound(
-                            paperId = paper.id,
-                            status = AiImportPaperEntity.STATUS_FAILED,
-                            errorMessage = "Couldn't find questions",
-                            notes = paper.notes,
-                            foundCount = 0
-                        )
-                        aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                        continue
-                    }
-
-                    onProgress(index + 1, total, paper.displayName)
-                    handleNumberOnlyPaper(
-                        job = job,
-                        paper = paper,
-                        labels = parsedLabels,
-                        qDoc = qDoc,
-                        mDoc = mDoc
-                    )
-                    aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-
-                    val postPaperJob = aiImportDao.getJobByIdSync(job.id)
-                    if (postPaperJob == null || postPaperJob.isCancelled || postPaperJob.deletedAt != null || postPaperJob.status == AiImportJobEntity.STATUS_CANCELLED) {
-                        stoppedEarly = true
-                        break
-                    }
-                    if (postPaperJob.pauseRequested) {
-                        aiImportDao.updateJobStatusFull(
-                            jobId = job.id,
-                            status = AiImportJobEntity.STATUS_PAUSED_USER,
-                            statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
-                            pausedUntilEpochMs = null
-                        )
-                        stoppedEarly = true
-                        break
-                    }
-                }
-
-                if (!stoppedEarly) {
-                    val updatedJob = aiImportDao.getJobByIdSync(job.id)
-                    if (updatedJob != null && !updatedJob.isCancelled && updatedJob.deletedAt == null) {
-                        val finalPapers = aiImportDao.getPapersForJobSync(job.id)
-                        val finishedCount = finalPapers.count {
-                            it.status == AiImportPaperEntity.STATUS_DONE ||
-                                it.status == AiImportPaperEntity.STATUS_NOTHING_FOUND ||
-                                it.status == AiImportPaperEntity.STATUS_NEEDS_CHECK ||
-                                it.status == AiImportPaperEntity.STATUS_FAILED
-                        }
-                        val failedCount = finalPapers.count { it.status == AiImportPaperEntity.STATUS_FAILED }
-                        val pendingResults = aiImportDao.countPendingResultsForJobSync(job.id)
-                        val summaryMsg = when {
-                            failedCount > 0 -> "Needs attention"
-                            pendingResults > 0 -> if (pendingResults == 1) "1 result to review" else "$pendingResults results to review"
-                            else -> "Nothing found"
-                        }
-                        aiImportDao.updateJobCompletedPapers(job.id, finishedCount)
-                        aiImportDao.updateJobStatusFull(
-                            jobId = job.id,
-                            status = AiImportJobEntity.STATUS_COMPLETED,
-                            statusMessage = summaryMsg,
-                            pausedUntilEpochMs = null
-                        )
-                        if (pendingResults > 0) {
-                            AiImportNotificationManager.postJobReadyNotification(
-                                context = context,
-                                subjectId = updatedJob.subjectId,
-                                jobId = updatedJob.id,
-                                promptText = updatedJob.promptText,
-                                pendingCount = pendingResults
-                            )
-                        }
-                    }
-                }
-                continue
-            }
-
-            // Check network allowance: if offline, read waiting papers locally on device
-            // and save lines in Room, then pause with STATUS_PAUSED_NETWORK.
-            val initialNetCheck = networkChecker()
-            if (!initialNetCheck.allowed) {
-                var stoppedWhileOffline = false
-                for ((index, paper) in papers.withIndex()) {
-                    val curJob = aiImportDao.getJobByIdSync(job.id)
-                    if (curJob == null || curJob.isCancelled || curJob.deletedAt != null || curJob.status == AiImportJobEntity.STATUS_CANCELLED) {
-                        stoppedWhileOffline = true
-                        break
-                    }
-                    if (paper.status != AiImportPaperEntity.STATUS_WAITING) continue
-                    val readMsg = "Reading on your phone, paper ${index + 1} of $total"
-                    aiImportDao.updateJobStatus(
-                        jobId = job.id,
-                        status = AiImportJobEntity.STATUS_RUNNING,
-                        statusMessage = readMsg
-                    )
-                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_READING, null, null)
-                    onReadProgress(index + 1, total, readMsg)
-
-                    readPaperDocs(paper)
-                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                }
-
-                val postOfflineJob = aiImportDao.getJobByIdSync(job.id)
-                if (stoppedWhileOffline || postOfflineJob == null || postOfflineJob.isCancelled || postOfflineJob.deletedAt != null || postOfflineJob.status == AiImportJobEntity.STATUS_CANCELLED) {
-                    continue
-                }
-
-                aiImportDao.updateJobStatusFull(
-                    jobId = job.id,
-                    status = AiImportJobEntity.STATUS_PAUSED_NETWORK,
-                    statusMessage = initialNetCheck.reason ?: AiImportJobEntity.MESSAGE_WAITING_INTERNET,
-                    pausedUntilEpochMs = null
-                )
-                return@withLock JobQueueExecutionOutcome.RetryWhenNetworkAvailable
-            }
-
-            if (apiKey.isEmpty()) {
-                aiImportDao.getRunnableJobsSync().forEach { activeJob ->
-                    aiImportDao.updateJobStatusFull(
-                        jobId = activeJob.id,
-                        status = AiImportJobEntity.STATUS_PAUSED_KEY,
-                        statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
-                        pausedUntilEpochMs = null
-                    )
-                }
-                return@withLock JobQueueExecutionOutcome.Done
-            }
-
-            // Read-ahead pipeline on single background thread (readingDispatcher):
-            // While one paper waits for Gemini, phone reads ahead the next 2 papers so Gemini never waits.
             val readAheadJobs = HashMap<Long, Deferred<Pair<ExtractedPaperDocument, ExtractedPaperDocument?>>>()
             var stoppedJobEarly = false
 
@@ -899,417 +714,670 @@ class AiImportRepository(
                         }
                     }
 
-                    for ((index, paper) in papers.withIndex()) {
-                        job = aiImportDao.getJobByIdSync(job.id) ?: run {
-                            stoppedJobEarly = true
-                            break
+                    suspend fun finalizePaperAfterAllRequests(paper: AiImportPaperEntity) {
+                        if (paper.id in initiallyFinishedPaperIds ||
+                            paper.id in unrecoverableFailedPaperIds ||
+                            paper.id in wholePagesHandledPaperIds
+                        ) {
+                            return
                         }
-                        if (job.isCancelled || job.deletedAt != null || job.status == AiImportJobEntity.STATUS_CANCELLED) {
-                            stoppedJobEarly = true
-                            break
-                        }
-                        if (job.pauseRequested) {
-                            aiImportDao.updateJobStatusFull(
-                                jobId = job.id,
-                                status = AiImportJobEntity.STATUS_PAUSED_USER,
-                                statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
-                                pausedUntilEpochMs = null
-                            )
-                            stoppedJobEarly = true
-                            break
-                        }
-                        if (paper.status != AiImportPaperEntity.STATUS_WAITING) {
-                            continue
-                        }
+                        val (qDoc, mDoc) = loadedDocsByPaperId[paper.id] ?: return
+                        val allPaperResults = aiImportDao.getAllResultsForPaperSync(paper.id)
+                        val foundResultsCount = allPaperResults.count { !it.hasPageError }
+                        val anyNeedsCheck = allPaperResults.any { it.needsCheck }
+                        val fatalReqError = paperErrorMessages[paper.id]
+                        val anyNonAcceptedNotFoundError = allPaperResults.any { it.hasPageError }
 
-                        val netCheck = networkChecker()
-                        if (!netCheck.allowed) {
-                            aiImportDao.updateJobStatusFull(
-                                jobId = job.id,
-                                status = AiImportJobEntity.STATUS_PAUSED_NETWORK,
-                                statusMessage = netCheck.reason ?: AiImportJobEntity.MESSAGE_WAITING_INTERNET,
-                                pausedUntilEpochMs = null
-                            )
-                            return@supervisorScope JobQueueExecutionOutcome.RetryWhenNetworkAvailable
-                        }
-
-                        // Pre-read ahead the next 2 waiting papers on single background thread!
-                        val upcomingWaiting = papers.drop(index + 1).filter { it.status == AiImportPaperEntity.STATUS_WAITING }
-                        upcomingWaiting.take(2).forEach { schedulePaperRead(it) }
-
-                        // Current paper: ensure scheduled & get extracted docs
-                        activeProgressPaperId = paper.id
-                        activeProgressPaperIdx = index + 1
-                        val readMsg = "Reading on your phone, paper ${index + 1} of $total"
-                        val deferred = schedulePaperRead(paper)
-                        if (!deferred.isCompleted) {
-                            aiImportDao.updateJobStatus(
-                                jobId = job.id,
-                                status = AiImportJobEntity.STATUS_RUNNING,
-                                statusMessage = readMsg
-                            )
-                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_READING, null, paper.notes)
-                            onReadProgress(index + 1, total, readMsg)
-                        }
-
-                        val readOutcome = runCatching { deferred.await() }
-                        if (readOutcome.isFailure) {
-                            val err = readOutcome.exceptionOrNull()
-                            if (err is CancellationException) throw err
-                            val errMsg = when (err) {
-                                is LockedPdfException -> "This PDF is locked"
-                                is DamagedPdfException -> "This PDF can't be opened"
-                                else -> sanitizeNoThinking(err?.localizedMessage) ?: "Could not read this paper on your phone."
-                            }
-                            aiImportDao.updatePaperStatusWithFound(
-                                paperId = paper.id,
-                                status = AiImportPaperEntity.STATUS_FAILED,
-                                errorMessage = errMsg,
-                                notes = paper.notes,
-                                foundCount = 0
-                            )
-                            aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                            continue
-                        }
-                        val postReadJob = aiImportDao.getJobByIdSync(job.id)
-                        if (postReadJob == null || postReadJob.isCancelled || postReadJob.deletedAt != null || postReadJob.status == AiImportJobEntity.STATUS_CANCELLED) {
-                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                            stoppedJobEarly = true
-                            break
-                        }
-                        val (qDoc, mDoc) = readOutcome.getOrThrow()
-
-                // Fallback whole pages check: if PDFBox or OCR failed to start and extracted 0 lines
-                if (qDoc.fallbackWholePagesOnly && qDoc.lineById.isEmpty()) {
-                    aiImportDao.updatePaperOutlineSummary(paper.id, "Whole pages (check cut)")
-                    handleWholePagesFallback(job, paper, qDoc, mDoc)
-                    recordPaperReadStats(paper.id, qDoc, mDoc)
-                    val doneCount = countTerminalPapers(job.id)
-                    aiImportDao.updateJobCompletedPapers(job.id, doneCount)
-                    continue
-                }
-
-                val qOutline = AiQuestionFinder.extractPaperOutline(qDoc)
-                aiImportDao.updatePaperOutlineSummary(
-                    paper.id,
-                    AiQuestionFinder.formatOutlineSummary(qOutline)
-                )
-                if (!qDoc.fallbackWholePagesOnly && qOutline.isEmpty()) {
-                    recordPaperReadStats(paper.id, qDoc, mDoc)
-                    AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
-                    aiImportDao.updatePaperStatusWithFound(
-                        paperId = paper.id,
-                        status = AiImportPaperEntity.STATUS_FAILED,
-                        errorMessage = "Couldn't find questions",
-                        notes = paper.notes,
-                        foundCount = 0
-                    )
-                    aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                    continue
-                }
-
-                // Section 3: Number-only requests make NO Gemini request
-                if (AiQuestionFinder.isNumberOnlyRequest(job.promptText)) {
-                    val labels = AiQuestionFinder.parseNumberOnlyRequest(job.promptText)
-                    handleNumberOnlyPaper(
-                        job = job,
-                        paper = paper,
-                        labels = labels,
-                        qDoc = qDoc,
-                        mDoc = mDoc
-                    )
-                    val doneCount = countTerminalPapers(job.id)
-                    aiImportDao.updateJobCompletedPapers(job.id, doneCount)
-                    continue
-                }
-
-                val subjectName = database.subjectDao().getSubjectByIdSync(job.subjectId)?.name ?: "School subject"
-                val topicName = database.topicDao().getTopicByIdSync(job.topicId)?.name ?: "General"
-                val effectiveRequest = job.promptText.trim().ifEmpty { topicName }
-
-                // Section 4: Cache Gemini's labels in Room per paper and request
-                val cached = aiImportDao.getCachedGeminiRequest(
-                    paperHash = qDoc.contentHash,
-                    requestText = effectiveRequest
-                )
-                if (cached != null) {
-                    val cachedItems = decodeCachedLabelsJson(cached.labelsJson)
-                    handleSuccessfulPaperResponse(
-                        job = job,
-                        paper = paper,
-                        locate = GeminiLocateResponse(items = cachedItems, notes = cached.notes.orEmpty()),
-                        qDoc = qDoc,
-                        mDoc = mDoc
-                    )
-                    val doneCount = countTerminalPapers(job.id)
-                    aiImportDao.updateJobCompletedPapers(job.id, doneCount)
-                    continue
-                }
-
-                onProgress(index + 1, total, paper.displayName)
-                aiImportDao.updateJobStatus(
-                    jobId = job.id,
-                    status = AiImportJobEntity.STATUS_RUNNING,
-                    statusMessage = "Asking Gemini, paper ${index + 1} of $total"
-                )
-                aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_ASKING_GEMINI, null, null)
-
-                val numberedPaperText = AiPdfCutLocator.formatPromptText(qDoc, mDoc)
-
-                var retryCount = 0
-                val maxRetries = 2
-                var invalidJsonRetryCount = 0
-                var modelFallbackAttempted = false
-                var finishedPaper = false
-
-                while (!finishedPaper) {
-                    job = aiImportDao.getJobByIdSync(job.id) ?: run {
-                        stoppedJobEarly = true
-                        break
-                    }
-                    if (job.isCancelled || job.deletedAt != null || job.status == AiImportJobEntity.STATUS_CANCELLED) {
-                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                        stoppedJobEarly = true
-                        break
-                    }
-                    if (job.pauseRequested) {
-                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                        aiImportDao.updateJobStatusFull(
-                            jobId = job.id,
-                            status = AiImportJobEntity.STATUS_PAUSED_USER,
-                            statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
-                            pausedUntilEpochMs = null
+                        recordPaperReadStats(
+                            paperId = paper.id,
+                            qDoc = qDoc,
+                            mDoc = mDoc,
+                            anyResultFoundByTesseract = paperUsedTesseractAny[paper.id] == true
                         )
-                        stoppedJobEarly = true
-                        break
-                    }
 
-                    val allowThinking = !AiKeyStoreManager.isThinkingUnsupportedForModel(context, currentModel)
-                    val response = client.analyzePaperText(
-                        apiKey = apiKey,
-                        modelId = currentModel,
-                        userRequest = effectiveRequest,
-                        numberedPaperText = numberedPaperText,
-                        subject = subjectName,
-                        topic = topicName,
-                        allowThinkingConfig = allowThinking,
-                        onThinkingConfigUnsupported = { unsupportedModel ->
-                            AiKeyStoreManager.markThinkingUnsupportedForModel(context, unsupportedModel)
-                        },
-                        jobId = job.id
-                    )
+                        val notesParts = (
+                            paperExtraNotes[paper.id].orEmpty() +
+                                listOfNotNull(paper.notes?.takeIf { it.isNotBlank() })
+                            ).distinct()
+                        val finalNote = notesParts.joinToString(" • ").takeIf { it.isNotBlank() }
 
-                    val postCallJob = aiImportDao.getJobByIdSync(job.id)
-                    if (response is GeminiAnalyzeResult.Cancelled || postCallJob == null || postCallJob.deletedAt != null) {
-                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                        stoppedJobEarly = true
-                        break
-                    }
-
-                    when (response) {
-                        is GeminiAnalyzeResult.Cancelled -> {
-                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                            stoppedJobEarly = true
-                            break
-                        }
-                        is GeminiAnalyzeResult.Success -> {
-                            aiImportDao.upsertCachedGeminiRequest(
-                                AiCachedGeminiRequestEntity(
-                                    paperHash = qDoc.contentHash,
-                                    requestText = effectiveRequest,
-                                    labelsJson = encodeLabelsJson(response.response.items),
-                                    notes = response.response.notes,
-                                    updatedAt = System.currentTimeMillis()
-                                )
-                            )
-                            handleSuccessfulPaperResponse(
-                                job = job,
-                                paper = paper,
-                                locate = response.response,
-                                qDoc = qDoc,
-                                mDoc = mDoc
-                            )
-                            val doneCount = countTerminalPapers(job.id)
-                            aiImportDao.updateJobCompletedPapers(job.id, doneCount)
-                            finishedPaper = true
-                        }
-
-                        is GeminiAnalyzeResult.InvalidJson -> {
-                            if (invalidJsonRetryCount < 1) {
-                                invalidJsonRetryCount++
-                                continue
-                            } else {
+                        when {
+                            fatalReqError != null && foundResultsCount == 0 && !anyNonAcceptedNotFoundError -> {
                                 aiImportDao.updatePaperStatusWithFound(
                                     paperId = paper.id,
                                     status = AiImportPaperEntity.STATUS_FAILED,
-                                    errorMessage = response.reason,
-                                    notes = null,
+                                    errorMessage = fatalReqError,
+                                    notes = finalNote,
                                     foundCount = 0
                                 )
-                                aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                                finishedPaper = true
+                            }
+                            anyNeedsCheck || fatalReqError != null -> {
+                                aiImportDao.updatePaperStatusWithFound(
+                                    paperId = paper.id,
+                                    status = AiImportPaperEntity.STATUS_NEEDS_CHECK,
+                                    errorMessage = fatalReqError,
+                                    notes = finalNote ?: "Check cut",
+                                    foundCount = foundResultsCount
+                                )
+                            }
+                            foundResultsCount > 0 -> {
+                                aiImportDao.updatePaperStatusWithFound(
+                                    paperId = paper.id,
+                                    status = AiImportPaperEntity.STATUS_DONE,
+                                    errorMessage = null,
+                                    notes = finalNote,
+                                    foundCount = foundResultsCount
+                                )
+                            }
+                            else -> {
+                                aiImportDao.updatePaperStatusWithFound(
+                                    paperId = paper.id,
+                                    status = AiImportPaperEntity.STATUS_NOTHING_FOUND,
+                                    errorMessage = null,
+                                    notes = finalNote ?: "Nothing found",
+                                    foundCount = 0
+                                )
                             }
                         }
+                        aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                    }
 
-                        is GeminiAnalyzeResult.PaperTooLong -> {
-                            aiImportDao.updatePaperStatusWithFound(
-                                paperId = paper.id,
-                                status = AiImportPaperEntity.STATUS_FAILED,
-                                errorMessage = response.reason,
-                                notes = null,
-                                foundCount = 0
-                            )
-                            aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                            finishedPaper = true
-                        }
+                    // Execute requests ONE AFTER ANOTHER:
+                    // Request 1 across all papers, then Request 2 across all papers, and so on.
+                    for ((reqIdx, reqItem) in requestedItems.withIndex()) {
+                        val isNumberOnlyReq = AiQuestionFinder.isNumberOnlyRequest(reqItem)
+                        val isLastRequest = reqIdx == requestedItems.lastIndex
 
-                        is GeminiAnalyzeResult.ModelUnavailable -> {
-                            if (!modelFallbackAttempted) {
-                                modelFallbackAttempted = true
-                                val refreshed = client.testKeyAndListModels(apiKey)
-                                if (refreshed is GeminiModelsResult.Success) {
-                                    val fallback = AiKeyStoreManager.selectNewestFlashModel(refreshed.models)
-                                    if (fallback != null && fallback.id != currentModel) {
-                                        currentModel = fallback.id
-                                        AiKeyStoreManager.recordModelAutoSwitch(context, fallback)
-                                        aiImportDao.updateJobModelId(job.id, currentModel)
+                        if (!isNumberOnlyReq) {
+                            val reqNetCheck = networkChecker()
+                            if (!reqNetCheck.allowed) {
+                                var stoppedWhileOffline = false
+                                for ((idx, offPaper) in papers.withIndex()) {
+                                    val curJob = aiImportDao.getJobByIdSync(job.id)
+                                    if (curJob == null || curJob.isCancelled || curJob.deletedAt != null || curJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                                        stoppedWhileOffline = true
+                                        break
+                                    }
+                                    if (offPaper.id in initiallyFinishedPaperIds ||
+                                        offPaper.id in unrecoverableFailedPaperIds ||
+                                        offPaper.id in wholePagesHandledPaperIds ||
+                                        loadedDocsByPaperId.containsKey(offPaper.id)
+                                    ) {
                                         continue
                                     }
-                                }
-                            }
-                            aiImportDao.updatePaperStatusWithFound(
-                                paperId = paper.id,
-                                status = AiImportPaperEntity.STATUS_FAILED,
-                                errorMessage = response.reason,
-                                notes = null,
-                                foundCount = 0
-                            )
-                            aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                            finishedPaper = true
-                        }
+                                    val readMsg = "Reading on your phone, paper ${idx + 1} of $total"
+                                    aiImportDao.updateJobStatus(
+                                        jobId = job.id,
+                                        status = AiImportJobEntity.STATUS_RUNNING,
+                                        statusMessage = readMsg
+                                    )
+                                    aiImportDao.updatePaperStatus(offPaper.id, AiImportPaperEntity.STATUS_READING, null, offPaper.notes)
+                                    onReadProgress(idx + 1, total, readMsg)
 
-                        is GeminiAnalyzeResult.RateLimited -> {
-                            if (response.isDailyQuota) {
-                                aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                                val (resumeAtMs, hhMm) = computeNextPacificMidnight(
-                                    nowEpochMs = nowProvider(),
-                                    localTimeZone = localTimeZone
+                                    readPaperDocs(offPaper)
+                                    aiImportDao.updatePaperStatus(offPaper.id, AiImportPaperEntity.STATUS_WAITING, null, offPaper.notes)
+                                }
+
+                                val postOfflineJob = aiImportDao.getJobByIdSync(job.id)
+                                if (stoppedWhileOffline || postOfflineJob == null || postOfflineJob.isCancelled || postOfflineJob.deletedAt != null || postOfflineJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                                    stoppedJobEarly = true
+                                    break
+                                }
+
+                                aiImportDao.updateJobStatusFull(
+                                    jobId = job.id,
+                                    status = AiImportJobEntity.STATUS_PAUSED_NETWORK,
+                                    statusMessage = reqNetCheck.reason ?: AiImportJobEntity.MESSAGE_WAITING_INTERNET,
+                                    pausedUntilEpochMs = null
                                 )
-                                val msg = "Daily limit reached. Continues at $hhMm"
+                                return@supervisorScope JobQueueExecutionOutcome.RetryWhenNetworkAvailable
+                            }
+
+                            if (apiKey.isEmpty()) {
                                 aiImportDao.getRunnableJobsSync().forEach { activeJob ->
                                     aiImportDao.updateJobStatusFull(
                                         jobId = activeJob.id,
-                                        status = AiImportJobEntity.STATUS_PAUSED_DAILY,
-                                        statusMessage = msg,
-                                        pausedUntilEpochMs = resumeAtMs
+                                        status = AiImportJobEntity.STATUS_PAUSED_KEY,
+                                        statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
+                                        pausedUntilEpochMs = null
                                     )
                                 }
-                                processLocalReadingForPausedJobs()
-                                return@supervisorScope JobQueueExecutionOutcome.DailyQuotaPaused(resumeAtMs)
+                                return@supervisorScope JobQueueExecutionOutcome.Done
+                            }
+                        }
+
+                        for ((index, paper) in papers.withIndex()) {
+                            job = aiImportDao.getJobByIdSync(job.id) ?: run {
+                                stoppedJobEarly = true
+                                break
+                            }
+                            if (job.isCancelled || job.deletedAt != null || job.status == AiImportJobEntity.STATUS_CANCELLED) {
+                                stoppedJobEarly = true
+                                break
+                            }
+                            if (job.pauseRequested) {
+                                aiImportDao.updateJobStatusFull(
+                                    jobId = job.id,
+                                    status = AiImportJobEntity.STATUS_PAUSED_USER,
+                                    statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
+                                    pausedUntilEpochMs = null
+                                )
+                                stoppedJobEarly = true
+                                break
+                            }
+                            if (paper.id in initiallyFinishedPaperIds ||
+                                paper.id in unrecoverableFailedPaperIds ||
+                                paper.id in wholePagesHandledPaperIds
+                            ) {
+                                continue
+                            }
+
+                            // Check if this paper already has a result for this specific request (e.g. accepted before retry or finished before pause)
+                            val existingForPaper = aiImportDao.getAllResultsForPaperSync(paper.id)
+                            val alreadyProcessedReq = existingForPaper.any { existing ->
+                                AiQuestionFinder.matchesRequestedResult(existing, reqItem)
+                            }
+                            if (alreadyProcessedReq) {
+                                if (isLastRequest && loadedDocsByPaperId.containsKey(paper.id)) {
+                                    finalizePaperAfterAllRequests(paper)
+                                }
+                                continue
+                            }
+
+                            if (!isNumberOnlyReq) {
+                                val netCheck = networkChecker()
+                                if (!netCheck.allowed) {
+                                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                    aiImportDao.updateJobStatusFull(
+                                        jobId = job.id,
+                                        status = AiImportJobEntity.STATUS_PAUSED_NETWORK,
+                                        statusMessage = netCheck.reason ?: AiImportJobEntity.MESSAGE_WAITING_INTERNET,
+                                        pausedUntilEpochMs = null
+                                    )
+                                    return@supervisorScope JobQueueExecutionOutcome.RetryWhenNetworkAvailable
+                                }
+                            }
+
+                            // Load or read-ahead paper documents
+                            val cachedPair = loadedDocsByPaperId[paper.id]
+                            val (qDoc, mDoc) = if (cachedPair != null) {
+                                cachedPair
                             } else {
-                                retryCount++
-                                if (retryCount > maxRetries) {
+                                if (!isNumberOnlyReq) {
+                                    val upcomingToRead = papers.drop(index + 1).filter {
+                                        it.id !in initiallyFinishedPaperIds &&
+                                            it.id !in unrecoverableFailedPaperIds &&
+                                            !loadedDocsByPaperId.containsKey(it.id)
+                                    }
+                                    upcomingToRead.take(2).forEach { schedulePaperRead(it) }
+                                }
+
+                                activeProgressPaperId = paper.id
+                                activeProgressPaperIdx = index + 1
+                                val readMsg = "Reading on your phone, paper ${index + 1} of $total"
+                                val deferred = schedulePaperRead(paper)
+                                if (!deferred.isCompleted) {
+                                    aiImportDao.updateJobStatus(
+                                        jobId = job.id,
+                                        status = AiImportJobEntity.STATUS_RUNNING,
+                                        statusMessage = readMsg
+                                    )
+                                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_READING, null, paper.notes)
+                                    onReadProgress(index + 1, total, readMsg)
+                                }
+
+                                val readOutcome = runCatching { deferred.await() }
+                                if (readOutcome.isFailure) {
+                                    val err = readOutcome.exceptionOrNull()
+                                    if (err is CancellationException) throw err
+                                    val errMsg = when (err) {
+                                        is LockedPdfException -> "This PDF is locked"
+                                        is DamagedPdfException -> "This PDF can't be opened"
+                                        else -> sanitizeNoThinking(err?.localizedMessage) ?: "Could not read this paper on your phone."
+                                    }
+                                    unrecoverableFailedPaperIds.add(paper.id)
                                     aiImportDao.updatePaperStatusWithFound(
                                         paperId = paper.id,
                                         status = AiImportPaperEntity.STATUS_FAILED,
-                                        errorMessage = response.reason,
+                                        errorMessage = errMsg,
+                                        notes = paper.notes,
+                                        foundCount = existingForPaper.count { !it.hasPageError }
+                                    )
+                                    aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                                    continue
+                                }
+
+                                val postReadJob = aiImportDao.getJobByIdSync(job.id)
+                                if (postReadJob == null || postReadJob.isCancelled || postReadJob.deletedAt != null || postReadJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                    stoppedJobEarly = true
+                                    break
+                                }
+
+                                val pair = readOutcome.getOrThrow()
+                                val loadedQ = pair.first
+                                val loadedM = pair.second
+
+                                if (loadedQ.fallbackWholePagesOnly && loadedQ.lineById.isEmpty()) {
+                                    wholePagesHandledPaperIds.add(paper.id)
+                                    aiImportDao.updatePaperOutlineSummary(paper.id, "Whole pages (check cut)")
+                                    handleWholePagesFallback(
+                                        job = job,
+                                        paper = paper,
+                                        singleRequest = reqItem,
+                                        isMultiRequestJob = isMultiRequestJob,
+                                        qDoc = loadedQ,
+                                        mDoc = loadedM
+                                    )
+                                    recordPaperReadStats(paper.id, loadedQ, loadedM)
+                                    aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                                    continue
+                                }
+
+                                val qOutline = AiQuestionFinder.extractPaperOutline(loadedQ)
+                                aiImportDao.updatePaperOutlineSummary(
+                                    paper.id,
+                                    AiQuestionFinder.formatOutlineSummary(qOutline)
+                                )
+                                if (!loadedQ.fallbackWholePagesOnly && qOutline.isEmpty()) {
+                                    unrecoverableFailedPaperIds.add(paper.id)
+                                    recordPaperReadStats(paper.id, loadedQ, loadedM)
+                                    AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+                                    aiImportDao.updatePaperStatusWithFound(
+                                        paperId = paper.id,
+                                        status = AiImportPaperEntity.STATUS_FAILED,
+                                        errorMessage = "Couldn't find questions",
+                                        notes = paper.notes,
+                                        foundCount = existingForPaper.count { !it.hasPageError }
+                                    )
+                                    aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
+                                    continue
+                                }
+
+                                loadedDocsByPaperId[paper.id] = pair
+                                pair
+                            }
+
+                            if (isNumberOnlyReq) {
+                                val labels = AiQuestionFinder.parseNumberOnlyRequest(reqItem)
+                                onProgress(index + 1, total, paper.displayName)
+                                val (updatedQ, updatedM, foundTess) = handleNumberOnlyPaperRequest(
+                                    job = job,
+                                    paper = paper,
+                                    requestText = reqItem,
+                                    labels = labels,
+                                    qDoc = qDoc,
+                                    mDoc = mDoc,
+                                    isMultiRequestJob = isMultiRequestJob
+                                )
+                                loadedDocsByPaperId[paper.id] = updatedQ to updatedM
+                                if (foundTess) paperUsedTesseractAny[paper.id] = true
+                                paperExtraNotes.getOrPut(paper.id) { mutableListOf() }.add("Found on your phone")
+
+                                if (isLastRequest) {
+                                    finalizePaperAfterAllRequests(paper)
+                                } else {
+                                    val foundNow = aiImportDao.getAllResultsForPaperSync(paper.id).count { !it.hasPageError }
+                                    aiImportDao.updatePaperStatusWithFound(
+                                        paperId = paper.id,
+                                        status = AiImportPaperEntity.STATUS_WAITING,
+                                        errorMessage = paperErrorMessages[paper.id],
+                                        notes = paper.notes,
+                                        foundCount = foundNow
+                                    )
+                                }
+
+                                val postPaperJob = aiImportDao.getJobByIdSync(job.id)
+                                if (postPaperJob == null || postPaperJob.isCancelled || postPaperJob.deletedAt != null || postPaperJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                                    stoppedJobEarly = true
+                                    break
+                                }
+                                if (postPaperJob.pauseRequested) {
+                                    aiImportDao.updateJobStatusFull(
+                                        jobId = job.id,
+                                        status = AiImportJobEntity.STATUS_PAUSED_USER,
+                                        statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
+                                        pausedUntilEpochMs = null
+                                    )
+                                    stoppedJobEarly = true
+                                    break
+                                }
+                                continue
+                            }
+
+                            // Gemini path for this single request item (reqItem)
+                            val cached = aiImportDao.getCachedGeminiRequest(
+                                paperHash = qDoc.contentHash,
+                                requestText = reqItem
+                            )
+                            if (cached != null) {
+                                val cachedItems = decodeCachedLabelsJson(cached.labelsJson)
+                                val (updatedQ, updatedM, foundTess) = handleSuccessfulPaperResponseRequest(
+                                    job = job,
+                                    paper = paper,
+                                    requestText = reqItem,
+                                    locate = GeminiLocateResponse(items = cachedItems, notes = cached.notes.orEmpty()),
+                                    qDoc = qDoc,
+                                    mDoc = mDoc,
+                                    isMultiRequestJob = isMultiRequestJob
+                                )
+                                loadedDocsByPaperId[paper.id] = updatedQ to updatedM
+                                if (foundTess) paperUsedTesseractAny[paper.id] = true
+                                cached.notes?.takeIf { it.isNotBlank() }?.let { note ->
+                                    paperExtraNotes.getOrPut(paper.id) { mutableListOf() }.add(note)
+                                }
+                                if (isLastRequest) {
+                                    finalizePaperAfterAllRequests(paper)
+                                } else {
+                                    val foundNow = aiImportDao.getAllResultsForPaperSync(paper.id).count { !it.hasPageError }
+                                    aiImportDao.updatePaperStatusWithFound(
+                                        paperId = paper.id,
+                                        status = AiImportPaperEntity.STATUS_WAITING,
+                                        errorMessage = paperErrorMessages[paper.id],
+                                        notes = paper.notes,
+                                        foundCount = foundNow
+                                    )
+                                }
+                                continue
+                            }
+
+                            onProgress(index + 1, total, paper.displayName)
+                            val askingMsg = if (isMultiRequestJob) {
+                                "Asking Gemini ($reqItem), paper ${index + 1} of $total"
+                            } else {
+                                "Asking Gemini, paper ${index + 1} of $total"
+                            }
+                            aiImportDao.updateJobStatus(
+                                jobId = job.id,
+                                status = AiImportJobEntity.STATUS_RUNNING,
+                                statusMessage = askingMsg
+                            )
+                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_ASKING_GEMINI, null, paper.notes)
+
+                            val numberedPaperText = AiPdfCutLocator.formatPromptText(qDoc, mDoc)
+
+                            var retryCount = 0
+                            val maxRetries = 2
+                            var invalidJsonRetryCount = 0
+                            var modelFallbackAttempted = false
+                            var finishedReqForPaper = false
+
+                            suspend fun recordPerRequestFailure(reason: String) {
+                                if (!isMultiRequestJob) {
+                                    unrecoverableFailedPaperIds.add(paper.id)
+                                    aiImportDao.updatePaperStatusWithFound(
+                                        paperId = paper.id,
+                                        status = AiImportPaperEntity.STATUS_FAILED,
+                                        errorMessage = reason,
                                         notes = null,
                                         foundCount = 0
                                     )
                                     aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                                    finishedPaper = true
                                 } else {
-                                    aiImportDao.updatePaperRetryCount(paper.id, retryCount)
-                                    val expBackoffSec = (5L shl (retryCount - 1)).coerceAtMost(300L)
-                                    val waitSeconds = maxOf(response.retryAfterSeconds ?: 0L, expBackoffSec).coerceAtLeast(1L)
-                                    aiImportDao.updateJobStatus(
-                                        jobId = job.id,
-                                        status = AiImportJobEntity.STATUS_RUNNING,
-                                        statusMessage = "Rate limited. Waiting ${waitSeconds}s before retrying..."
+                                    paperErrorMessages[paper.id] = reason
+                                    val errResult = buildNotFoundErrorResult(
+                                        job = job,
+                                        paper = paper,
+                                        requestText = reqItem,
+                                        questionLabel = reqItem,
+                                        topicGuess = if (AiQuestionFinder.isNumberOnlyRequest(reqItem)) "" else reqItem,
+                                        reason = reason,
+                                        checkMessage = reason,
+                                        qDoc = qDoc,
+                                        outlineNotice = null
                                     )
-                                    sleepFn(waitSeconds * 1000L)
+                                    aiImportDao.insertResults(listOf(errResult))
+                                    if (isLastRequest) {
+                                        finalizePaperAfterAllRequests(paper)
+                                    } else {
+                                        val foundNow = aiImportDao.getAllResultsForPaperSync(paper.id).count { !it.hasPageError }
+                                        aiImportDao.updatePaperStatusWithFound(
+                                            paperId = paper.id,
+                                            status = AiImportPaperEntity.STATUS_WAITING,
+                                            errorMessage = reason,
+                                            notes = paper.notes,
+                                            foundCount = foundNow
+                                        )
+                                    }
                                 }
                             }
-                        }
 
-                        is GeminiAnalyzeResult.TransientServerError -> {
-                            retryCount++
-                            if (retryCount > maxRetries) {
-                                aiImportDao.updatePaperStatusWithFound(
-                                    paperId = paper.id,
-                                    status = AiImportPaperEntity.STATUS_FAILED,
-                                    errorMessage = response.reason,
-                                    notes = null,
-                                    foundCount = 0
+                            while (!finishedReqForPaper) {
+                                job = aiImportDao.getJobByIdSync(job.id) ?: run {
+                                    stoppedJobEarly = true
+                                    break
+                                }
+                                if (job.isCancelled || job.deletedAt != null || job.status == AiImportJobEntity.STATUS_CANCELLED) {
+                                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                    stoppedJobEarly = true
+                                    break
+                                }
+                                if (job.pauseRequested) {
+                                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                    aiImportDao.updateJobStatusFull(
+                                        jobId = job.id,
+                                        status = AiImportJobEntity.STATUS_PAUSED_USER,
+                                        statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
+                                        pausedUntilEpochMs = null
+                                    )
+                                    stoppedJobEarly = true
+                                    break
+                                }
+
+                                val allowThinking = !AiKeyStoreManager.isThinkingUnsupportedForModel(context, currentModel)
+                                val response = client.analyzePaperText(
+                                    apiKey = apiKey,
+                                    modelId = currentModel,
+                                    userRequest = reqItem,
+                                    numberedPaperText = numberedPaperText,
+                                    subject = subjectName,
+                                    topic = topicName.ifEmpty { "General" },
+                                    allowThinkingConfig = allowThinking,
+                                    onThinkingConfigUnsupported = { unsupportedModel ->
+                                        AiKeyStoreManager.markThinkingUnsupportedForModel(context, unsupportedModel)
+                                    },
+                                    jobId = job.id
                                 )
-                                aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                                finishedPaper = true
-                            } else {
-                                aiImportDao.updatePaperRetryCount(paper.id, retryCount)
-                                val expBackoffSec = (5L shl (retryCount - 1)).coerceAtMost(300L)
-                                val waitSeconds = maxOf(response.retryAfterSeconds ?: 0L, expBackoffSec).coerceAtLeast(1L)
-                                sleepFn(waitSeconds * 1000L)
+
+                                val postCallJob = aiImportDao.getJobByIdSync(job.id)
+                                if (response is GeminiAnalyzeResult.Cancelled || postCallJob == null || postCallJob.deletedAt != null) {
+                                    aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                    stoppedJobEarly = true
+                                    break
+                                }
+
+                                when (response) {
+                                    is GeminiAnalyzeResult.Cancelled -> {
+                                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                        stoppedJobEarly = true
+                                        break
+                                    }
+                                    is GeminiAnalyzeResult.Success -> {
+                                        aiImportDao.upsertCachedGeminiRequest(
+                                            AiCachedGeminiRequestEntity(
+                                                paperHash = qDoc.contentHash,
+                                                requestText = reqItem,
+                                                labelsJson = encodeLabelsJson(response.response.items),
+                                                notes = response.response.notes,
+                                                updatedAt = System.currentTimeMillis()
+                                            )
+                                        )
+                                        val (updatedQ, updatedM, foundTess) = handleSuccessfulPaperResponseRequest(
+                                            job = job,
+                                            paper = paper,
+                                            requestText = reqItem,
+                                            locate = response.response,
+                                            qDoc = qDoc,
+                                            mDoc = mDoc,
+                                            isMultiRequestJob = isMultiRequestJob
+                                        )
+                                        loadedDocsByPaperId[paper.id] = updatedQ to updatedM
+                                        if (foundTess) paperUsedTesseractAny[paper.id] = true
+                                        response.response.notes.takeIf { it.isNotBlank() }?.let { note ->
+                                            paperExtraNotes.getOrPut(paper.id) { mutableListOf() }.add(note)
+                                        }
+                                        if (isLastRequest) {
+                                            finalizePaperAfterAllRequests(paper)
+                                        } else {
+                                            val foundNow = aiImportDao.getAllResultsForPaperSync(paper.id).count { !it.hasPageError }
+                                            aiImportDao.updatePaperStatusWithFound(
+                                                paperId = paper.id,
+                                                status = AiImportPaperEntity.STATUS_WAITING,
+                                                errorMessage = paperErrorMessages[paper.id],
+                                                notes = paper.notes,
+                                                foundCount = foundNow
+                                            )
+                                        }
+                                        finishedReqForPaper = true
+                                    }
+
+                                    is GeminiAnalyzeResult.InvalidJson -> {
+                                        if (invalidJsonRetryCount < 1) {
+                                            invalidJsonRetryCount++
+                                            continue
+                                        } else {
+                                            recordPerRequestFailure(response.reason)
+                                            finishedReqForPaper = true
+                                        }
+                                    }
+
+                                    is GeminiAnalyzeResult.PaperTooLong -> {
+                                        recordPerRequestFailure(response.reason)
+                                        finishedReqForPaper = true
+                                    }
+
+                                    is GeminiAnalyzeResult.ModelUnavailable -> {
+                                        if (!modelFallbackAttempted) {
+                                            modelFallbackAttempted = true
+                                            val refreshed = client.testKeyAndListModels(apiKey)
+                                            if (refreshed is GeminiModelsResult.Success) {
+                                                val fallback = AiKeyStoreManager.selectNewestFlashModel(refreshed.models)
+                                                if (fallback != null && fallback.id != currentModel) {
+                                                    currentModel = fallback.id
+                                                    AiKeyStoreManager.recordModelAutoSwitch(context, fallback)
+                                                    aiImportDao.updateJobModelId(job.id, currentModel)
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                        recordPerRequestFailure(response.reason)
+                                        finishedReqForPaper = true
+                                    }
+
+                                    is GeminiAnalyzeResult.RateLimited -> {
+                                        if (response.isDailyQuota) {
+                                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                            val (resumeAtMs, hhMm) = computeNextPacificMidnight(
+                                                nowEpochMs = nowProvider(),
+                                                localTimeZone = localTimeZone
+                                            )
+                                            val msg = "Daily limit reached. Continues at $hhMm"
+                                            aiImportDao.getRunnableJobsSync().forEach { activeJob ->
+                                                aiImportDao.updateJobStatusFull(
+                                                    jobId = activeJob.id,
+                                                    status = AiImportJobEntity.STATUS_PAUSED_DAILY,
+                                                    statusMessage = msg,
+                                                    pausedUntilEpochMs = resumeAtMs
+                                                )
+                                            }
+                                            processLocalReadingForPausedJobs()
+                                            return@supervisorScope JobQueueExecutionOutcome.DailyQuotaPaused(resumeAtMs)
+                                        } else {
+                                            retryCount++
+                                            if (retryCount > maxRetries) {
+                                                recordPerRequestFailure(response.reason)
+                                                finishedReqForPaper = true
+                                            } else {
+                                                aiImportDao.updatePaperRetryCount(paper.id, retryCount)
+                                                val expBackoffSec = (5L shl (retryCount - 1)).coerceAtMost(300L)
+                                                val waitSeconds = maxOf(response.retryAfterSeconds ?: 0L, expBackoffSec).coerceAtLeast(1L)
+                                                aiImportDao.updateJobStatus(
+                                                    jobId = job.id,
+                                                    status = AiImportJobEntity.STATUS_RUNNING,
+                                                    statusMessage = "Rate limited. Waiting ${waitSeconds}s before retrying..."
+                                                )
+                                                sleepFn(waitSeconds * 1000L)
+                                            }
+                                        }
+                                    }
+
+                                    is GeminiAnalyzeResult.TransientServerError -> {
+                                        retryCount++
+                                        if (retryCount > maxRetries) {
+                                            recordPerRequestFailure(response.reason)
+                                            finishedReqForPaper = true
+                                        } else {
+                                            aiImportDao.updatePaperRetryCount(paper.id, retryCount)
+                                            val expBackoffSec = (5L shl (retryCount - 1)).coerceAtMost(300L)
+                                            val waitSeconds = maxOf(response.retryAfterSeconds ?: 0L, expBackoffSec).coerceAtLeast(1L)
+                                            sleepFn(waitSeconds * 1000L)
+                                        }
+                                    }
+
+                                    is GeminiAnalyzeResult.NoInternet -> {
+                                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                        val netMsg = resolveOfflineMessage()
+                                        aiImportDao.updateJobStatusFull(
+                                            jobId = job.id,
+                                            status = AiImportJobEntity.STATUS_PAUSED_NETWORK,
+                                            statusMessage = netMsg,
+                                            pausedUntilEpochMs = null
+                                        )
+                                        return@supervisorScope JobQueueExecutionOutcome.RetryWhenNetworkAvailable
+                                    }
+
+                                    is GeminiAnalyzeResult.InvalidKey -> {
+                                        aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
+                                        aiImportDao.getRunnableJobsSync().forEach { activeJob ->
+                                            aiImportDao.updateJobStatusFull(
+                                                jobId = activeJob.id,
+                                                status = AiImportJobEntity.STATUS_PAUSED_KEY,
+                                                statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
+                                                pausedUntilEpochMs = null
+                                            )
+                                        }
+                                        return@supervisorScope JobQueueExecutionOutcome.Done
+                                    }
+
+                                    is GeminiAnalyzeResult.Failure -> {
+                                        recordPerRequestFailure(
+                                            sanitizeNoThinking(response.reason) ?: "Gemini could not process this paper."
+                                        )
+                                        finishedReqForPaper = true
+                                    }
+                                }
                             }
-                        }
 
-                        is GeminiAnalyzeResult.NoInternet -> {
-                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                            val netMsg = resolveOfflineMessage()
-                            aiImportDao.updateJobStatusFull(
-                                jobId = job.id,
-                                status = AiImportJobEntity.STATUS_PAUSED_NETWORK,
-                                statusMessage = netMsg,
-                                pausedUntilEpochMs = null
-                            )
-                            return@supervisorScope JobQueueExecutionOutcome.RetryWhenNetworkAvailable
-                        }
+                            if (stoppedJobEarly) break
 
-                        is GeminiAnalyzeResult.InvalidKey -> {
-                            aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, null)
-                            aiImportDao.getRunnableJobsSync().forEach { activeJob ->
+                            // Honor Pause request cleanly after current Gemini request finishes
+                            val postRequestJob = aiImportDao.getJobByIdSync(job.id)
+                            if (postRequestJob == null || postRequestJob.isCancelled || postRequestJob.deletedAt != null || postRequestJob.status == AiImportJobEntity.STATUS_CANCELLED) {
+                                stoppedJobEarly = true
+                                break
+                            }
+                            if (postRequestJob.pauseRequested) {
                                 aiImportDao.updateJobStatusFull(
-                                    jobId = activeJob.id,
-                                    status = AiImportJobEntity.STATUS_PAUSED_KEY,
-                                    statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
+                                    jobId = job.id,
+                                    status = AiImportJobEntity.STATUS_PAUSED_USER,
+                                    statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
                                     pausedUntilEpochMs = null
                                 )
+                                stoppedJobEarly = true
+                                break
                             }
-                            return@supervisorScope JobQueueExecutionOutcome.Done
                         }
 
-                        is GeminiAnalyzeResult.Failure -> {
-                            aiImportDao.updatePaperStatusWithFound(
-                                paperId = paper.id,
-                                status = AiImportPaperEntity.STATUS_FAILED,
-                                errorMessage = sanitizeNoThinking(response.reason) ?: "Gemini could not process this paper.",
-                                notes = null,
-                                foundCount = 0
-                            )
-                            aiImportDao.updateJobCompletedPapers(job.id, countTerminalPapers(job.id))
-                            finishedPaper = true
+                        if (stoppedJobEarly) break
+                    }
+
+                    if (!stoppedJobEarly) {
+                        for (paper in papers) {
+                            if (paper.status == AiImportPaperEntity.STATUS_WAITING && loadedDocsByPaperId.containsKey(paper.id)) {
+                                finalizePaperAfterAllRequests(paper)
+                            }
                         }
                     }
-                }
-
-                if (stoppedJobEarly) break
-
-                // Honor Pause request cleanly after current Gemini request finishes, then move to next job
-                val postRequestJob = aiImportDao.getJobByIdSync(job.id)
-                if (postRequestJob == null || postRequestJob.isCancelled || postRequestJob.deletedAt != null || postRequestJob.status == AiImportJobEntity.STATUS_CANCELLED) {
-                    stoppedJobEarly = true
-                    break
-                }
-                if (postRequestJob.pauseRequested) {
-                    aiImportDao.updateJobStatusFull(
-                        jobId = job.id,
-                        status = AiImportJobEntity.STATUS_PAUSED_USER,
-                        statusMessage = AiImportJobEntity.MESSAGE_PAUSED_BY_USER,
-                        pausedUntilEpochMs = null
-                    )
-                    stoppedJobEarly = true
-                    break
-                }
-            }
                     null
                 }
             } finally {
@@ -1410,9 +1478,72 @@ class AiImportRepository(
         }
     }
 
+    private fun buildNotFoundErrorResult(
+        job: AiImportJobEntity,
+        paper: AiImportPaperEntity,
+        requestText: String,
+        questionLabel: String,
+        topicGuess: String,
+        reason: String,
+        checkMessage: String,
+        qDoc: ExtractedPaperDocument,
+        outlineNotice: String?
+    ): AiImportResultEntity {
+        val cutAutomatically = AiKeyStoreManager.isCutQuestionsAutomatically(context)
+        return AiImportResultEntity(
+            jobId = job.id,
+            paperItemId = paper.id,
+            subjectId = job.subjectId,
+            topicId = job.topicId,
+            paperName = paper.displayName,
+            questionLabel = questionLabel,
+            topicGuess = topicGuess,
+            qFromPage = 1,
+            qToPage = qDoc.pageCount.coerceAtLeast(1),
+            memoFromPage = null,
+            memoToPage = null,
+            confidence = AiImportResultEntity.CONFIDENCE_MEDIUM,
+            reason = reason,
+            needsCheck = true,
+            checkMessage = checkMessage,
+            status = AiImportResultEntity.STATUS_PENDING,
+            trimTop = 0f,
+            trimBottom = 1f,
+            memoTrimTop = 0f,
+            memoTrimBottom = 1f,
+            qStartLine = "",
+            qStartYPercent = 0.0,
+            qNextLine = null,
+            qEndYPercent = 100.0,
+            qStartYFraction = 0f,
+            qEndYFraction = 1f,
+            memoStartLine = null,
+            memoStartYPercent = null,
+            memoNextLine = null,
+            memoEndYPercent = null,
+            memoStartYFraction = 0f,
+            memoEndYFraction = 1f,
+            hasPageError = true,
+            isCutUncertain = true,
+            qCutPreviewPath = null,
+            memoCutPreviewPath = null,
+            qStartLineId = null,
+            qNextLineId = null,
+            memoStartLineId = null,
+            memoNextLineId = null,
+            isWholePages = !cutAutomatically,
+            numberingNotice = null,
+            outlineNotice = outlineNotice,
+            ocrTag = null,
+            requestText = requestText
+        )
+    }
+
     private suspend fun handleWholePagesFallback(
         job: AiImportJobEntity,
         paper: AiImportPaperEntity,
+        singleRequest: String,
+        isMultiRequestJob: Boolean,
         qDoc: ExtractedPaperDocument,
         mDoc: ExtractedPaperDocument?
     ) {
@@ -1422,14 +1553,17 @@ class AiImportRepository(
         val mPages = if (hasMemo) paper.memoPageCount.coerceAtLeast(mDoc?.pageCount ?: 0).coerceAtLeast(1) else null
         val safeMPages = mPages?.coerceIn(1, AiImportValidator.MAX_RANGE_PAGES)
 
+        val fallbackLabel = singleRequest.takeIf { it.isNotBlank() } ?: "Question"
+        val safeTopicGuess = if (isMultiRequestJob) "" else ""
+
         val fallbackResult = AiImportResultEntity(
             jobId = job.id,
             paperItemId = paper.id,
             subjectId = job.subjectId,
             topicId = job.topicId,
             paperName = paper.displayName,
-            questionLabel = "Question",
-            topicGuess = job.promptText,
+            questionLabel = fallbackLabel,
+            topicGuess = safeTopicGuess,
             qFromPage = 1,
             qToPage = safeQPages,
             memoFromPage = if (hasMemo) 1 else null,
@@ -1464,7 +1598,8 @@ class AiImportRepository(
             memoStartLineId = if (hasMemo) "p1-l1" else null,
             memoNextLineId = null,
             isWholePages = true,
-            numberingNotice = null
+            numberingNotice = null,
+            requestText = singleRequest
         )
         aiImportDao.insertResults(listOf(fallbackResult))
         aiImportDao.updatePaperStatusWithFound(
@@ -1494,7 +1629,11 @@ class AiImportRepository(
                 mDoc?.usedOcr == true ||
                 qDoc.pages.any { it.usedOcr || it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_MLKIT } ||
                 mDoc?.pages?.any { it.usedOcr || it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_MLKIT } == true ->
-                "Read by ML Kit"
+                if (qDoc.tesseractAttempted || mDoc?.tesseractAttempted == true) {
+                    "Read by ML Kit and Tesseract"
+                } else {
+                    "Read by ML Kit"
+                }
             else -> "Read as text"
         }
         aiImportDao.updatePaperReadStats(
@@ -1504,13 +1643,32 @@ class AiImportRepository(
         )
     }
 
-    private suspend fun handleNumberOnlyPaper(
+    private fun resolveTopicGuessForResult(
+        geminiTopicGuess: String?,
+        requestText: String,
+        joinedJobPrompt: String,
+        isMultiRequestJob: Boolean
+    ): String {
+        val rawGemini = geminiTopicGuess?.trim().orEmpty()
+        val isJoinedPrompt = isMultiRequestJob && rawGemini.equals(joinedJobPrompt.trim(), ignoreCase = true)
+        if (rawGemini.isNotEmpty() && !isJoinedPrompt) {
+            return rawGemini
+        }
+        if (AiQuestionFinder.isNumberOnlyRequest(requestText)) {
+            return ""
+        }
+        return if (isMultiRequestJob) requestText else rawGemini
+    }
+
+    private suspend fun handleNumberOnlyPaperRequest(
         job: AiImportJobEntity,
         paper: AiImportPaperEntity,
+        requestText: String,
         labels: List<String>,
         qDoc: ExtractedPaperDocument,
-        mDoc: ExtractedPaperDocument?
-    ) {
+        mDoc: ExtractedPaperDocument?,
+        isMultiRequestJob: Boolean
+    ): Triple<ExtractedPaperDocument, ExtractedPaperDocument?, Boolean> {
         val qPaths = paper.getQuestionPaths()
         val mPaths = paper.getMemoPaths()
         val qFiles = qPaths.map { File(it) }
@@ -1586,56 +1744,37 @@ class AiImportRepository(
                 if (qSpans.isEmpty()) {
                     val missingOutlineNotice = AiQuestionFinder.detectOutlineGapNotice(qOutline, label)
                     list.add(
-                        AiImportResultEntity(
-                            jobId = job.id,
-                            paperItemId = paper.id,
-                            subjectId = job.subjectId,
-                            topicId = job.topicId,
-                            paperName = paper.displayName,
+                        buildNotFoundErrorResult(
+                            job = job,
+                            paper = paper,
+                            requestText = label,
                             questionLabel = label,
-                            topicGuess = job.promptText,
-                            qFromPage = 1,
-                            qToPage = activeQDoc.pageCount.coerceAtLeast(1),
-                            memoFromPage = null,
-                            memoToPage = null,
-                            confidence = AiImportResultEntity.CONFIDENCE_MEDIUM,
+                            topicGuess = "",
                             reason = "Found on your phone",
-                            needsCheck = true,
                             checkMessage = if (missingOutlineNotice != null) "Check cut" else "Check pages: $label not found",
-                            status = AiImportResultEntity.STATUS_PENDING,
-                            trimTop = 0f,
-                            trimBottom = 1f,
-                            memoTrimTop = 0f,
-                            memoTrimBottom = 1f,
-                            qStartLine = "",
-                            qStartYPercent = 0.0,
-                            qNextLine = null,
-                            qEndYPercent = 100.0,
-                            qStartYFraction = 0f,
-                            qEndYFraction = 1f,
-                            memoStartLine = null,
-                            memoStartYPercent = null,
-                            memoNextLine = null,
-                            memoEndYPercent = null,
-                            memoStartYFraction = 0f,
-                            memoEndYFraction = 1f,
-                            hasPageError = true,
-                            isCutUncertain = true,
-                            qCutPreviewPath = null,
-                            memoCutPreviewPath = null,
-                            qStartLineId = null,
-                            qNextLineId = null,
-                            memoStartLineId = null,
-                            memoNextLineId = null,
-                            isWholePages = !cutAutomatically,
-                            numberingNotice = null,
-                            outlineNotice = missingOutlineNotice,
-                            ocrTag = null
+                            qDoc = activeQDoc,
+                            outlineNotice = missingOutlineNotice
                         )
                     )
                 } else {
-                    qSpans.forEachIndexed { qIdx, qSpan ->
-                        val mSpan = mSpans.getOrElse(qIdx) { mSpans.firstOrNull() }
+                    qSpans.forEachIndexed { qIdx, rawQSpan ->
+                        val qSpan = AiQuestionFinder.verifyAndTrimForeignQuestionHeading(
+                            doc = activeQDoc,
+                            span = rawQSpan,
+                            targetLabel = label,
+                            cutAutomatically = cutAutomatically
+                        )
+                        val rawMSpan = mSpans.getOrElse(qIdx) { mSpans.firstOrNull() }
+                        val mSpan = if (rawMSpan != null && activeMDoc != null) {
+                            AiQuestionFinder.verifyAndTrimForeignQuestionHeading(
+                                doc = activeMDoc!!,
+                                span = rawMSpan,
+                                targetLabel = label,
+                                cutAutomatically = cutAutomatically
+                            )
+                        } else {
+                            null
+                        }
                         val memoNotFound = hasMemo && mSpan == null
 
                         val qFrom = qSpan.startPage
@@ -1689,8 +1828,18 @@ class AiImportRepository(
                             cutToPage = qTo,
                             extraPages = emptyList()
                         )
-                        val needsCheck = memoNotFound || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null
+                        val foreignWarning = listOfNotNull(
+                            qSpan.uncertainReason?.takeIf { it.startsWith("Contains Question ") },
+                            mSpan?.uncertainReason?.takeIf { it.startsWith("Contains Question ") }
+                        ).firstOrNull()
+
+                        val needsCheck = foreignWarning != null ||
+                            memoNotFound ||
+                            qSpan.isCutUncertain ||
+                            (mSpan?.isCutUncertain == true) ||
+                            outlineNotice != null
                         val checkMessage = when {
+                            foreignWarning != null -> foreignWarning
                             memoNotFound -> "Memo not found"
                             outlineNotice != null -> "Check cut"
                             qSpan.isCutUncertain -> qSpan.uncertainReason ?: "Check cut"
@@ -1699,6 +1848,7 @@ class AiImportRepository(
                         }
 
                         val confidence = when {
+                            foreignWarning != null -> AiImportResultEntity.CONFIDENCE_MEDIUM
                             qSpan.label.contains(" of ") -> AiImportResultEntity.CONFIDENCE_MEDIUM
                             numberingReport.hasIssues -> AiImportResultEntity.CONFIDENCE_MEDIUM
                             outlineNotice != null -> AiImportResultEntity.CONFIDENCE_MEDIUM
@@ -1719,7 +1869,7 @@ class AiImportRepository(
                                 topicId = job.topicId,
                                 paperName = paper.displayName,
                                 questionLabel = qSpan.label,
-                                topicGuess = job.promptText,
+                                topicGuess = "",
                                 qFromPage = qFrom,
                                 qToPage = qTo,
                                 memoFromPage = mFrom,
@@ -1746,7 +1896,7 @@ class AiImportRepository(
                                 memoStartYFraction = mSpan?.startYFraction ?: 0f,
                                 memoEndYFraction = mSpan?.endYFraction ?: 1f,
                                 hasPageError = false,
-                                isCutUncertain = qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
+                                isCutUncertain = foreignWarning != null || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
                                 qCutPreviewPath = null,
                                 memoCutPreviewPath = null,
                                 qStartLineId = qSpan.startLine.id,
@@ -1760,7 +1910,8 @@ class AiImportRepository(
                                     "This question uses ${it.refName} on page ${it.pageNumber}. Add page ${it.pageNumber}?"
                                 },
                                 suggestedRefPage = refSuggestion?.pageNumber,
-                                ocrTag = if (usedTesseractHere) "Read by Tesseract" else null
+                                ocrTag = if (usedTesseractHere) "Read by Tesseract" else null,
+                                requestText = label
                             )
                         )
                     }
@@ -1782,28 +1933,35 @@ class AiImportRepository(
             AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
         }
 
-        aiImportDao.insertResults(entities)
-        recordPaperReadStats(paper.id, activeQDoc, activeMDoc, anyResultFoundByTesseract)
-        val anyNeedsCheck = entities.any { it.needsCheck }
-        val finalNote = paper.notes?.takeIf { it.isNotBlank() }?.let { prev ->
-            if (prev.equals("Found on your phone", ignoreCase = true)) prev else "Found on your phone • $prev"
-        } ?: "Found on your phone"
-        aiImportDao.updatePaperStatusWithFound(
-            paperId = paper.id,
-            status = if (anyNeedsCheck) AiImportPaperEntity.STATUS_NEEDS_CHECK else AiImportPaperEntity.STATUS_DONE,
-            errorMessage = null,
-            notes = finalNote,
-            foundCount = entities.size
-        )
+        val existingAccepted = if (paper.retryCount > 0) {
+            aiImportDao.getAcceptedResultsForPaperSync(paper.id)
+        } else {
+            emptyList()
+        }
+        val filteredEntities = if (existingAccepted.isEmpty()) {
+            entities
+        } else {
+            entities.filter { candidate ->
+                existingAccepted.none { accepted ->
+                    AiQuestionFinder.matchesRequestedResult(accepted, candidate.requestText ?: candidate.questionLabel)
+                }
+            }
+        }
+        if (filteredEntities.isNotEmpty()) {
+            aiImportDao.insertResults(filteredEntities)
+        }
+        return Triple(activeQDoc, activeMDoc, anyResultFoundByTesseract)
     }
 
-    private suspend fun handleSuccessfulPaperResponse(
+    private suspend fun handleSuccessfulPaperResponseRequest(
         job: AiImportJobEntity,
         paper: AiImportPaperEntity,
+        requestText: String,
         locate: GeminiLocateResponse,
         qDoc: ExtractedPaperDocument,
-        mDoc: ExtractedPaperDocument?
-    ) {
+        mDoc: ExtractedPaperDocument?,
+        isMultiRequestJob: Boolean
+    ): Triple<ExtractedPaperDocument, ExtractedPaperDocument?, Boolean> {
         val qPaths = paper.getQuestionPaths()
         val mPaths = paper.getMemoPaths()
         val qFiles = qPaths.map { File(it) }
@@ -1812,14 +1970,7 @@ class AiImportRepository(
         val effectiveMode = AiKeyStoreManager.getEffectiveScannedPageReaderMode(context)
 
         if (locate.items.isEmpty()) {
-            recordPaperReadStats(paper.id, qDoc, mDoc)
-            aiImportDao.updatePaperStatus(
-                paperId = paper.id,
-                status = AiImportPaperEntity.STATUS_NOTHING_FOUND,
-                errorMessage = null,
-                notes = locate.notes.ifBlank { paper.notes ?: "Nothing found" }
-            )
-            return
+            return Triple(qDoc, mDoc, false)
         }
 
         var activeQDoc = qDoc
@@ -1886,6 +2037,12 @@ class AiImportRepository(
                 }
 
                 val qOutline = AiQuestionFinder.extractPaperOutline(activeQDoc)
+                val safeTopicGuess = resolveTopicGuessForResult(
+                    geminiTopicGuess = item.topicGuess,
+                    requestText = requestText,
+                    joinedJobPrompt = job.promptText,
+                    isMultiRequestJob = isMultiRequestJob
+                )
 
                 if (qSpans.isEmpty()) {
                     val missingOutlineNotice = AiQuestionFinder.detectOutlineGapNotice(qOutline, item.label)
@@ -1897,7 +2054,7 @@ class AiImportRepository(
                             topicId = job.topicId,
                             paperName = paper.displayName,
                             questionLabel = item.label,
-                            topicGuess = item.topicGuess.ifBlank { job.promptText },
+                            topicGuess = safeTopicGuess,
                             qFromPage = 1,
                             qToPage = activeQDoc.pageCount.coerceAtLeast(1),
                             memoFromPage = null,
@@ -1938,12 +2095,29 @@ class AiImportRepository(
                             isWholePages = !cutAutomatically,
                             numberingNotice = null,
                             outlineNotice = missingOutlineNotice,
-                            ocrTag = null
+                            ocrTag = null,
+                            requestText = requestText
                         )
                     )
                 } else {
-                    qSpans.forEachIndexed { qIdx, qSpan ->
-                        val mSpan = mSpans.getOrElse(qIdx) { mSpans.firstOrNull() }
+                    qSpans.forEachIndexed { qIdx, rawQSpan ->
+                        val qSpan = AiQuestionFinder.verifyAndTrimForeignQuestionHeading(
+                            doc = activeQDoc,
+                            span = rawQSpan,
+                            targetLabel = item.label,
+                            cutAutomatically = cutAutomatically
+                        )
+                        val rawMSpan = mSpans.getOrElse(qIdx) { mSpans.firstOrNull() }
+                        val mSpan = if (rawMSpan != null && activeMDoc != null) {
+                            AiQuestionFinder.verifyAndTrimForeignQuestionHeading(
+                                doc = activeMDoc!!,
+                                span = rawMSpan,
+                                targetLabel = item.label,
+                                cutAutomatically = cutAutomatically
+                            )
+                        } else {
+                            null
+                        }
                         val memoNotFound = hasMemo && mSpan == null
 
                         val qFrom = qSpan.startPage
@@ -1997,8 +2171,18 @@ class AiImportRepository(
                             cutToPage = qTo,
                             extraPages = emptyList()
                         )
-                        val needsCheck = memoNotFound || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null
+                        val foreignWarning = listOfNotNull(
+                            qSpan.uncertainReason?.takeIf { it.startsWith("Contains Question ") },
+                            mSpan?.uncertainReason?.takeIf { it.startsWith("Contains Question ") }
+                        ).firstOrNull()
+
+                        val needsCheck = foreignWarning != null ||
+                            memoNotFound ||
+                            qSpan.isCutUncertain ||
+                            (mSpan?.isCutUncertain == true) ||
+                            outlineNotice != null
                         val checkMessage = when {
+                            foreignWarning != null -> foreignWarning
                             memoNotFound -> "Memo not found"
                             outlineNotice != null -> "Check cut"
                             qSpan.isCutUncertain -> qSpan.uncertainReason ?: "Check cut"
@@ -2007,6 +2191,7 @@ class AiImportRepository(
                         }
 
                         val finalConfidence = when {
+                            foreignWarning != null -> AiImportResultEntity.CONFIDENCE_MEDIUM
                             qSpan.label.contains(" of ") -> AiImportResultEntity.CONFIDENCE_MEDIUM
                             (numberingReport.hasIssues || outlineNotice != null) &&
                                 item.confidence.equals(AiImportResultEntity.CONFIDENCE_HIGH, ignoreCase = true) ->
@@ -2028,7 +2213,7 @@ class AiImportRepository(
                                 topicId = job.topicId,
                                 paperName = paper.displayName,
                                 questionLabel = qSpan.label,
-                                topicGuess = item.topicGuess.ifBlank { job.promptText },
+                                topicGuess = safeTopicGuess,
                                 qFromPage = qFrom,
                                 qToPage = qTo,
                                 memoFromPage = mFrom,
@@ -2055,7 +2240,7 @@ class AiImportRepository(
                                 memoStartYFraction = mSpan?.startYFraction ?: 0f,
                                 memoEndYFraction = mSpan?.endYFraction ?: 1f,
                                 hasPageError = false,
-                                isCutUncertain = qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
+                                isCutUncertain = foreignWarning != null || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
                                 qCutPreviewPath = null,
                                 memoCutPreviewPath = null,
                                 qStartLineId = qSpan.startLine.id,
@@ -2069,7 +2254,8 @@ class AiImportRepository(
                                     "This question uses ${it.refName} on page ${it.pageNumber}. Add page ${it.pageNumber}?"
                                 },
                                 suggestedRefPage = refSuggestion?.pageNumber,
-                                ocrTag = if (usedTesseractHere) "Read by Tesseract" else null
+                                ocrTag = if (usedTesseractHere) "Read by Tesseract" else null,
+                                requestText = requestText
                             )
                         )
                     }
@@ -2091,20 +2277,24 @@ class AiImportRepository(
             AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
         }
 
-        aiImportDao.insertResults(entities)
-        recordPaperReadStats(paper.id, activeQDoc, activeMDoc, anyResultFoundByTesseract)
-        val anyNeedsCheck = entities.any { it.needsCheck }
-        val finalNote = listOfNotNull(
-            locate.notes.takeIf { it.isNotBlank() },
-            paper.notes?.takeIf { it.isNotBlank() }
-        ).joinToString(" • ").takeIf { it.isNotBlank() }
-        aiImportDao.updatePaperStatusWithFound(
-            paperId = paper.id,
-            status = if (anyNeedsCheck) AiImportPaperEntity.STATUS_NEEDS_CHECK else AiImportPaperEntity.STATUS_DONE,
-            errorMessage = null,
-            notes = finalNote,
-            foundCount = entities.size
-        )
+        val existingAccepted = if (paper.retryCount > 0) {
+            aiImportDao.getAcceptedResultsForPaperSync(paper.id)
+        } else {
+            emptyList()
+        }
+        val filteredEntities = if (existingAccepted.isEmpty()) {
+            entities
+        } else {
+            entities.filter { candidate ->
+                existingAccepted.none { accepted ->
+                    AiQuestionFinder.matchesRequestedResult(accepted, candidate.requestText ?: candidate.questionLabel)
+                }
+            }
+        }
+        if (filteredEntities.isNotEmpty()) {
+            aiImportDao.insertResults(filteredEntities)
+        }
+        return Triple(activeQDoc, activeMDoc, anyResultFoundByTesseract)
     }
 
     private fun openRendererOrNull(paths: List<String>, isPdf: Boolean, titleOverride: String? = null): DocumentRenderer? {
@@ -2647,13 +2837,19 @@ class AiImportRepository(
     suspend fun acceptAllHighConfidence(
         subjectId: Long,
         jobId: Long? = null,
+        questionLabelFilter: String? = null,
         onProgress: ((AiAcceptProgress) -> Unit)? = null
     ): BulkAcceptReport = withContext(Dispatchers.IO) {
-        val allPending = if (jobId != null) {
+        val rawPending = if (jobId != null) {
             aiImportDao.getPendingResultsForJobSync(jobId)
         } else {
             val jobList = aiImportDao.getJobsForSubjectSync(subjectId)
             jobList.flatMap { aiImportDao.getPendingResultsForJobSync(it.id) }
+        }
+        val allPending = if (questionLabelFilter.isNullOrBlank()) {
+            rawPending
+        } else {
+            rawPending.filter { AiQuestionFinder.matchesRequestedResult(it, questionLabelFilter) }
         }
 
         val total = allPending.count {

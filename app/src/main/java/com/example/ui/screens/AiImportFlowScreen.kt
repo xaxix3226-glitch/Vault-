@@ -13,6 +13,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -107,7 +110,7 @@ private data class DraftPaperPairRow(
     val isAutoSuggested: Boolean = false
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AiImportFlowScreen(
     subjectId: Long,
@@ -132,6 +135,16 @@ fun AiImportFlowScreen(
         draftPapers: List<StagedPaperDraftInput>,
         onResult: (Result<Long>) -> Unit
     ) -> Unit,
+    onStartJobWithRequests: (
+        (
+            subjectId: Long,
+            topicId: Long,
+            promptText: String,
+            promptRequests: List<String>,
+            draftPapers: List<StagedPaperDraftInput>,
+            onResult: (Result<Long>) -> Unit
+        ) -> Unit
+    )? = null,
     onJobGenerated: (Long) -> Unit = { onBack() }
 ) {
     val context = LocalContext.current
@@ -178,8 +191,9 @@ fun AiImportFlowScreen(
     var showAddMemosSheet by remember { mutableStateOf(false) }
     var memoSlotSheetRow by remember { mutableStateOf<DraftPaperPairRow?>(null) }
 
-    // Request prompt state
+    // Request prompt state (single-request input or multi-request chips)
     var requestText by remember { mutableStateOf("") }
+    var requestChips by remember { mutableStateOf<List<String>>(emptyList()) }
 
     // Consent, Tesseract prompt & Notification rationale state
     var showConsentDialog by remember { mutableStateOf(false) }
@@ -505,6 +519,14 @@ fun AiImportFlowScreen(
     val totalMemosCount = attachedMemoCount + unattachedMemoPool.size
     val unconfirmedSuggestionsCount = paperRows.count { it.memoDoc != null && !it.isMemoConfirmed }
 
+    fun addCurrentRequestChip() {
+        val trimmed = requestText.trim()
+        if (trimmed.isNotEmpty() && requestChips.none { it.equals(trimmed, ignoreCase = true) }) {
+            requestChips = requestChips + trimmed
+        }
+        requestText = ""
+    }
+
     fun launchJobNow() {
         val topicId = selectedTopicId ?: return
         isStartingJob = true
@@ -514,19 +536,43 @@ fun AiImportFlowScreen(
                 memoDoc = row.memoDoc
             )
         }
-        onStartJob(subjectId, topicId, requestText, inputs) { res ->
+        val pendingTrimmed = requestText.trim()
+        val combinedRequests = buildList<String> {
+            requestChips.forEach { chip ->
+                val clean = chip.trim()
+                if (clean.isNotEmpty() && none { it.equals(clean, ignoreCase = true) }) {
+                    add(clean)
+                }
+            }
+            if (pendingTrimmed.isNotEmpty() && none { it.equals(pendingTrimmed, ignoreCase = true) }) {
+                add(pendingTrimmed)
+            }
+        }
+        val effectivePrompt = if (combinedRequests.isNotEmpty()) {
+            combinedRequests.joinToString(", ")
+        } else {
+            requestText
+        }
+        val handleResult: (Result<Long>) -> Unit = { res ->
             isStartingJob = false
             res.fold(
                 onSuccess = { jobId ->
                     paperRows = emptyList()
                     unattachedMemoPool = emptyList()
                     requestText = ""
+                    requestChips = emptyList()
                     onJobGenerated(jobId)
                 },
                 onFailure = { err ->
                     stagingError = err.localizedMessage ?: "Could not start AI import."
                 }
             )
+        }
+        val startWithRequests = onStartJobWithRequests
+        if (startWithRequests != null) {
+            startWithRequests(subjectId, topicId, effectivePrompt, combinedRequests, inputs, handleResult)
+        } else {
+            onStartJob(subjectId, topicId, effectivePrompt, inputs, handleResult)
         }
     }
 
@@ -1445,7 +1491,7 @@ fun AiImportFlowScreen(
                     }
                 }
 
-                // 4. What do you want? multi-line text box with teal border + examples line
+                // 4. What do you want? request input + Add button + removable chips
                 item {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -1457,34 +1503,103 @@ fun AiImportFlowScreen(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        OutlinedTextField(
-                            value = requestText,
-                            onValueChange = { requestText = it },
-                            placeholder = { Text("e.g. Question 2") },
-                            singleLine = false,
-                            minLines = 4,
-                            maxLines = 6,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = DeepTeal,
-                                unfocusedBorderColor = DeepTeal,
-                                focusedContainerColor = MaterialTheme.colorScheme.surface,
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                                cursorColor = DeepTeal
-                            ),
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("ai_request_text_field")
-                        )
+                        if (requestChips.isNotEmpty()) {
+                            FlowRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_request_chips_row"),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                requestChips.forEachIndexed { idx, chipText ->
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = LightTeal,
+                                        border = BorderStroke(1.dp, DeepTeal.copy(alpha = 0.5f)),
+                                        modifier = Modifier.testTag("ai_request_chip_$idx")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(start = 12.dp, end = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = chipText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = DeepTeal
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    requestChips = requestChips.filterIndexed { i, _ -> i != idx }
+                                                },
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("ai_request_chip_remove_$idx")
+                                            ) {
+                                                Icon(
+                                                    imageVector = AppIcons.Close,
+                                                    contentDescription = "Remove $chipText",
+                                                    tint = DeepTeal,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = requestText,
+                                onValueChange = { requestText = it },
+                                placeholder = { Text("e.g. Question 2") },
+                                singleLine = false,
+                                minLines = 2,
+                                maxLines = 4,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = DeepTeal,
+                                    unfocusedBorderColor = DeepTeal,
+                                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                                    cursorColor = DeepTeal
+                                ),
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("ai_request_text_field")
+                            )
+                            OutlinedButton(
+                                onClick = { addCurrentRequestChip() },
+                                enabled = requestText.isNotBlank(),
+                                border = BorderStroke(
+                                    width = 1.25.dp,
+                                    color = if (requestText.isNotBlank()) DeepTeal else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("ai_add_question_button")
+                            ) {
+                                Text(
+                                    text = "Add",
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (requestText.isNotBlank()) DeepTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         Text(
-                            text = "Examples: Question 2 · 1.1 · Vertical projectile motion",
+                            text = "Examples: Question 2 · 1.1 · Vertical projectile motion. Tap Add for multiple questions, or tap Run job directly.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
 
-                // 5. Bottom summary + 68dp Generate button
+                // 5. Bottom summary + 68dp Run job button
                 item {
                     Spacer(modifier = Modifier.height(6.dp))
                     Column(
@@ -1541,7 +1656,7 @@ fun AiImportFlowScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
                             Text(
-                                text = "Generate",
+                                text = "Run job",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )

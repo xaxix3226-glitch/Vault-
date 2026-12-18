@@ -1829,7 +1829,10 @@ private fun StudyVaultAppContent(
                     onDownloadTesseractPack = { viewModel.downloadTesseractDefaultPack() },
                     onMarkNotificationPermissionAsked = { viewModel.markAiNotificationPermissionAsked() },
                     onStartJob = { sId, tId, prompt, drafts, cb ->
-                        viewModel.startAiImportJob(sId, tId, prompt, drafts, cb)
+                        viewModel.startAiImportJob(sId, tId, prompt, drafts, emptyList(), cb)
+                    },
+                    onStartJobWithRequests = { sId, tId, prompt, requests, drafts, cb ->
+                        viewModel.startAiImportJob(sId, tId, prompt, drafts, requests, cb)
                     },
                     onJobGenerated = { _ ->
                         viewModel.showAddedAiJobBanner(screen.subjectId)
@@ -1848,6 +1851,7 @@ private fun StudyVaultAppContent(
                     .collectAsStateWithLifecycle(initialValue = emptyList())
                 val topics by viewModel.getTopicsForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
+                val acceptProgress by viewModel.aiAcceptProgress.collectAsStateWithLifecycle()
 
                 AiJobsScreen(
                     subjectName = jobsSubject?.name ?: "Subject",
@@ -1855,6 +1859,7 @@ private fun StudyVaultAppContent(
                     papersForSubject = papersForSubject,
                     resultsForSubject = allResultsForSubject,
                     topics = topics,
+                    acceptProgress = acceptProgress,
                     showTesseractHint = aiSettings.tesseractHintVisible && !tesseractState.isAnyDownloaded,
                     onDismissTesseractHint = { viewModel.dismissTesseractHint() },
                     onBack = { viewModel.navigateBack() },
@@ -1875,6 +1880,23 @@ private fun StudyVaultAppContent(
                                 subjectId = screen.subjectId,
                                 jobId = targetJobId
                             )
+                        )
+                    },
+                    onReviewQuestionResults = { targetJobId, questionLabel ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.AiImportInbox(
+                                subjectId = screen.subjectId,
+                                jobId = targetJobId,
+                                questionLabelFilter = questionLabel
+                            )
+                        )
+                    },
+                    onAcceptAllHighConfidenceQuestion = { targetJobId, questionLabel, onReport ->
+                        viewModel.acceptAllHighConfidenceAiResults(
+                            subjectId = screen.subjectId,
+                            jobId = targetJobId,
+                            questionLabelFilter = questionLabel,
+                            onReport = onReport
                         )
                     },
                     onRetryPaper = { viewModel.retryFailedAiPaper(it) },
@@ -1904,17 +1926,38 @@ private fun StudyVaultAppContent(
                     kotlinx.coroutines.flow.flowOf(null)
                 }).collectAsStateWithLifecycle(initialValue = null)
 
-                val pendingResults by (if (targetJobId != null) {
+                val rawPendingResults by (if (targetJobId != null) {
                     viewModel.getAiPendingResultsForJob(targetJobId)
                 } else {
                     viewModel.getAiPendingResultsForSubject(screen.subjectId)
                 }).collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val dismissedResults by (if (targetJobId != null) {
+                val rawDismissedResults by (if (targetJobId != null) {
                     viewModel.getAiDismissedResultsForJob(targetJobId)
                 } else {
                     viewModel.getAiDismissedResultsForSubject(screen.subjectId)
                 }).collectAsStateWithLifecycle(initialValue = emptyList())
+
+                val pendingResults = remember(rawPendingResults, screen.questionLabelFilter) {
+                    val filter = screen.questionLabelFilter
+                    if (filter.isNullOrBlank()) {
+                        rawPendingResults
+                    } else {
+                        rawPendingResults.filter {
+                            com.example.data.ai.AiQuestionFinder.matchesRequestedResult(it, filter)
+                        }
+                    }
+                }
+                val dismissedResults = remember(rawDismissedResults, screen.questionLabelFilter) {
+                    val filter = screen.questionLabelFilter
+                    if (filter.isNullOrBlank()) {
+                        rawDismissedResults
+                    } else {
+                        rawDismissedResults.filter {
+                            com.example.data.ai.AiQuestionFinder.matchesRequestedResult(it, filter)
+                        }
+                    }
+                }
 
                 val papersList by (if (targetJobId != null) {
                     viewModel.getAiPapersForJob(targetJobId)
@@ -1935,7 +1978,7 @@ private fun StudyVaultAppContent(
 
                 AiImportInboxScreen(
                     subjectName = inboxSubject?.name ?: "Subject",
-                    jobPromptSubtitle = jobEntity?.promptText,
+                    jobPromptSubtitle = screen.questionLabelFilter?.takeIf { it.isNotBlank() } ?: jobEntity?.promptText,
                     topicNameSubtitle = topicNameSubtitle,
                     pendingResults = pendingResults,
                     dismissedResults = dismissedResults,
@@ -1952,7 +1995,12 @@ private fun StudyVaultAppContent(
                         viewModel.acceptAiResult(resId, allowDup, onOutcome)
                     },
                     onAcceptAllHighConfidence = { onReport ->
-                        viewModel.acceptAllHighConfidenceAiResults(screen.subjectId, targetJobId, onReport)
+                        viewModel.acceptAllHighConfidenceAiResults(
+                            subjectId = screen.subjectId,
+                            jobId = targetJobId,
+                            questionLabelFilter = screen.questionLabelFilter,
+                            onReport = onReport
+                        )
                     },
                     onReviewResult = { res ->
                         viewModel.navigateTo(

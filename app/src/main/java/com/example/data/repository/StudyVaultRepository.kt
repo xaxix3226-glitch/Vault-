@@ -273,9 +273,15 @@ class StudyVaultRepository(private val database: AppDatabase) {
 
     fun getSubjectById(id: Long): Flow<SubjectEntity?> = subjectDao.getSubjectById(id)
 
-    suspend fun insertSubject(name: String, color: Long): Long {
+    suspend fun insertSubject(name: String, color: Long? = null): Long {
+        val existingSubjects = subjectDao.getAllSubjectsSync()
+        val resolvedColor = color ?: run {
+            val used = existingSubjects.map { it.color }
+            val previous = existingSubjects.maxByOrNull { it.id }?.color
+            pickFurthestUnusedColor(used, previous)
+        }
         val nextSort = subjectDao.getMaxSortOrderSync() + 1
-        val subject = SubjectEntity(name = name.trim(), color = color, sortOrder = nextSort)
+        val subject = SubjectEntity(name = name.trim(), color = resolvedColor, sortOrder = nextSort)
         return subjectDao.insertSubject(subject)
     }
 

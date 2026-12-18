@@ -172,45 +172,45 @@ fun firstUnusedColor(usedColors: Set<Long>): Long {
 }
 
 /**
- * Picks the color from [SubjectColorPalette] that is perceptually furthest (in CIELAB)
- * from [previousColor] and from all other [usedColors], preferring unused colors first.
+ * Picks the color from [SubjectColorPalette] with the largest hue difference
+ * from [previousColor]. When two candidates have equal hue distance, picks the
+ * color used least so far in [usedColors].
  */
 fun pickFurthestUnusedColor(
     usedColors: Collection<Long>,
     previousColor: Long? = usedColors.lastOrNull()
 ): Long {
-    val usedSet = usedColors.toSet()
-    val candidates = SubjectColorPalette.filter { it !in usedSet }.ifEmpty { SubjectColorPalette }
-    if (usedSet.isEmpty() && previousColor == null) {
-        return candidates.first()
+    if (SubjectColorPalette.isEmpty()) return 0xFF0F766E
+
+    val usageCounts = mutableMapOf<Long, Int>()
+    for (color in usedColors) {
+        usageCounts[color] = (usageCounts[color] ?: 0) + 1
     }
 
-    val referenceColors = if (usedSet.isNotEmpty()) usedSet.toList() else listOfNotNull(previousColor)
-    val refLabs = referenceColors.map { argb ->
-        DoubleArray(3).also { androidx.core.graphics.ColorUtils.colorToLAB(argb.toInt(), it) }
-    }
-    val prevLab = previousColor?.let { argb ->
-        DoubleArray(3).also { androidx.core.graphics.ColorUtils.colorToLAB(argb.toInt(), it) }
+    if (previousColor == null) {
+        return SubjectColorPalette.minByOrNull { usageCounts[it] ?: 0 } ?: SubjectColorPalette.first()
     }
 
-    fun labDist(a: DoubleArray, b: DoubleArray): Double {
-        val dl = a[0] - b[0]
-        val da = a[1] - b[1]
-        val db = a[2] - b[2]
-        return kotlin.math.sqrt(dl * dl + da * da + db * db)
-    }
+    val prevHsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(previousColor.toInt(), prevHsv)
+    val prevHue = prevHsv[0]
 
-    val candLab = DoubleArray(3)
-    var bestColor = candidates.first()
-    var bestScore = -1.0
+    val candHsv = FloatArray(3)
+    var bestColor = SubjectColorPalette.first()
+    var bestHueDiff = -1f
+    var bestUsageCount = Int.MAX_VALUE
 
-    for (candidate in candidates) {
-        androidx.core.graphics.ColorUtils.colorToLAB(candidate.toInt(), candLab)
-        val minDistToUsed = refLabs.minOf { ref -> labDist(candLab, ref) }
-        val distToPrev = if (prevLab != null) labDist(candLab, prevLab) else minDistToUsed
-        val score = minDistToUsed * 0.65 + distToPrev * 0.35
-        if (score > bestScore) {
-            bestScore = score
+    for (candidate in SubjectColorPalette) {
+        android.graphics.Color.colorToHSV(candidate.toInt(), candHsv)
+        val rawDiff = kotlin.math.abs(candHsv[0] - prevHue)
+        val hueDiff = kotlin.math.min(rawDiff, 360f - rawDiff)
+        val count = usageCounts[candidate] ?: 0
+
+        val isFurtherHue = hueDiff > bestHueDiff + 1e-3f
+        val isEqualHueLeastUsed = kotlin.math.abs(hueDiff - bestHueDiff) <= 1e-3f && count < bestUsageCount
+        if (isFurtherHue || isEqualHueLeastUsed) {
+            bestHueDiff = hueDiff
+            bestUsageCount = count
             bestColor = candidate
         }
     }

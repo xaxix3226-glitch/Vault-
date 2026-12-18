@@ -72,11 +72,14 @@ data class ExtractedPaperDocument(
     val pages: List<PaperPageText>,
     val lineById: Map<String, PaperTextLine>,
     val fallbackWholePagesOnly: Boolean = false,
-    val readDurationMs: Long = 0L
+    val readDurationMs: Long = 0L,
+    val tesseractAttempted: Boolean = false
 ) {
     val primaryReadEngineLabel: String
         get() = when {
             pages.any { it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_TESSERACT } -> "Read by Tesseract"
+            (usedOcr || pages.any { it.usedOcr || it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_MLKIT }) && tesseractAttempted ->
+                "Read by ML Kit and Tesseract"
             usedOcr || pages.any { it.usedOcr || it.ocrEngine == AiPdfCutLocator.OCR_ENGINE_MLKIT } -> "Read by ML Kit"
             else -> "Read as text"
         }
@@ -957,6 +960,7 @@ object AiPdfCutLocator {
         val updatedPages = doc.pages.toMutableList()
         var foundHeadingWithTesseract = false
         var cacheChanged = false
+        var attemptedAnyPage = false
 
         val existingPdf = files.firstOrNull()?.takeIf { it.exists() && it.length() > 0L }
         val renderer = if (isPdf && existingPdf != null) {
@@ -993,6 +997,7 @@ object AiPdfCutLocator {
                 }
 
                 if (bmp == null) continue
+                attemptedAnyPage = true
                 val cleanOcrLines = try {
                     orderOcrLines(recognizeBitmapHandlingTallStrips(bmp, tesseractOcr))
                         .filter { !AiQuestionFinder.isJunkLine(it.text) }
@@ -1053,14 +1058,19 @@ object AiPdfCutLocator {
         }
 
         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        val combinedTesseractAttempted = doc.tesseractAttempted || attemptedAnyPage
         if (!cacheChanged) {
-            return doc.copy(readDurationMs = doc.readDurationMs + elapsedMs) to false
+            return doc.copy(
+                readDurationMs = doc.readDurationMs + elapsedMs,
+                tesseractAttempted = combinedTesseractAttempted
+            ) to false
         }
 
         val finalDoc = rebuildDocFromPages(
             base = doc,
             pages = updatedPages.sortedBy { it.pageNumber },
-            readDurationMs = doc.readDurationMs + elapsedMs
+            readDurationMs = doc.readDurationMs + elapsedMs,
+            tesseractAttempted = combinedTesseractAttempted
         )
         if (finalDoc.contentHash.isNotBlank()) {
             dao.upsertCachedDocument(
@@ -1090,7 +1100,8 @@ object AiPdfCutLocator {
     private fun rebuildDocFromPages(
         base: ExtractedPaperDocument,
         pages: List<PaperPageText>,
-        readDurationMs: Long
+        readDurationMs: Long,
+        tesseractAttempted: Boolean = base.tesseractAttempted
     ): ExtractedPaperDocument {
         val lineMap = LinkedHashMap<String, PaperTextLine>()
         pages.forEach { p -> p.lines.forEach { l -> lineMap[l.id] = l } }
@@ -1098,7 +1109,8 @@ object AiPdfCutLocator {
             usedOcr = base.usedOcr || pages.any { it.usedOcr },
             pages = pages,
             lineById = lineMap,
-            readDurationMs = readDurationMs
+            readDurationMs = readDurationMs,
+            tesseractAttempted = tesseractAttempted
         )
     }
 

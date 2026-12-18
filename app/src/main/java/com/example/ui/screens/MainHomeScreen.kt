@@ -80,10 +80,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DragHandle
@@ -100,6 +97,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.repository.StudyVaultStats
@@ -280,19 +278,14 @@ fun MainHomeScreen(
             )
         }
     ) { innerPadding ->
-        BoxWithConstraints(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .testTag("main_content_list"),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 88.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            val isWideLayout = maxWidth >= 600.dp
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("main_content_list"),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 88.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
             // Gentle 14-day no-backup reminder banner
             if (showFourteenDayReminder) {
                 item(key = "backup_reminder_banner") {
@@ -445,7 +438,7 @@ fun MainHomeScreen(
                 }
             }
 
-            // Empty State, Search Empty State, or Subject Cards (1-col or 2-col responsive)
+            // Empty State, Search Empty State, or Full-Width Subject Cards (1 per row)
             if (subjects.isEmpty()) {
                 item(key = "empty_home_hero") {
                     EmptyHomeHeroCard(
@@ -482,101 +475,92 @@ fun MainHomeScreen(
                     }
                 }
             } else {
-                val columnCount = if (isWideLayout) 2 else 1
-                val rows = filteredSubjects.chunked(columnCount)
-                itemsIndexed(
-                    items = rows,
-                    key = { _, row -> row.joinToString("_") { it.id.toString() } }
-                ) { _, rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                items(
+                    items = filteredSubjects,
+                    key = { it.id }
+                ) { subject ->
+                    val isDragging = draggingSubjectId == subject.id
+                    val updatedBounds = rememberUpdatedState(cardBoundsMap.toMap())
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .zIndex(if (isDragging) 1f else 0f)
+                            .graphicsLayer {
+                                if (isDragging) {
+                                    translationY = dragTranslation.y
+                                    scaleX = 1.02f
+                                    scaleY = 1.02f
+                                }
+                            }
+                            .onGloballyPositioned { coords ->
+                                cardBoundsMap[subject.id] = coords.boundsInParent()
+                            }
                     ) {
-                        rowItems.forEach { subject ->
-                            val isDragging = draggingSubjectId == subject.id
-                            val updatedBounds = rememberUpdatedState(cardBoundsMap.toMap())
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .zIndex(if (isDragging) 1f else 0f)
-                                    .graphicsLayer {
-                                        if (isDragging) {
-                                            translationX = dragTranslation.x
-                                            translationY = dragTranslation.y
-                                            scaleX = 1.02f
-                                            scaleY = 1.02f
-                                        }
-                                    }
-                                    .onGloballyPositioned { coords ->
-                                        cardBoundsMap[subject.id] = coords.boundsInParent()
-                                    }
-                            ) {
-                                SubjectCard(
-                                    subject = subject,
-                                    canReorder = canDragReorder,
-                                    isDragging = isDragging,
-                                    dragHandleModifier = if (canDragReorder) {
-                                        Modifier.pointerInput(subject.id) {
-                                            detectDragGestures(
-                                                onDragStart = {
-                                                    draggingSubjectId = subject.id
-                                                    dragTranslation = Offset.Zero
-                                                },
-                                                onDragCancel = {
-                                                    draggingSubjectId = null
-                                                    dragTranslation = Offset.Zero
-                                                },
-                                                onDragEnd = {
-                                                    val finalOrder = orderedSubjects.map { it.id }
-                                                    draggingSubjectId = null
-                                                    dragTranslation = Offset.Zero
-                                                    if (finalOrder.isNotEmpty()) {
-                                                        onReorderSubjects(finalOrder)
-                                                    }
-                                                },
-                                                onDrag = { change, dragAmount ->
-                                                    change.consume()
-                                                    dragTranslation += dragAmount
-                                                    val currentIdx = orderedSubjects.indexOfFirst { it.id == subject.id }
-                                                    val bounds = updatedBounds.value[subject.id]
-                                                    if (currentIdx >= 0 && bounds != null) {
-                                                        val draggedCenter = bounds.center + dragTranslation
-                                                        val target = updatedBounds.value.entries.firstOrNull { (otherId, otherRect) ->
-                                                            otherId != subject.id && otherRect.contains(draggedCenter)
-                                                        }
-                                                        if (target != null) {
-                                                            val targetIdx = orderedSubjects.indexOfFirst { it.id == target.key }
-                                                            if (targetIdx >= 0 && targetIdx != currentIdx) {
-                                                                val moved = orderedSubjects.removeAt(currentIdx)
-                                                                orderedSubjects.add(targetIdx, moved)
-                                                                dragTranslation -= (target.value.center - bounds.center)
-                                                            }
-                                                        }
+                        SubjectCard(
+                            subject = subject,
+                            canReorder = canDragReorder,
+                            isDragging = isDragging,
+                            dragHandleModifier = if (canDragReorder) {
+                                Modifier.pointerInput(subject.id) {
+                                    detectDragGestures(
+                                        onDragStart = {
+                                            draggingSubjectId = subject.id
+                                            dragTranslation = Offset.Zero
+                                        },
+                                        onDragCancel = {
+                                            draggingSubjectId = null
+                                            dragTranslation = Offset.Zero
+                                        },
+                                        onDragEnd = {
+                                            val finalOrder = orderedSubjects.map { it.id }
+                                            draggingSubjectId = null
+                                            dragTranslation = Offset.Zero
+                                            if (finalOrder.isNotEmpty()) {
+                                                onReorderSubjects(finalOrder)
+                                            }
+                                        },
+                                        onDrag = { change, dragAmount ->
+                                            change.consume()
+                                            dragTranslation += dragAmount
+                                            val currentIdx = orderedSubjects.indexOfFirst { it.id == subject.id }
+                                            val bounds = updatedBounds.value[subject.id]
+                                            if (currentIdx >= 0 && bounds != null) {
+                                                val draggedCenter = Offset(bounds.center.x, bounds.center.y + dragTranslation.y)
+                                                val target = updatedBounds.value.entries.firstOrNull { (otherId, otherRect) ->
+                                                    otherId != subject.id &&
+                                                        otherRect.contains(draggedCenter) &&
+                                                        orderedSubjects.any { it.id == otherId }
+                                                }
+                                                if (target != null) {
+                                                    val targetIdx = orderedSubjects.indexOfFirst { it.id == target.key }
+                                                    if (targetIdx >= 0 && targetIdx != currentIdx) {
+                                                        val moved = orderedSubjects.removeAt(currentIdx)
+                                                        orderedSubjects.add(targetIdx, moved)
+                                                        dragTranslation = Offset(
+                                                            dragTranslation.x,
+                                                            dragTranslation.y - (target.value.center.y - bounds.center.y)
+                                                        )
                                                     }
                                                 }
-                                            )
+                                            }
                                         }
-                                    } else {
-                                        Modifier
-                                    },
-                                    onClick = { onSubjectClick(subject) },
-                                    onRename = { editingSubject = subject },
-                                    onArchive = { onArchiveSubject(subject) },
-                                    onDelete = { pendingDeleteTarget = subject }
-                                )
-                            }
-                        }
-                        if (columnCount == 2 && rowItems.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            },
+                            onClick = { onSubjectClick(subject) },
+                            onRename = { editingSubject = subject },
+                            onArchive = { onArchiveSubject(subject) },
+                            onDelete = { pendingDeleteTarget = subject }
+                        )
                     }
                 }
-            }
             }
         }
     }
 
-    val usedSubjectColors = remember(subjects) { subjects.map { it.color }.toSet() }
+    val usedSubjectColors = remember(subjects) { subjects.map { it.color } }
     val previousSubjectColor = remember(subjects) { subjects.maxByOrNull { it.id }?.color }
 
     // Add Subject Dialog
@@ -716,7 +700,7 @@ private fun SubjectCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 14.dp),
+                .padding(horizontal = 8.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (canReorder) {
@@ -733,12 +717,11 @@ private fun SubjectCard(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Spacer(modifier = Modifier.width(4.dp))
             }
 
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(42.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(subjectColor.copy(alpha = 0.15f))
                     .border(2.dp, subjectColor, RoundedCornerShape(12.dp)),
@@ -748,11 +731,11 @@ private fun SubjectCard(
                     imageVector = Icons.Default.Folder,
                     contentDescription = null,
                     tint = subjectColor,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(22.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(10.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -767,11 +750,23 @@ private fun SubjectCard(
                 val lastPractisedText = remember(subject.lastPractisedAt) {
                     TimerSettings.formatLastPractisedAgo(subject.lastPractisedAt)
                 }
+                val subtitleText = lastPractisedText ?: "Tap to open • Long press for options"
+                var subtitleFontSize by remember(subtitleText) {
+                    mutableStateOf(if (lastPractisedText != null) 13.sp else 12.sp)
+                }
                 Text(
-                    text = lastPractisedText ?: "Tap to open • Long press for options",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = subtitleText,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = subtitleFontSize),
                     color = if (lastPractisedText != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (lastPractisedText != null) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { result ->
+                        if (result.didOverflowWidth && subtitleFontSize > 9.sp) {
+                            subtitleFontSize = (subtitleFontSize.value - 0.5f).sp
+                        }
+                    },
                     modifier = Modifier.testTag("subject_last_practised_${subject.id}")
                 )
             }
@@ -832,7 +827,7 @@ private fun SubjectCard(
                 imageVector = Icons.Default.ChevronRight,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.outlineVariant,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(18.dp)
             )
         }
     }

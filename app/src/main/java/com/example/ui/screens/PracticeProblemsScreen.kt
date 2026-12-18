@@ -125,7 +125,7 @@ fun PracticeProblemsScreen(
     }
 
     val subjectName = subject?.name ?: "Subject"
-    val usedTopicColors = remember(topics) { topics.map { it.color }.toSet() }
+    val usedTopicColors = remember(topics) { topics.map { it.color } }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,

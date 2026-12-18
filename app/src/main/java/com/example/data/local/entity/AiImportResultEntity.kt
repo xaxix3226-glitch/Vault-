@@ -78,7 +78,8 @@ data class AiImportResultEntity(
     val referenceNotice: String? = null,
     val suggestedRefPage: Int? = null,
     val extraQuestionPagesCsv: String? = null,
-    val ocrTag: String? = null
+    val ocrTag: String? = null,
+    val requestText: String? = null
 ) {
     fun getExtraQuestionPages(): List<Int> {
         val raw = extraQuestionPagesCsv ?: return emptyList()

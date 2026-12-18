@@ -42,7 +42,8 @@ data class AiImportJobEntity(
     val isCancelled: Boolean = false,
     val pauseRequested: Boolean = false,
     val pausedUntilEpochMs: Long? = null,
-    val deletedAt: Long? = null
+    val deletedAt: Long? = null,
+    val promptRequestsJson: String? = null
 ) {
     companion object {
         const val STATUS_QUEUED = "QUEUED"
@@ -62,5 +63,27 @@ data class AiImportJobEntity(
         const val MESSAGE_WAITING_WIFI = "Waiting for Wi-Fi"
         const val MESSAGE_WAITING_INTERNET = "Waiting for internet"
         const val MESSAGE_CHECK_KEY = "Check your Gemini key"
+
+        fun encodePromptRequests(requests: List<String>): String? {
+            val cleaned = requests.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            if (cleaned.isEmpty()) return null
+            val arr = org.json.JSONArray()
+            cleaned.forEach { arr.put(it) }
+            return arr.toString()
+        }
+
+        fun decodePromptRequests(json: String?): List<String> {
+            val raw = json?.trim().orEmpty()
+            if (raw.isEmpty()) return emptyList()
+            return runCatching {
+                val arr = org.json.JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optString(i, "").trim()
+                        if (item.isNotEmpty()) add(item)
+                    }
+                }.distinct()
+            }.getOrDefault(emptyList())
+        }
     }
 }

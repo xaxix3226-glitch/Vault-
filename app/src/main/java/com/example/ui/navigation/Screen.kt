@@ -62,7 +62,8 @@ sealed interface StudyVaultScreen {
     ) : StudyVaultScreen
     data class AiImportInbox(
         val subjectId: Long,
-        val jobId: Long? = null
+        val jobId: Long? = null,
+        val questionLabelFilter: String? = null
     ) : StudyVaultScreen
 
     fun toJson(): JSONObject {
@@ -170,6 +171,7 @@ sealed interface StudyVaultScreen {
                     put("type", "AiImportInbox")
                     put("subjectId", subjectId)
                     if (jobId != null) put("jobId", jobId)
+                    if (questionLabelFilter != null) put("questionLabelFilter", questionLabelFilter)
                 }
             }
         }
@@ -286,7 +288,8 @@ sealed interface StudyVaultScreen {
                 )
                 "AiImportInbox" -> AiImportInbox(
                     subjectId = obj.getLong("subjectId"),
-                    jobId = if (obj.has("jobId")) obj.getLong("jobId") else null
+                    jobId = if (obj.has("jobId")) obj.getLong("jobId") else null,
+                    questionLabelFilter = if (obj.has("questionLabelFilter")) obj.getString("questionLabelFilter") else null
                 )
                 else -> null
             }

@@ -518,11 +518,11 @@ class AiImportCutUiTest {
         assertEquals(1, composeRule.onAllNodesWithTag("grid_card_import_ai").fetchSemanticsNodes().size)
         assertEquals(0, composeRule.onAllNodesWithTag("subject_ai_jobs_row").fetchSemanticsNodes().size)
 
-        // Tap Import with AI -> Generate button exists on flow screen (and no Start or tabs)
+        // Tap Import with AI -> Run job button exists on flow screen (and no Start or tabs)
         composeRule.onNodeWithTag("grid_card_import_ai").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ai_flow_lazy_list").performScrollToNode(hasTestTag("ai_start_job_button"))
-        composeRule.onNodeWithText("Generate").assertIsDisplayed()
+        composeRule.onNodeWithText("Run job").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithTag("ai_flow_tab_queue").fetchSemanticsNodes().size)
         composeRule.onNodeWithTag("ai_import_back_button").performClick()
         composeRule.waitForIdle()
@@ -590,16 +590,21 @@ class AiImportCutUiTest {
         composeRule.onNodeWithTag("subject_ai_added_bar").assertIsDisplayed()
         composeRule.onNodeWithText("Added to AI jobs").assertIsDisplayed()
 
-        // Tap "Open" -> navigates to AiJobsScreen showing both job cards
+        // Tap "Open" -> navigates to AiJobsScreen with top JOBS bar (Job 1 = job 6 newest, Job 2 = job 5)
         composeRule.onNodeWithTag("subject_ai_added_open_button").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("AI jobs").assertIsDisplayed()
+        composeRule.onNodeWithTag("ai_jobs_chip_bar").assertIsDisplayed()
         composeRule.onNodeWithTag("ai_job_card_6").assertIsDisplayed()
+        composeRule.onNodeWithText("Waiting in line").assertIsDisplayed()
+        composeRule.onNodeWithText("3 papers").assertIsDisplayed()
+
+        // Switch to Job 2 (job 5) via top job chip
+        composeRule.onNodeWithTag("ai_job_chip_5").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("ai_job_card_5").assertIsDisplayed()
         composeRule.onNodeWithText("Reading on your phone, paper 1 of 2").assertIsDisplayed()
-        composeRule.onNodeWithText("Waiting in line").assertIsDisplayed()
         composeRule.onNodeWithText("2 papers").assertIsDisplayed()
-        composeRule.onNodeWithText("3 papers").assertIsDisplayed()
 
         // Tap "Review 1 result" on Job 5 -> opens single-job Inbox with Job 5 subtitle
         composeRule.onNodeWithTag("ai_jobs_list").performScrollToNode(hasTestTag("ai_job_review_5"))

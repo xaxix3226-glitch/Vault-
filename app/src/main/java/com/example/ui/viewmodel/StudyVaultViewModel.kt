@@ -585,7 +585,7 @@ class StudyVaultViewModel(
     }
 
     // ---------------- Subject Actions ----------------
-    fun addSubject(name: String, color: Long) {
+    fun addSubject(name: String, color: Long? = null) {
         if (name.isBlank()) return
         viewModelScope.launch {
             repository.insertSubject(name, color)
@@ -1934,6 +1934,7 @@ class StudyVaultViewModel(
         topicId: Long,
         promptText: String,
         draftPapers: List<StagedPaperDraftInput>,
+        promptRequests: List<String> = emptyList(),
         onResult: (Result<Long>) -> Unit
     ) {
         viewModelScope.launch {
@@ -1942,6 +1943,7 @@ class StudyVaultViewModel(
                 topicId = topicId,
                 promptText = promptText,
                 draftPapers = draftPapers,
+                promptRequests = promptRequests,
                 enqueueWorker = true
             )
             onResult(res)
@@ -2038,12 +2040,14 @@ class StudyVaultViewModel(
     fun acceptAllHighConfidenceAiResults(
         subjectId: Long,
         jobId: Long? = null,
+        questionLabelFilter: String? = null,
         onReport: (BulkAcceptReport) -> Unit
     ) {
         viewModelScope.launch {
             val report = aiRepository.acceptAllHighConfidence(
                 subjectId = subjectId,
                 jobId = jobId,
+                questionLabelFilter = questionLabelFilter,
                 onProgress = { _aiAcceptProgress.value = it }
             )
             if (report.acceptedCount > 0) {

@@ -378,6 +378,15 @@ interface AiImportDao {
     @Query("DELETE FROM ai_import_results WHERE id = :resultId")
     suspend fun deleteResultById(resultId: Long)
 
+    @Query("DELETE FROM ai_import_results WHERE paperItemId = :paperId AND status != 'ACCEPTED'")
+    suspend fun deleteNonAcceptedResultsForPaper(paperId: Long)
+
+    @Query("SELECT * FROM ai_import_results WHERE paperItemId = :paperId AND status = 'ACCEPTED'")
+    suspend fun getAcceptedResultsForPaperSync(paperId: Long): List<AiImportResultEntity>
+
+    @Query("SELECT * FROM ai_import_results WHERE paperItemId = :paperId ORDER BY id ASC")
+    suspend fun getAllResultsForPaperSync(paperId: Long): List<AiImportResultEntity>
+
     @Query("SELECT COUNT(*) FROM ai_import_results WHERE jobId = :jobId AND status = 'PENDING'")
     suspend fun countPendingResultsForJobSync(jobId: Long): Int
 

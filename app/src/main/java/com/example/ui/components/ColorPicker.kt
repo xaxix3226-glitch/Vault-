@@ -82,7 +82,7 @@ fun ColorPicker(
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
-                        .alpha(if (isBlocked) 0.28f else 1f)
+                        .alpha(if (isBlocked && !isSelected) 0.28f else 1f)
                         .background(Color(colorValue))
                         .then(
                             if (isSelected) {

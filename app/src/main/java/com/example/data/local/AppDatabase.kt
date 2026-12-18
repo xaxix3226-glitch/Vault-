@@ -55,7 +55,7 @@ import com.example.ui.theme.SubjectColorPalette
         AiCachedDocumentEntity::class,
         AiCachedGeminiRequestEntity::class
     ],
-    version = 24,
+    version = 25,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -601,6 +601,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_import_jobs` ADD COLUMN `promptRequestsJson` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_results` ADD COLUMN `requestText` TEXT DEFAULT NULL")
+            }
+        }
+
         val ALL_MIGRATIONS = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
@@ -624,10 +631,11 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_20_21,
             MIGRATION_21_22,
             MIGRATION_22_23,
-            MIGRATION_23_24
+            MIGRATION_23_24,
+            MIGRATION_24_25
         )
 
-        const val DATABASE_VERSION = 24
+        const val DATABASE_VERSION = 25
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {

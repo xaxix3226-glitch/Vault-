@@ -627,15 +627,15 @@ class AiImportFixesTest {
 
         composeRule.waitForIdle()
 
-        // Expand Finished section so Done, Failed, Cancelled are visible too
-        composeRule.onNodeWithTag("ai_jobs_list").performScrollToNode(hasTestTag("ai_jobs_finished_toggle"))
-        composeRule.onNodeWithTag("ai_jobs_finished_toggle").performClick()
-        composeRule.waitForIdle()
-
-        // Test Clear + Undo for Queued, Paused, Failed, Cancelled, Done
+        // Test Clear + Undo for Queued, Paused, Failed, Cancelled, Done using the top JOBS chip bar
         for (stateKey in listOf("QUEUED", "PAUSED", "FAILED", "CANCELLED", "DONE")) {
             val jId = jobIdsByStatus[stateKey]!!
-            composeRule.onNodeWithTag("ai_jobs_list").performScrollToNode(hasTestTag("ai_job_card_$jId"))
+            if (composeRule.onAllNodesWithTag("ai_jobs_chip_bar").fetchSemanticsNodes().isNotEmpty()) {
+                composeRule.onNodeWithTag("ai_jobs_chip_bar").performScrollToNode(hasTestTag("ai_job_chip_$jId"))
+                composeRule.onNodeWithTag("ai_job_chip_$jId").performClick()
+                composeRule.waitForIdle()
+            }
+            composeRule.onNodeWithTag("ai_job_card_$jId").assertIsDisplayed()
             composeRule.onNodeWithTag("ai_job_menu_$jId")
                 .assertWidthIsAtLeast(48.dp)
                 .assertHeightIsAtLeast(48.dp)
@@ -656,11 +656,14 @@ class AiImportFixesTest {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                 runBlocking { aiRepository.getJobsForSubject(subjectId).first().any { it.id == jId } }
             }
-            composeRule.onNodeWithTag("ai_jobs_list").performScrollToNode(hasTestTag("ai_job_card_$jId"))
+            if (composeRule.onAllNodesWithTag("ai_jobs_chip_bar").fetchSemanticsNodes().isNotEmpty()) {
+                composeRule.onNodeWithTag("ai_jobs_chip_bar").performScrollToNode(hasTestTag("ai_job_chip_$jId"))
+                composeRule.onNodeWithTag("ai_job_chip_$jId").performClick()
+                composeRule.waitForIdle()
+            }
             composeRule.onNodeWithTag("ai_job_card_$jId").assertIsDisplayed()
 
             // Now clear it permanently to Trash and close bar -> verify files remain in Trash
-            composeRule.onNodeWithTag("ai_jobs_list").performScrollToNode(hasTestTag("ai_job_card_$jId"))
             composeRule.onNodeWithTag("ai_job_menu_$jId").performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("ai_job_menu_clear_$jId").performClick()

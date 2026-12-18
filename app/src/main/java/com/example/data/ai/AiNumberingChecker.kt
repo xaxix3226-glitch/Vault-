@@ -54,6 +54,15 @@ object AiNumberingChecker {
     private val LOWERCASE_SINGLE_UNITS = setOf("m", "g", "s", "l")
     private val CASE_SENSITIVE_SINGLE_UNITS = setOf("N", "J", "W", "V", "K", "Ω")
 
+    private val INLINE_HIERARCHICAL_NUMBER_REGEX =
+        Regex("""(?<![0-9.,])(\d+(?:\.\d+)+)""")
+
+    private val INLINE_QUESTION_KEYWORD_REGEX =
+        Regex("""(?<![A-Za-z0-9])(?i)(?:question|vraag)(?:\s*/\s*(?:question|vraag))?\s+(\d+(?:\.\d+)*)""")
+
+    private val TABLE_CELL_SPLIT_REGEX =
+        Regex("""\s*\|\s*|\t+| {2,}""")
+
     fun checkResultNumbering(
         qDoc: ExtractedPaperDocument,
         qStartLineId: String,
@@ -70,27 +79,29 @@ object AiNumberingChecker {
         val mLines = extractLinesInSpan(mDoc, mStartLineId, mNextLineId)
 
         val qNumbers = extractDistinctNumbers(qLines)
-        val mNumbers = extractDistinctNumbers(mLines)
+        val mLeadingNumbers = extractDistinctNumbers(mLines)
+        val mCoverageNumbers = extractMemoCoverageNumbers(mLines, mLeadingNumbers)
 
         // If the question or the memo has no numbers at all, show no notice.
-        if (qNumbers.isEmpty() || mNumbers.isEmpty()) {
+        if (qNumbers.isEmpty() || mCoverageNumbers.isEmpty()) {
             return NumberingCheckReport()
         }
 
         // 1. Memo covers the question: every number in the question must appear in the memo
+        //    (at line start, anywhere in a line, or in a table cell)
         //    exactly or as a child of it (e.g. 1.1 is covered by 1.1.1).
         val missingFromMemo = qNumbers.filter { qNum ->
-            mNumbers.none { mNum -> isSameOrChild(candidate = mNum, parent = qNum) }
+            mCoverageNumbers.none { mNum -> isSameOrChild(candidate = mNum, parent = qNum) }
         }.map { it.displayText }
 
-        // 2. Memo too wide: a number in the memo that is not in the question and is not a
+        // 2. Memo too wide: a leading number in the memo that is not in the question and is not a
         //    child of one (for example 1.6 or Question 3). If the question lists sub-questions
         //    (e.g. 1.1, 1.2), the parent "Question 1" heading does not cover unrelated sibling 1.6.
         val qRootsWithSubQuestions = qNumbers
             .filter { it.segments.size >= 2 }
             .map { it.segments[0] }
             .toSet()
-        val extraInMemo = mNumbers.filter { mNum ->
+        val extraInMemo = mLeadingNumbers.filter { mNum ->
             qNumbers.none { qNum ->
                 if (qNum.segments.size == 1 && mNum.segments.size >= 2 && qNum.segments[0] in qRootsWithSubQuestions) {
                     false
@@ -159,6 +170,89 @@ object AiNumberingChecker {
             val parsed = parseLeadingNumber(line.text) ?: continue
             if (seenSegments.add(parsed.segments)) {
                 result.add(parsed)
+            }
+        }
+        return result
+    }
+
+    private fun extractMemoCoverageNumbers(
+        mLines: List<PaperTextLine>,
+        leadingNumbers: List<ParsedQuestionNumber>
+    ): List<ParsedQuestionNumber> {
+        val seenSegments = LinkedHashSet<List<Int>>()
+        val result = ArrayList<ParsedQuestionNumber>(leadingNumbers.size + 8)
+        for (item in leadingNumbers) {
+            if (seenSegments.add(item.segments)) {
+                result.add(item)
+            }
+        }
+        for (line in mLines) {
+            val cells = line.text.split(TABLE_CELL_SPLIT_REGEX)
+            val candidatesToScan = if (cells.size > 1) cells + line.text else listOf(line.text)
+            for (chunk in candidatesToScan) {
+                val trimmedChunk = chunk.trim()
+                if (trimmedChunk.isEmpty()) continue
+                parseLeadingNumber(trimmedChunk)?.let { parsedCell ->
+                    if (seenSegments.add(parsedCell.segments)) {
+                        result.add(parsedCell)
+                    }
+                }
+                for (match in INLINE_QUESTION_KEYWORD_REGEX.findAll(trimmedChunk)) {
+                    val numStr = match.groupValues[1]
+                    val remainder = trimmedChunk.substring(match.range.last + 1)
+                    if (!hasValidBoundary(remainder)) continue
+                    val parts = parsePositiveSegments(numStr) ?: continue
+                    if (seenSegments.add(parts)) {
+                        val display = if (parts.size == 1) "Question ${parts[0]}" else parts.joinToString(".")
+                        result.add(
+                            ParsedQuestionNumber(
+                                displayText = display,
+                                segments = parts,
+                                fromQuestionKeyword = true
+                            )
+                        )
+                    }
+                }
+                for (match in INLINE_HIERARCHICAL_NUMBER_REGEX.findAll(trimmedChunk)) {
+                    val numStr = match.groupValues[1]
+                    val startIdx = match.range.first
+                    if (startIdx > 0) {
+                        val charBefore = trimmedChunk[startIdx - 1]
+                        val validBefore = charBefore.isWhitespace() ||
+                            charBefore == '(' ||
+                            charBefore == '[' ||
+                            charBefore == '|' ||
+                            charBefore == ':' ||
+                            charBefore == ';' ||
+                            charBefore == '-' ||
+                            charBefore == '–' ||
+                            charBefore == '/' ||
+                            charBefore == '•' ||
+                            charBefore == ','
+                        if (!validBefore) continue
+                        val prefixBeforeMatch = trimmedChunk.substring(0, startIdx).trimEnd()
+                        val lastNonSpace = prefixBeforeMatch.lastOrNull()
+                        val partsPeek = parsePositiveSegments(numStr) ?: continue
+                        if (partsPeek.size == 2 &&
+                            lastNonSpace in setOf('=', '≈', '<', '>', '+', '×', '÷', '*', '^')
+                        ) {
+                            continue
+                        }
+                    }
+                    val remainder = trimmedChunk.substring(match.range.last + 1)
+                    if (!hasValidBoundary(remainder)) continue
+                    val parts = parsePositiveSegments(numStr) ?: continue
+                    if (looksLikeMeasurementOrValue(remainder)) continue
+                    if (seenSegments.add(parts)) {
+                        result.add(
+                            ParsedQuestionNumber(
+                                displayText = parts.joinToString("."),
+                                segments = parts,
+                                fromQuestionKeyword = false
+                            )
+                        )
+                    }
+                }
             }
         }
         return result
