@@ -789,6 +789,8 @@ private fun StudyVaultAppContent(
                     onDownloadTesseractLang = { viewModel.downloadTesseractLanguage(it) },
                     onCancelTesseractDownload = { viewModel.cancelTesseractDownload(it) },
                     onRemoveTesseractLang = { viewModel.removeTesseractLanguage(it) },
+                    onAddExtraQuestionWord = { viewModel.addExtraQuestionWord(it) },
+                    onRemoveExtraQuestionWord = { viewModel.removeExtraQuestionWord(it) },
                     onRemoveAiKey = { viewModel.removeAiKey() },
                     onDismissAiModelNotice = { viewModel.dismissAiModelNotice() }
                 )
@@ -1810,6 +1812,8 @@ private fun StudyVaultAppContent(
                 val setupSubject = activeSubject ?: subjects.firstOrNull { it.id == screen.subjectId }
                 val topics by viewModel.getTopicsForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
+                val paperFolders by viewModel.getPaperFoldersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
                 val activeAiQueueCount by viewModel.activeAiQueueCount.collectAsStateWithLifecycle()
 
                 AiImportFlowScreen(
@@ -1820,6 +1824,16 @@ private fun StudyVaultAppContent(
                     aiSettings = aiSettings,
                     tesseractState = tesseractState,
                     activeQueueCount = activeAiQueueCount,
+                    paperFolders = paperFolders,
+                    initialPaperFolderId = selectedPaperFolders[screen.subjectId],
+                    onCreatePaperFolder = { name, onCreated ->
+                        viewModel.createPaperFolder(
+                            subjectId = screen.subjectId,
+                            name = name,
+                            selectAfterCreate = true,
+                            onCreated = onCreated
+                        )
+                    },
                     onBack = { viewModel.navigateBack() },
                     onAddNewTopic = { targetSubjectId, name, onAdded ->
                         viewModel.addTopic(targetSubjectId, name, onAdded = onAdded)
@@ -1829,10 +1843,13 @@ private fun StudyVaultAppContent(
                     onDownloadTesseractPack = { viewModel.downloadTesseractDefaultPack() },
                     onMarkNotificationPermissionAsked = { viewModel.markAiNotificationPermissionAsked() },
                     onStartJob = { sId, tId, prompt, drafts, cb ->
-                        viewModel.startAiImportJob(sId, tId, prompt, drafts, emptyList(), cb)
+                        viewModel.startAiImportJob(sId, tId, prompt, drafts, emptyList(), null, cb)
                     },
                     onStartJobWithRequests = { sId, tId, prompt, requests, drafts, cb ->
-                        viewModel.startAiImportJob(sId, tId, prompt, drafts, requests, cb)
+                        viewModel.startAiImportJob(sId, tId, prompt, drafts, requests, null, cb)
+                    },
+                    onStartJobWithFullPaperSave = { sId, tId, prompt, requests, drafts, folderId, cb ->
+                        viewModel.startAiImportJob(sId, tId, prompt, drafts, requests, folderId, cb)
                     },
                     onJobGenerated = { _ ->
                         viewModel.showAddedAiJobBanner(screen.subjectId)

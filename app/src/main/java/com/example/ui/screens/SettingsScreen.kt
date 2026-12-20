@@ -159,6 +159,8 @@ fun SettingsScreen(
     onDownloadTesseractLang: (TesseractLanguage) -> Unit = {},
     onCancelTesseractDownload: (TesseractLanguage) -> Unit = {},
     onRemoveTesseractLang: (TesseractLanguage) -> Unit = {},
+    onAddExtraQuestionWord: (String) -> Boolean = { false },
+    onRemoveExtraQuestionWord: (String) -> Unit = {},
     onRemoveAiKey: () -> Unit = {},
     onDismissAiModelNotice: () -> Unit = {}
 ) {
@@ -284,6 +286,8 @@ fun SettingsScreen(
                     onDownloadTesseractLang = onDownloadTesseractLang,
                     onCancelTesseractDownload = onCancelTesseractDownload,
                     onRemoveTesseractLang = onRemoveTesseractLang,
+                    onAddExtraQuestionWord = onAddExtraQuestionWord,
+                    onRemoveExtraQuestionWord = onRemoveExtraQuestionWord,
                     onRemoveKey = onRemoveAiKey,
                     onDismissModelSwitchedNotice = onDismissAiModelNotice
                 )

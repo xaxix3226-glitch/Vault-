@@ -25,11 +25,17 @@ class AiImportWorker(
         const val KEY_TOTAL = "total_papers"
         const val KEY_LOCAL_READ_ONLY = "local_read_only"
         const val KEY_RESUME_EXPIRED_DAILY = "resume_expired_daily"
+        const val KEY_SAVE_FULL_PAPERS_ONLY = "save_full_papers_only"
     }
 
     override suspend fun doWork(): Result {
         ensureNotificationChannel()
         val repo = DataModule.provideAiImportRepository(applicationContext)
+
+        if (inputData.getBoolean(KEY_SAVE_FULL_PAPERS_ONLY, false)) {
+            repo.savePendingFullPapersAcrossJobs()
+            return Result.success()
+        }
 
         if (inputData.getBoolean(KEY_LOCAL_READ_ONLY, false)) {
             repo.processLocalReadingForPausedJobs()

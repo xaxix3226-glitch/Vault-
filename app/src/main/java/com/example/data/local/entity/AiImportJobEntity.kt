@@ -43,7 +43,10 @@ data class AiImportJobEntity(
     val pauseRequested: Boolean = false,
     val pausedUntilEpochMs: Long? = null,
     val deletedAt: Long? = null,
-    val promptRequestsJson: String? = null
+    val promptRequestsJson: String? = null,
+    val fullPaperFolderId: Long? = null,
+    val savedFullPapersCount: Int = 0,
+    val skippedFullPapersCount: Int = 0
 ) {
     companion object {
         const val STATUS_QUEUED = "QUEUED"

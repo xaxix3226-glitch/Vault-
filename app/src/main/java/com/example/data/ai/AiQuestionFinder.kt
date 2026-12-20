@@ -1,5 +1,6 @@
 package com.example.data.ai
 
+import java.text.Normalizer
 import kotlin.math.min
 
 data class LocatedQuestionSpan(
@@ -23,6 +24,43 @@ data class ReferenceSuggestion(
 
 object AiQuestionFinder {
 
+    val BUILT_IN_QUESTION_KEYWORDS: List<String> = listOf(
+        "QUESTION",
+        "VRAAG",
+        "UMBUZO",
+        "IMIBUZO",
+        "MBUDZISO",
+        "POTSO",
+        "POTŠIŠO",
+        "XIVUTISO"
+    )
+
+    private val COMBINING_MARKS_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
+
+    private val BUILT_IN_FOLDED_KEYWORDS: Set<String> =
+        BUILT_IN_QUESTION_KEYWORDS.mapTo(LinkedHashSet()) { foldDiacritics(it).uppercase() }
+
+    private val SLASH_DUAL_KEYWORD_REGEX =
+        Regex("""^([\p{L}01|]+)\s*/\s*([\p{L}01|]+)(.*)$""")
+
+    @Volatile
+    private var extraQuestionWords: List<String> = emptyList()
+
+    @Volatile
+    private var cachedExtraFoldedSet: Set<String> = emptySet()
+
+    @Volatile
+    private var cachedRegexBundle: KeywordRegexBundle = buildKeywordRegexBundle(emptyList())
+
+    private class KeywordRegexBundle(
+        val alternationPattern: String,
+        val rangeRegex: Regex,
+        val singleNumberRegex: Regex,
+        val subLabelRegex: Regex,
+        val mainLabelRegex: Regex,
+        val wordLabelRegex: Regex
+    )
+
     private val NUMBER_WORDS = mapOf(
         "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
         "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
@@ -34,11 +72,119 @@ object AiQuestionFinder {
         "sestien" to 16, "sewentien" to 17, "agtien" to 18, "negentien" to 19, "twintig" to 20
     )
 
-    private val RANGE_REGEX =
-        Regex("""^(?i)(?:question|vraag|q)?\s*(\d+)\s*(?:to|-|–|—)\s*(?:(?:question|vraag|q)?\s*)?(\d+)$""")
+    private fun buildKeywordRegexBundle(extras: List<String>): KeywordRegexBundle {
+        val allForms = LinkedHashSet<String>()
+        for (kw in BUILT_IN_QUESTION_KEYWORDS) {
+            allForms.add(kw)
+            allForms.add(foldDiacritics(kw))
+        }
+        for (w in extras) {
+            allForms.add(w)
+            allForms.add(foldDiacritics(w))
+        }
+        val sortedByLengthDesc = allForms.filter { it.isNotBlank() }.sortedByDescending { it.length }
+        val altForNumbering = sortedByLengthDesc.joinToString("|") { Regex.escape(it) }
+        val altWithQ = (sortedByLengthDesc + "Q").joinToString("|") { Regex.escape(it) }
+        return KeywordRegexBundle(
+            alternationPattern = altForNumbering,
+            rangeRegex = Regex("""^(?iu)(?:$altWithQ)?\s*(\d+)\s*(?:to|-|–|—)\s*(?:(?:$altWithQ)?\s*)?(\d+)$"""),
+            singleNumberRegex = Regex("""^(?iu)(?:$altWithQ)?\s*(\d+(?:\.\d+)*)$"""),
+            subLabelRegex = Regex("""^(?:(?iu)$altWithQ)?\s*(\d+)(\.\d+(?:\.\d+)*)$"""),
+            mainLabelRegex = Regex("""^(?:(?iu)$altWithQ)?\s*(\d+)$"""),
+            wordLabelRegex = Regex("""^(?:(?iu)$altWithQ)?\s*([a-zA-Z]+)$""")
+        )
+    }
 
-    private val SINGLE_NUMBER_REGEX =
-        Regex("""^(?i)(?:question|vraag|q)?\s*(\d+(?:\.\d+)*)$""")
+    /**
+     * Folds combining diacritical marks (e.g. "POTŠIŠO" -> "POTSISO") so heading detection
+     * still matches when OCR drops accents or users type without diacritics.
+     */
+    fun foldDiacritics(text: String): String {
+        val normalized = Normalizer.normalize(text, Normalizer.Form.NFD)
+        return COMBINING_MARKS_REGEX.replace(normalized, "")
+    }
+
+    /**
+     * Validates and normalizes a user-supplied extra question heading word.
+     * Returns null when the input is blank, contains spaces, or has fewer than 3 letters.
+     */
+    fun normalizeExtraQuestionWord(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it.isWhitespace() }) return null
+        val letterCount = trimmed.count { it.isLetter() }
+        if (letterCount < 3) return null
+        return trimmed.uppercase()
+    }
+
+    fun getExtraQuestionWords(): List<String> = extraQuestionWords
+
+    fun setExtraQuestionWords(words: List<String>) {
+        val seenFolded = LinkedHashSet<String>()
+        val cleaned = mutableListOf<String>()
+        for (raw in words) {
+            val normalized = normalizeExtraQuestionWord(raw) ?: continue
+            val foldedKey = foldDiacritics(normalized).uppercase()
+            if (seenFolded.add(foldedKey)) {
+                cleaned.add(normalized)
+            }
+        }
+        extraQuestionWords = cleaned
+        cachedExtraFoldedSet = seenFolded
+        cachedRegexBundle = buildKeywordRegexBundle(cleaned)
+    }
+
+    fun getQuestionKeywordRegexAlternation(): String = cachedRegexBundle.alternationPattern
+
+    private val OTHER_SA_FOLDED_KEYWORDS: Set<String> = setOf(
+        "UMBUZO", "IMIBUZO", "MBUDZISO", "POTSO", "POTSISO", "XIVUTISO"
+    )
+
+    private val OTHER_SA_FILENAME_MARKERS: Regex = Regex(
+        """(?i)(?:^|[\s_\-\.])(zulu|isizulu|xhosa|isixhosa|sotho|sesotho|sepedi|pedi|tswana|setswana|venda|tshivenda|tsonga|xitsonga|swati|siswati|ndebele|isindebele|zul|xho|sot|nso|tsn|ven|tso|ssw|nbl|hl|fal)(?:$|[\s_\-\.])"""
+    )
+
+    /**
+     * Returns a lightweight language code hint for Tesseract backup OCR:
+     * "other" for languages that have no dedicated Tesseract file in this app (so English is used
+     * without showing a "download needed" prompt), "afr" for Afrikaans, or null for default/auto.
+     */
+    fun detectPaperLanguageCode(doc: ExtractedPaperDocument, displayName: String? = null): String? {
+        val nameHint = displayName?.trim().orEmpty()
+        if (nameHint.isNotEmpty() && OTHER_SA_FILENAME_MARKERS.containsMatchIn(nameHint)) {
+            val lower = nameHint.lowercase()
+            if (lower.contains("zulu") || lower.contains("xhosa") || lower.contains("sotho") ||
+                lower.contains("pedi") || lower.contains("tswana") || lower.contains("venda") ||
+                lower.contains("tsonga") || lower.contains("swati") || lower.contains("ndebele") ||
+                Regex("""(?i)(?:^|[\s_\-\.])(zul|xho|sot|nso|tsn|ven|tso|ssw|nbl)(?:$|[\s_\-\.])""").containsMatchIn(nameHint)
+            ) {
+                return "other"
+            }
+        }
+        val sampleLines = doc.pages.take(3).flatMap { it.lines }.take(120)
+        var sawOtherSa = false
+        var sawAfr = false
+        var sawEng = false
+        for (line in sampleLines) {
+            val folded = foldDiacritics(line.text).uppercase()
+            val firstWord = folded.trimStart { !it.isLetter() }.takeWhile { it.isLetter() }
+            if (firstWord in OTHER_SA_FOLDED_KEYWORDS || firstWord in cachedExtraFoldedSet) {
+                sawOtherSa = true
+            }
+            if (firstWord == "VRAAG" || folded.contains("VRAAG ")) sawAfr = true
+            if (firstWord == "QUESTION" || folded.contains("QUESTION ")) sawEng = true
+        }
+        return when {
+            sawOtherSa -> "other"
+            sawAfr && !sawEng -> "afr"
+            sawEng && !sawAfr -> "eng"
+            else -> null
+        }
+    }
+
+    fun usesLanguageWithoutTesseractFile(doc: ExtractedPaperDocument, displayName: String? = null): Boolean {
+        return detectPaperLanguageCode(doc, displayName) == "other"
+    }
 
     private val LEADING_NUMBER_OR_OCR_REGEX = Regex("""^([0-9OlI|]+)""")
 
@@ -47,7 +193,8 @@ object AiQuestionFinder {
     /**
      * Checks if a user request is number-only (Rule 3):
      * Lists of numbers (e.g. 2, 1.1, 3.2.1) or whole-number ranges ("1 to 3", "1-3"),
-     * each optionally prefixed q/question/vraag, separated by commas, "and", or "&".
+     * each optionally prefixed q/question/vraag (or another built-in/extra question word),
+     * separated by commas, "and", or "&".
      */
     fun isNumberOnlyRequest(request: String): Boolean {
         val trimmed = request.trim()
@@ -74,8 +221,9 @@ object AiQuestionFinder {
 
         val foundNumbers = mutableListOf<String>()
 
+        val bundle = cachedRegexBundle
         for (token in tokens) {
-            val rangeMatch = RANGE_REGEX.find(token)
+            val rangeMatch = bundle.rangeRegex.find(token)
             if (rangeMatch != null) {
                 val start = rangeMatch.groupValues[1].toIntOrNull() ?: return emptyList()
                 val end = rangeMatch.groupValues[2].toIntOrNull() ?: return emptyList()
@@ -93,7 +241,7 @@ object AiQuestionFinder {
                 continue
             }
 
-            val singleMatch = SINGLE_NUMBER_REGEX.find(token)
+            val singleMatch = bundle.singleNumberRegex.find(token)
             if (singleMatch != null) {
                 foundNumbers.add(singleMatch.groupValues[1])
                 continue
@@ -119,21 +267,19 @@ object AiQuestionFinder {
      */
     fun parseLabelTarget(label: String): Pair<Int, String?>? {
         val clean = label.trim()
-        val subRegex = Regex("""^(?:(?i)question|vraag|q)?\s*(\d+)(\.\d+(?:\.\d+)*)$""")
-        subRegex.find(clean)?.let { match ->
+        val bundle = cachedRegexBundle
+        bundle.subLabelRegex.find(clean)?.let { match ->
             val mainN = match.groupValues[1].toIntOrNull() ?: return null
             val subPart = "$mainN${match.groupValues[2]}"
             return mainN to subPart
         }
 
-        val mainRegex = Regex("""^(?:(?i)question|vraag|q)?\s*(\d+)$""")
-        mainRegex.find(clean)?.let { match ->
+        bundle.mainLabelRegex.find(clean)?.let { match ->
             val mainN = match.groupValues[1].toIntOrNull() ?: return null
             return mainN to null
         }
 
-        val wordRegex = Regex("""^(?:(?i)question|vraag|q)?\s*([a-zA-Z]+)$""")
-        wordRegex.find(clean)?.let { match ->
+        bundle.wordLabelRegex.find(clean)?.let { match ->
             val w = match.groupValues[1].lowercase()
             NUMBER_WORDS[w]?.let { return it to null }
         }
@@ -248,8 +394,8 @@ object AiQuestionFinder {
         val clean = trimmedLine.trimStart { !it.isLetterOrDigit() }.trim()
         if (clean.isEmpty()) return false
 
-        // 1. Check slash-joined dual keyword prefix: "QUESTION/VRAAG 3", "VRAAG / QUESTION 1", "QUESTI0N/VRAG 2"
-        val slashPrefixMatch = Regex("""^([A-Za-z01|]+)\s*/\s*([A-Za-z01|]+)(.*)$""").find(clean)
+        // 1. Check slash-joined dual keyword prefix: "QUESTION/VRAAG 3", "VRAAG / QUESTION 1", "POTŠIŠO/QUESTION 3"
+        val slashPrefixMatch = SLASH_DUAL_KEYWORD_REGEX.find(clean)
         if (slashPrefixMatch != null) {
             val kw1 = slashPrefixMatch.groupValues[1]
             val kw2 = slashPrefixMatch.groupValues[2]
@@ -343,19 +489,25 @@ object AiQuestionFinder {
     private fun isQuestionKeywordToken(rawToken: String): Boolean {
         if (rawToken.isEmpty()) return false
         val norm = normalizeKeywordOcr(rawToken)
-        if (norm == "Q" || norm == "QUESTION" || norm == "VRAAG") return true
+        if (norm == "Q") return true
         // Never treat plural "QUESTIONS" as a single main question heading via 1-char edit distance
         if (norm == "QUESTIONS") return false
+        if (norm in BUILT_IN_FOLDED_KEYWORDS || norm in cachedExtraFoldedSet) return true
         if (norm.length >= 4) {
-            if (levenshteinDistance(norm, "QUESTION") <= 1) return true
-            if (levenshteinDistance(norm, "VRAAG") <= 1) return true
+            if (BUILT_IN_FOLDED_KEYWORDS.any { kw -> kw.length >= 5 && levenshteinDistance(norm, kw) <= 1 }) {
+                return true
+            }
+            if (cachedExtraFoldedSet.any { kw -> kw.length >= 5 && levenshteinDistance(norm, kw) <= 1 }) {
+                return true
+            }
         }
         return false
     }
 
     private fun normalizeKeywordOcr(token: String): String {
-        val sb = StringBuilder(token.length)
-        for (ch in token) {
+        val folded = foldDiacritics(token)
+        val sb = StringBuilder(folded.length)
+        for (ch in folded) {
             sb.append(
                 when (ch) {
                     '0' -> 'O'
@@ -506,39 +658,44 @@ object AiQuestionFinder {
         return findHeadingIndicesForMainQuestion(allLines, n).map { allLines[it] }
     }
 
-    private enum class HeadingLang { EN, AF, BOTH }
-
-    private fun detectHeadingLanguage(text: String): HeadingLang {
+    private fun detectHeadingLanguageFamily(text: String): String {
         val clean = text.trimStart { !it.isLetterOrDigit() }.trim()
-        val upper = clean.uppercase()
-        val hasEn = upper.startsWith("QUESTION") || Regex("""^Q(?:\.|\s|\d|/)""").containsMatchIn(upper) ||
-            clean.takeWhile { it.isLetter() }.lowercase().let { w ->
-                w in setOf(
-                    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-                    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
-                    "eighteen", "nineteen", "twenty"
-                )
-            }
-        val hasAf = upper.contains("VRAAG") ||
-            clean.takeWhile { it.isLetter() }.lowercase().let { w ->
-                w in setOf(
-                    "een", "twee", "drie", "vier", "vyf", "ses", "sewe", "agt", "nege", "tien",
-                    "elf", "twaalf", "dertien", "veertien", "vyftien", "sestien", "sewentien",
-                    "agtien", "negentien", "twintig"
-                )
-            }
+        val upperFolded = foldDiacritics(clean).uppercase()
+        val firstWordRaw = clean.takeWhile { it.isLetter() }
+        val firstWordLower = firstWordRaw.lowercase()
+        val firstWordFolded = foldDiacritics(firstWordRaw).uppercase()
+
+        val hasEn = upperFolded.startsWith("QUESTION") ||
+            Regex("""^Q(?:\.|\s|\d|/)""").containsMatchIn(upperFolded) ||
+            firstWordLower in setOf(
+                "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+                "eighteen", "nineteen", "twenty"
+            )
+        val hasAf = upperFolded.contains("VRAAG") ||
+            firstWordLower in setOf(
+                "een", "twee", "drie", "vier", "vyf", "ses", "sewe", "agt", "nege", "tien",
+                "elf", "twaalf", "dertien", "veertien", "vyftien", "sestien", "sewentien",
+                "agtien", "negentien", "twintig"
+            )
+        val matchedOtherKeyword = firstWordFolded.takeIf { kw ->
+            kw != "QUESTION" && kw != "VRAAG" &&
+                (kw in BUILT_IN_FOLDED_KEYWORDS || kw in cachedExtraFoldedSet)
+        }
+
+        val count = (if (hasEn) 1 else 0) + (if (hasAf) 1 else 0) + (if (matchedOtherKeyword != null) 1 else 0)
         return when {
-            hasEn && hasAf -> HeadingLang.BOTH
-            hasAf -> HeadingLang.AF
-            else -> HeadingLang.EN
+            count > 1 -> "BOTH"
+            matchedOtherKeyword != null -> matchedOtherKeyword
+            hasAf -> "AF"
+            else -> "EN"
         }
     }
 
     private fun isDifferentLanguagePair(firstText: String, secondText: String): Boolean {
-        val l1 = detectHeadingLanguage(firstText)
-        val l2 = detectHeadingLanguage(secondText)
-        return (l1 == HeadingLang.EN && l2 == HeadingLang.AF) ||
-            (l1 == HeadingLang.AF && l2 == HeadingLang.EN)
+        val l1 = detectHeadingLanguageFamily(firstText)
+        val l2 = detectHeadingLanguageFamily(secondText)
+        return l1 != "BOTH" && l2 != "BOTH" && l1 != l2
     }
 
     private fun findHeadingIndicesForMainQuestion(allLines: List<PaperTextLine>, n: Int): List<Int> {

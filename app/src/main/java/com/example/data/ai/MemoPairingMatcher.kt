@@ -108,8 +108,17 @@ object MemoPairingMatcher {
         return match?.groupValues?.getOrNull(1)
     }
 
-    private fun extractYear(fileName: String): String? {
+    fun extractYear(fileName: String): String? {
         val match = Regex("""\b(19\d{2}|20\d{2})\b""").find(fileName)
         return match?.groupValues?.getOrNull(1)
+    }
+
+    fun cleanPaperTitle(displayName: String): String {
+        return displayName
+            .removeSuffix(".pdf")
+            .removeSuffix(".PDF")
+            .replace('_', ' ')
+            .replace(Regex("""\s+"""), " ")
+            .trim()
     }
 }

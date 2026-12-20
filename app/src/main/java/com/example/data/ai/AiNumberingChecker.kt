@@ -22,8 +22,29 @@ data class NumberingCheckReport(
  */
 object AiNumberingChecker {
 
-    private val QUESTION_KEYWORD_REGEX =
-        Regex("""^(?i)(?:question|vraag)(?:\s*/\s*(?:question|vraag))?\s+(\d+(?:\.\d+)*)""")
+    @Volatile
+    private var cachedKeywordAlt: String = ""
+
+    @Volatile
+    private var cachedQuestionKeywordRegex: Regex = buildQuestionKeywordRegex(AiQuestionFinder.getQuestionKeywordRegexAlternation())
+
+    @Volatile
+    private var cachedInlineQuestionKeywordRegex: Regex = buildInlineQuestionKeywordRegex(AiQuestionFinder.getQuestionKeywordRegexAlternation())
+
+    private fun buildQuestionKeywordRegex(alt: String): Regex =
+        Regex("""^(?iu)(?:$alt)(?:\s*/\s*(?:$alt))?\s+(\d+(?:\.\d+)*)""")
+
+    private fun buildInlineQuestionKeywordRegex(alt: String): Regex =
+        Regex("""(?<![\p{L}\p{N}])(?iu)(?:$alt)(?:\s*/\s*(?:$alt))?\s+(\d+(?:\.\d+)*)""")
+
+    private fun ensureRegexesCurrent() {
+        val alt = AiQuestionFinder.getQuestionKeywordRegexAlternation()
+        if (alt != cachedKeywordAlt) {
+            cachedKeywordAlt = alt
+            cachedQuestionKeywordRegex = buildQuestionKeywordRegex(alt)
+            cachedInlineQuestionKeywordRegex = buildInlineQuestionKeywordRegex(alt)
+        }
+    }
 
     private val HIERARCHICAL_NUMBER_REGEX =
         Regex("""^(\d+(?:\.\d+)+)""")
@@ -56,9 +77,6 @@ object AiNumberingChecker {
 
     private val INLINE_HIERARCHICAL_NUMBER_REGEX =
         Regex("""(?<![0-9.,])(\d+(?:\.\d+)+)""")
-
-    private val INLINE_QUESTION_KEYWORD_REGEX =
-        Regex("""(?<![A-Za-z0-9])(?i)(?:question|vraag)(?:\s*/\s*(?:question|vraag))?\s+(\d+(?:\.\d+)*)""")
 
     private val TABLE_CELL_SPLIT_REGEX =
         Regex("""\s*\|\s*|\t+| {2,}""")
@@ -197,7 +215,8 @@ object AiNumberingChecker {
                         result.add(parsedCell)
                     }
                 }
-                for (match in INLINE_QUESTION_KEYWORD_REGEX.findAll(trimmedChunk)) {
+                ensureRegexesCurrent()
+                for (match in cachedInlineQuestionKeywordRegex.findAll(trimmedChunk)) {
                     val numStr = match.groupValues[1]
                     val remainder = trimmedChunk.substring(match.range.last + 1)
                     if (!hasValidBoundary(remainder)) continue
@@ -262,8 +281,9 @@ object AiNumberingChecker {
         val trimmed = rawText.trimStart()
         if (trimmed.isEmpty()) return null
 
-        // Pattern A: "Question 2" / "Question 2.1"
-        QUESTION_KEYWORD_REGEX.find(trimmed)?.let { match ->
+        // Pattern A: "Question 2" / "Vraag 2" / "UMBUZO 2.1" / "POTŠIŠO 2" / extra words
+        ensureRegexesCurrent()
+        cachedQuestionKeywordRegex.find(trimmed)?.let { match ->
             val numStr = match.groupValues[1]
             val remainder = trimmed.substring(match.range.last + 1)
             if (!hasValidBoundary(remainder)) return null

@@ -40,7 +40,12 @@ data class AiImportPaperEntity(
     val foundCount: Int = 0,
     val outlineSummary: String? = null,
     val readEngineLabel: String? = null,
-    val secondsPerPage: Double? = null
+    val secondsPerPage: Double? = null,
+    val saveAsFullPaper: Boolean = false,
+    val saveFolderId: Long? = null,
+    val customPaperName: String? = null,
+    val fullPaperSaveStatus: String? = null,
+    val savedFullPaperId: Long? = null
 ) {
     fun getQuestionPaths(): List<String> = decodePaths(questionPathsJson)
 
@@ -54,6 +59,11 @@ data class AiImportPaperEntity(
         const val STATUS_NOTHING_FOUND = "NOTHING_FOUND"
         const val STATUS_NEEDS_CHECK = "NEEDS_CHECK"
         const val STATUS_FAILED = "FAILED"
+
+        const val SAVE_STATUS_PENDING = "PENDING"
+        const val SAVE_STATUS_SAVED = "SAVED"
+        const val SAVE_STATUS_ALREADY_IN_PAPERS = "ALREADY_IN_PAPERS"
+        const val SAVE_STATUS_FAILED = "FAILED"
 
         fun encodePaths(paths: List<String>): String {
             val arr = JSONArray()

@@ -26,6 +26,7 @@ object AiImportQueueManager {
     const val UNIQUE_WORK_NAME = "studyvault_ai_import_queue"
     const val UNIQUE_DAILY_RESUME_WORK_NAME = "studyvault_ai_daily_resume"
     const val UNIQUE_LOCAL_READ_WORK_NAME = "studyvault_ai_local_read"
+    const val UNIQUE_SAVE_FULL_PAPERS_WORK_NAME = "studyvault_ai_save_full_papers"
 
     fun enqueueProcessing(context: Context, replaceExisting: Boolean = false) {
         val appContext = context.applicationContext
@@ -95,6 +96,18 @@ object AiImportQueueManager {
         WorkManager.getInstance(appContext).enqueueUniqueWork(
             UNIQUE_LOCAL_READ_WORK_NAME,
             ExistingWorkPolicy.KEEP,
+            request
+        )
+    }
+
+    fun enqueueSaveFullPapersOnly(context: Context) {
+        val appContext = context.applicationContext
+        val request = OneTimeWorkRequestBuilder<AiImportWorker>()
+            .setInputData(workDataOf(AiImportWorker.KEY_SAVE_FULL_PAPERS_ONLY to true))
+            .build()
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
+            UNIQUE_SAVE_FULL_PAPERS_WORK_NAME,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
             request
         )
     }

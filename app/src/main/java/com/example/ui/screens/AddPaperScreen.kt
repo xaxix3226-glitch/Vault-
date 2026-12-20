@@ -79,6 +79,7 @@ import com.example.data.util.StorageManager
 import com.example.data.util.TextDraftManager
 import com.example.ui.components.ImportSourceSelectorDialog
 import com.example.ui.components.MathTextEditorPanel
+import com.example.ui.components.PaperFolderPickerSection
 import com.example.ui.components.TextEditorPaneMode
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
@@ -88,7 +89,7 @@ import com.example.ui.theme.LightSuccess
 import com.example.ui.theme.LightTeal
 import com.example.ui.theme.OnAmberText
 import com.example.ui.theme.SuccessGreen
-import com.example.ui.viewmodel.PaperSlotSource
+import com.example.data.repository.PaperSlotSource
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -150,8 +151,6 @@ fun AddPaperScreen(
     var compressPdf by rememberSaveable { mutableStateOf(false) }
 
     var selectedFolderId by rememberSaveable { mutableStateOf(initialFolderId) }
-    var showNewFolderDialog by remember { mutableStateOf(false) }
-    var newFolderNameInput by remember { mutableStateOf("") }
 
     var sourceDialogSlotIsMemo by remember { mutableStateOf<Boolean?>(null) }
     var textEditorSlotIsMemo by remember { mutableStateOf<Boolean?>(null) }
@@ -489,82 +488,14 @@ fun AddPaperScreen(
                                 .testTag("paper_name_input")
                         )
 
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "Folder",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            FlowRow(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("paper_folder_chips"),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                folders.forEach { folder ->
-                                    val isSel = selectedFolderId == folder.id
-                                    FilterChip(
-                                        selected = isSel,
-                                        onClick = { if (!isSaving) selectedFolderId = folder.id },
-                                        enabled = !isSaving,
-                                        shape = RoundedCornerShape(50),
-                                        label = {
-                                            Text(
-                                                text = folder.name,
-                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
-                                            )
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = DeepTeal,
-                                            selectedLabelColor = Color.White,
-                                            containerColor = MaterialTheme.colorScheme.surface,
-                                            labelColor = MaterialTheme.colorScheme.onSurface
-                                        ),
-                                        modifier = Modifier.heightIn(min = 38.dp)
-                                    )
-                                }
-
-                                AssistChip(
-                                    onClick = {
-                                        if (!isSaving) {
-                                            newFolderNameInput = ""
-                                            showNewFolderDialog = true
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(50),
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = AppIcons.Add,
-                                            contentDescription = null,
-                                            tint = DeepTeal,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = "New folder",
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = DeepTeal
-                                        )
-                                    },
-                                    colors = AssistChipDefaults.assistChipColors(
-                                        containerColor = LightTeal.copy(alpha = 0.5f)
-                                    ),
-                                    border = BorderStroke(1.dp, DeepTeal.copy(alpha = 0.3f)),
-                                    modifier = Modifier.heightIn(min = 38.dp)
-                                )
-                            }
-
-                            if (folders.isEmpty()) {
-                                Text(
-                                    text = "No folders yet — a \"My papers\" folder will be created automatically, or tap New folder.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        PaperFolderPickerSection(
+                            folders = folders,
+                            selectedFolderId = selectedFolderId,
+                            onSelectFolder = { selectedFolderId = it },
+                            onCreateFolder = onCreateFolder,
+                            enabled = !isSaving,
+                            testTagPrefix = "paper_folder"
+                        )
                     }
                 }
 
@@ -684,50 +615,6 @@ fun AddPaperScreen(
         )
     }
 
-    if (showNewFolderDialog) {
-        AlertDialog(
-            onDismissRequest = { showNewFolderDialog = false },
-            title = { Text("New folder", fontWeight = FontWeight.Bold) },
-            text = {
-                OutlinedTextField(
-                    value = newFolderNameInput,
-                    onValueChange = { newFolderNameInput = it },
-                    label = { Text("Folder name") },
-                    placeholder = { Text("e.g. Term 1, June exam, Trials, Finals") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val trimmed = newFolderNameInput.trim()
-                        if (trimmed.isNotBlank()) {
-                            onCreateFolder(trimmed) { createdId ->
-                                selectedFolderId = createdId
-                            }
-                            showNewFolderDialog = false
-                        }
-                    },
-                    enabled = newFolderNameInput.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Text("Create", fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showNewFolderDialog = false },
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Text("Cancel")
-                }
-            },
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

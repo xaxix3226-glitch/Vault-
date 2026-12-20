@@ -139,6 +139,43 @@ object TesseractOcrManager {
             .joinToString("+") { it.code }
     }
 
+    /**
+     * Resolves which downloaded Tesseract language file(s) to use for a paper.
+     * When [languageCode] has no Tesseract file (for example isiZulu, isiXhosa, Sesotho,
+     * Sepedi, Setswana, Tshivenda, Xitsonga, or Afrikaans when not downloaded),
+     * falls back to English ("eng") without reporting a missing download.
+     */
+    fun resolveLanguageSpecForPaper(context: Context, languageCode: String? = null): String {
+        val appContext = context.applicationContext
+        val hasEng = isLanguageDownloaded(appContext, TesseractLanguage.ENGLISH)
+        val hasAfr = isLanguageDownloaded(appContext, TesseractLanguage.AFRIKAANS)
+        val cleanCode = languageCode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+        return when {
+            cleanCode == null -> getAvailableLanguageSpec(appContext)
+            cleanCode == "af" || cleanCode == "afr" -> when {
+                hasAfr && hasEng -> "${TesseractLanguage.AFRIKAANS.code}+${TesseractLanguage.ENGLISH.code}"
+                hasAfr -> TesseractLanguage.AFRIKAANS.code
+                hasEng -> TesseractLanguage.ENGLISH.code
+                else -> ""
+            }
+            cleanCode == "en" || cleanCode == "eng" -> when {
+                hasEng && hasAfr -> "${TesseractLanguage.ENGLISH.code}+${TesseractLanguage.AFRIKAANS.code}"
+                hasEng -> TesseractLanguage.ENGLISH.code
+                hasAfr -> TesseractLanguage.AFRIKAANS.code
+                else -> ""
+            }
+            else -> {
+                // Any language without its own Tesseract file uses the English file when available.
+                when {
+                    hasEng -> TesseractLanguage.ENGLISH.code
+                    hasAfr -> TesseractLanguage.AFRIKAANS.code
+                    else -> ""
+                }
+            }
+        }
+    }
+
     fun refreshState(context: Context): TesseractDownloadUiState {
         val currentMap = _uiState.value.languages
         val updated = TesseractLanguage.entries.associateWith { lang ->
@@ -382,9 +419,13 @@ object TesseractOcrManager {
      * Runs Tesseract OCR on [bitmap] using any downloaded language files in `filesDir/tessdata`.
      * Executes one page at a time under [ocrLock] so native memory stays bounded.
      */
-    fun recognizeBitmap(context: Context, bitmap: Bitmap): List<OcrRawLine> {
+    fun recognizeBitmap(
+        context: Context,
+        bitmap: Bitmap,
+        languageCode: String? = null
+    ): List<OcrRawLine> {
         val appContext = context.applicationContext
-        val langSpec = getAvailableLanguageSpec(appContext)
+        val langSpec = resolveLanguageSpecForPaper(appContext, languageCode)
         if (langSpec.isBlank()) return emptyList()
         if (bitmap.width <= 0 || bitmap.height <= 0) return emptyList()
 

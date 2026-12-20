@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -30,6 +32,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -57,6 +61,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
@@ -64,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.ai.AiKeyStoreManager
+import com.example.data.ai.AiQuestionFinder
 import com.example.data.ai.AiSettingsState
 import com.example.data.ai.GeminiModelOption
 import com.example.data.ai.ScannedPageReaderMode
@@ -126,6 +132,8 @@ fun AiImportSettingsCard(
     onDownloadTesseractLang: (TesseractLanguage) -> Unit = {},
     onCancelTesseractDownload: (TesseractLanguage) -> Unit = {},
     onRemoveTesseractLang: (TesseractLanguage) -> Unit = {},
+    onAddExtraQuestionWord: (String) -> Boolean = { false },
+    onRemoveExtraQuestionWord: (String) -> Unit = {},
     onRemoveKey: () -> Unit,
     onDismissModelSwitchedNotice: () -> Unit,
     modifier: Modifier = Modifier
@@ -135,6 +143,8 @@ fun AiImportSettingsCard(
     var showKey by remember { mutableStateOf(false) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
     var showRemoveConfirm by remember { mutableStateOf(false) }
+    var extraWordDraft by remember { mutableStateOf("") }
+    var extraWordError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(aiSettings.hasApiKey, initialKeyText) {
         if (!aiSettings.hasApiKey && initialKeyText.isEmpty() && keyDraft.isNotEmpty()) {
@@ -829,6 +839,143 @@ fun AiImportSettingsCard(
                                             .testTag("tesseract_progress_${lang.code}")
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // EXTRA QUESTION WORDS section
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "EXTRA QUESTION WORDS",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_extra_question_words_card")
+            ) {
+                fun submitExtraWord() {
+                    val trimmed = extraWordDraft.trim()
+                    val normalized = AiQuestionFinder.normalizeExtraQuestionWord(trimmed)
+                    if (normalized == null) {
+                        extraWordError = if (trimmed.any { it.isWhitespace() }) {
+                            "Enter one word without spaces"
+                        } else {
+                            "Enter at least 3 letters"
+                        }
+                        return
+                    }
+                    val added = onAddExtraQuestionWord(normalized)
+                    if (added) {
+                        extraWordDraft = ""
+                        extraWordError = null
+                    } else {
+                        extraWordError = "Already added"
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Extra question words",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Add words printed before question numbers in other languages. Used for papers and memos.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = extraWordDraft,
+                            onValueChange = {
+                                extraWordDraft = it
+                                if (extraWordError != null) extraWordError = null
+                            },
+                            singleLine = true,
+                            placeholder = { Text("e.g. UMBUZO") },
+                            isError = extraWordError != null,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { submitExtraWord() }),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = DeepTeal,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("ai_extra_question_word_input")
+                        )
+                        Button(
+                            onClick = { submitExtraWord() },
+                            enabled = extraWordDraft.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("ai_extra_question_word_add_button")
+                        ) {
+                            Text("Add", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (extraWordError != null) {
+                        Text(
+                            text = extraWordError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DangerRed,
+                            modifier = Modifier.testTag("ai_extra_question_word_error")
+                        )
+                    }
+                    if (aiSettings.extraQuestionWords.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            aiSettings.extraQuestionWords.forEach { word ->
+                                InputChip(
+                                    selected = false,
+                                    onClick = { onRemoveExtraQuestionWord(word) },
+                                    label = {
+                                        Text(
+                                            text = word,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = AppIcons.Close,
+                                            contentDescription = "Remove $word",
+                                            modifier = Modifier.size(InputChipDefaults.IconSize)
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ai_extra_word_chip_$word")
+                                )
                             }
                         }
                     }

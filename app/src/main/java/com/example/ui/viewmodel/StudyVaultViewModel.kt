@@ -38,6 +38,7 @@ import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
+import com.example.data.repository.PaperSlotSource
 import com.example.data.repository.QuestionTrimUndoState
 import com.example.data.repository.StudyVaultRepository
 import com.example.ui.components.AiKeyTestUiState
@@ -148,29 +149,6 @@ data class TrashPromptState(
         } else {
             "${targets.size} items moved to Trash"
         }
-}
-
-sealed interface PaperSlotSource {
-    data class PdfUri(
-        val uri: Uri,
-        val displayName: String,
-        val sizeBytes: Long
-    ) : PaperSlotSource
-
-    data class ImageUris(
-        val uris: List<Uri>,
-        val displayName: String,
-        val sizeBytes: Long
-    ) : PaperSlotSource
-
-    data class TextStrand(
-        val stagedWebpPath: String,
-        val stagedCoverPath: String?,
-        val rawText: String,
-        val autoDetectMath: Boolean,
-        val displayName: String,
-        val sizeBytes: Long
-    ) : PaperSlotSource
 }
 
 class StudyVaultViewModel(
@@ -930,67 +908,40 @@ class StudyVaultViewModel(
             var resolvedFolderId = folderId ?: 0L
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val targetFolderId = if (folderId != null && folderId > 0L) {
-                        folderId
-                    } else {
-                        repository.ensureDefaultPaperFolderForSubject(subjectId)
-                    }
-                    resolvedFolderId = targetFolderId
-
-                    val papersDir = StorageManager.getPapersDir(app)
-                    val coversDir = StorageManager.getPaperCoversDir(app)
-                    onProgress("Copying paper PDF...")
-                    val paperPrep = when (
-                        val p = NoteAttachmentManager.preparePdfDocumentImport(app, paperUri, papersDir, coversDir)
-                    ) {
-                        is NoteAttachmentManager.PdfImportPreparation.Ready -> p.item
-                        is NoteAttachmentManager.PdfImportPreparation.Error -> throw IllegalStateException(p.message)
-                    }
-
-                    val memoPrep = if (memoUri != null) {
-                        onProgress("Copying memo PDF...")
-                        when (val m = NoteAttachmentManager.preparePdfDocumentImport(app, memoUri, papersDir, coversDir)) {
-                            is NoteAttachmentManager.PdfImportPreparation.Ready -> m.item
-                            is NoteAttachmentManager.PdfImportPreparation.Error -> {
-                                NoteAttachmentManager.deleteAttachmentFile(paperPrep.filePath)
-                                NoteAttachmentManager.deleteAttachmentFile(paperPrep.coverPath)
-                                throw IllegalStateException(m.message)
-                            }
-                        }
-                    } else null
-
-                    val cleanName = name.trim().ifBlank {
-                        paperPrep.displayName
-                            .removeSuffix(".pdf")
-                            .removeSuffix(".PDF")
-                            .replace('_', ' ')
-                            .trim()
-                    }
-                    val entity = PaperEntity(
+                    val outcome = repository.saveFullPaperFromSources(
+                        context = app,
                         subjectId = subjectId,
-                        folderId = targetFolderId,
-                        name = cleanName,
-                        paperYear = paperYear?.takeIf { it in 1980..2100 },
-                        paperType = paperType?.trim()?.ifBlank { null },
-                        totalMarks = totalMarks.coerceIn(1, 500),
-                        paperPdfPath = paperPrep.filePath,
-                        memoPdfPath = memoPrep?.filePath,
-                        coverPath = paperPrep.coverPath,
-                        pageCount = paperPrep.pageCount,
-                        memoPageCount = memoPrep?.pageCount ?: 0,
-                        paperSizeBytes = paperPrep.sizeBytes,
-                        memoSizeBytes = memoPrep?.sizeBytes ?: 0L,
-                        sha256Hash = paperPrep.sha256Hash
+                        folderId = folderId,
+                        paperSource = PaperSlotSource.PdfUri(
+                            uri = paperUri,
+                            displayName = NoteAttachmentManager.resolvePdfDisplayName(app, paperUri),
+                            sizeBytes = StorageManager.estimateUriSizeBytes(app, listOf(paperUri))
+                        ),
+                        memoSource = memoUri?.let {
+                            PaperSlotSource.PdfUri(
+                                uri = it,
+                                displayName = NoteAttachmentManager.resolvePdfDisplayName(app, it),
+                                sizeBytes = StorageManager.estimateUriSizeBytes(app, listOf(it))
+                            )
+                        },
+                        name = name,
+                        paperYear = paperYear,
+                        paperType = paperType,
+                        totalMarks = totalMarks,
+                        compressPdf = compressPdf,
+                        skipIfDuplicate = false,
+                        onProgress = onProgress
                     )
-                    val paperId = repository.insertPaper(entity)
-
-                    if (compressPdf) {
-                        onProgress("Compressing paper PDF...")
-                        repository.compressPaperPdf(app, paperId) { done, total ->
-                            onProgress("Compressing page $done of $total...")
+                    when (outcome) {
+                        is com.example.data.repository.SaveFullPaperOutcome.Saved -> {
+                            resolvedFolderId = outcome.folderId
+                            outcome.paperId
+                        }
+                        is com.example.data.repository.SaveFullPaperOutcome.AlreadyExists -> {
+                            resolvedFolderId = outcome.existingPaper.folderId
+                            outcome.existingPaper.id
                         }
                     }
-                    paperId
                 }
             }
 
@@ -1042,127 +993,27 @@ class StudyVaultViewModel(
             var resolvedFolderId = folderId ?: 0L
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val targetFolderId = if (folderId != null && folderId > 0L) {
-                        folderId
-                    } else {
-                        repository.ensureDefaultPaperFolderForSubject(subjectId)
-                    }
-                    resolvedFolderId = targetFolderId
-
-                    val papersDir = StorageManager.getPapersDir(app)
-                    val coversDir = StorageManager.getPaperCoversDir(app)
-
-                    fun prepareSlot(
-                        src: PaperSlotSource,
-                        isMemo: Boolean
-                    ): NoteAttachmentManager.PreparedPdfImport {
-                        val roleLabel = if (isMemo) "memo" else "paper"
-                        return when (src) {
-                            is PaperSlotSource.PdfUri -> {
-                                onProgress("Copying $roleLabel PDF...")
-                                when (val p = NoteAttachmentManager.preparePdfDocumentImport(app, src.uri, papersDir, coversDir)) {
-                                    is NoteAttachmentManager.PdfImportPreparation.Ready -> p.item
-                                    is NoteAttachmentManager.PdfImportPreparation.Error -> throw IllegalStateException(p.message)
-                                }
-                            }
-                            is PaperSlotSource.ImageUris -> {
-                                onProgress("Building $roleLabel from images...")
-                                MathTextStrandRenderer.buildPdfFromImageUris(
-                                    context = app,
-                                    uris = src.uris,
-                                    targetDir = papersDir,
-                                    coversDir = coversDir,
-                                    filePrefix = if (isMemo) "memo_images" else "paper_images"
-                                ).getOrElse { throw it }
-                            }
-                            is PaperSlotSource.TextStrand -> {
-                                onProgress("Saving typed $roleLabel...")
-                                val staged = File(src.stagedWebpPath)
-                                if (!staged.exists() || staged.length() <= 0L) {
-                                    throw IllegalStateException("Typed $roleLabel render file was not found.")
-                                }
-                                if (!papersDir.exists()) papersDir.mkdirs()
-                                if (!coversDir.exists()) coversDir.mkdirs()
-                                val destFile = File(
-                                    papersDir,
-                                    "${if (isMemo) "memo_text" else "paper_text"}_${System.currentTimeMillis()}.webp"
-                                )
-                                staged.inputStream().use { input ->
-                                    java.io.FileOutputStream(destFile).use { output ->
-                                        input.copyTo(output)
-                                        output.fd.sync()
-                                    }
-                                }
-                                val destCoverPath = src.stagedCoverPath
-                                    ?.let { File(it) }
-                                    ?.takeIf { it.exists() && it.length() > 0L }
-                                    ?.let { coverSrc ->
-                                        val coverDest = File(coversDir, "cover_${destFile.name}")
-                                        coverSrc.inputStream().use { input ->
-                                            java.io.FileOutputStream(coverDest).use { output ->
-                                                input.copyTo(output)
-                                                output.fd.sync()
-                                            }
-                                        }
-                                        coverDest.absolutePath
-                                    }
-                                val hash = ImageProcessingUtils.computeFileSha256(destFile.absolutePath).orEmpty()
-                                NoteAttachmentManager.PreparedPdfImport(
-                                    displayName = src.displayName,
-                                    filePath = destFile.absolutePath,
-                                    coverPath = destCoverPath,
-                                    pageCount = 1,
-                                    sizeBytes = destFile.length(),
-                                    sha256Hash = hash
-                                )
-                            }
-                        }
-                    }
-
-                    val paperPrep = prepareSlot(paperSource, isMemo = false)
-                    val memoPrep = if (memoSource != null) {
-                        try {
-                            prepareSlot(memoSource, isMemo = true)
-                        } catch (t: Throwable) {
-                            NoteAttachmentManager.deleteAttachmentFile(paperPrep.filePath)
-                            NoteAttachmentManager.deleteAttachmentFile(paperPrep.coverPath)
-                            throw t
-                        }
-                    } else null
-
-                    val cleanName = name.trim().ifBlank {
-                        paperPrep.displayName
-                            .removeSuffix(".pdf")
-                            .removeSuffix(".PDF")
-                            .replace('_', ' ')
-                            .trim()
-                            .ifBlank { "Untitled paper" }
-                    }
-                    val entity = PaperEntity(
+                    val outcome = repository.saveFullPaperFromSources(
+                        context = app,
                         subjectId = subjectId,
-                        folderId = targetFolderId,
-                        name = cleanName,
-                        paperYear = null,
-                        paperType = null,
-                        totalMarks = 150,
-                        paperPdfPath = paperPrep.filePath,
-                        memoPdfPath = memoPrep?.filePath,
-                        coverPath = paperPrep.coverPath,
-                        pageCount = paperPrep.pageCount,
-                        memoPageCount = memoPrep?.pageCount ?: 0,
-                        paperSizeBytes = paperPrep.sizeBytes,
-                        memoSizeBytes = memoPrep?.sizeBytes ?: 0L,
-                        sha256Hash = paperPrep.sha256Hash
+                        folderId = folderId,
+                        paperSource = paperSource,
+                        memoSource = memoSource,
+                        name = name,
+                        compressPdf = compressPdf,
+                        skipIfDuplicate = false,
+                        onProgress = onProgress
                     )
-                    val paperId = repository.insertPaper(entity)
-
-                    if (compressPdf && QuestionShareManager.isPdfFilePath(paperPrep.filePath)) {
-                        onProgress("Compressing paper PDF...")
-                        repository.compressPaperPdf(app, paperId) { done, total ->
-                            onProgress("Compressing page $done of $total...")
+                    when (outcome) {
+                        is com.example.data.repository.SaveFullPaperOutcome.Saved -> {
+                            resolvedFolderId = outcome.folderId
+                            outcome.paperId
+                        }
+                        is com.example.data.repository.SaveFullPaperOutcome.AlreadyExists -> {
+                            resolvedFolderId = outcome.existingPaper.folderId
+                            outcome.existingPaper.id
                         }
                     }
-                    paperId
                 }
             }
 
@@ -1880,6 +1731,14 @@ class StudyVaultViewModel(
         AiKeyStoreManager.dismissTesseractHint(app)
     }
 
+    fun addExtraQuestionWord(word: String): Boolean {
+        return AiKeyStoreManager.addExtraQuestionWord(app, word)
+    }
+
+    fun removeExtraQuestionWord(word: String) {
+        AiKeyStoreManager.removeExtraQuestionWord(app, word)
+    }
+
     fun dismissAiModelNotice() {
         AiKeyStoreManager.clearModelAutoSwitchNotice(app)
     }
@@ -1935,6 +1794,7 @@ class StudyVaultViewModel(
         promptText: String,
         draftPapers: List<StagedPaperDraftInput>,
         promptRequests: List<String> = emptyList(),
+        fullPaperFolderId: Long? = null,
         onResult: (Result<Long>) -> Unit
     ) {
         viewModelScope.launch {
@@ -1944,6 +1804,7 @@ class StudyVaultViewModel(
                 promptText = promptText,
                 draftPapers = draftPapers,
                 promptRequests = promptRequests,
+                fullPaperFolderId = fullPaperFolderId,
                 enqueueWorker = true
             )
             onResult(res)

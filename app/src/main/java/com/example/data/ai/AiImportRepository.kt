@@ -42,7 +42,10 @@ import java.util.concurrent.Executors
 
 data class StagedPaperDraftInput(
     val questionDoc: StagedAiDocument,
-    val memoDoc: StagedAiDocument? = null
+    val memoDoc: StagedAiDocument? = null,
+    val saveAsFullPaper: Boolean = false,
+    val customPaperName: String? = null,
+    val paperYear: Int? = null
 )
 
 data class AiAcceptProgress(
@@ -106,6 +109,7 @@ class AiImportRepository(
     private val aiImportDao = database.aiImportDao()
     private val queueMutex = Mutex()
     private val acceptMutex = Mutex()
+    private val fullPaperSaveMutex = Mutex()
 
     private val defaultGeminiClient: GeminiClient by lazy { GeminiClient() }
 
@@ -255,7 +259,8 @@ class AiImportRepository(
         promptText: String,
         draftPapers: List<StagedPaperDraftInput>,
         enqueueWorker: Boolean = true,
-        promptRequests: List<String> = emptyList()
+        promptRequests: List<String> = emptyList(),
+        fullPaperFolderId: Long? = null
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val topicName = database.topicDao().getTopicByIdSync(topicId)?.name.orEmpty().trim()
@@ -292,7 +297,7 @@ class AiImportRepository(
                 .ifBlank { "gemini-2.5-flash" }
 
             // Rule 5: Deduplicate identical files by SHA-256 hash ("Same file twice: added once with a notice")
-            val seenQuestionHashes = HashSet<String>()
+            val seenQuestionHashes = HashMap<String, Int>()
             val dedupedPapers = mutableListOf<StagedPaperDraftInput>()
             val dedupedHashes = mutableListOf<String>()
             val duplicateSkippedHashes = HashSet<String>()
@@ -303,13 +308,27 @@ class AiImportRepository(
                         pair.questionDoc.isPdf
                     )
                 }
-                if (hash.isNotBlank() && !seenQuestionHashes.add(hash)) {
+                val existingIdx = if (hash.isNotBlank()) seenQuestionHashes[hash] else null
+                if (existingIdx != null) {
                     duplicateSkippedHashes.add(hash)
+                    // Preserve saveAsFullPaper = true if the duplicate copy had it enabled
+                    if (pair.saveAsFullPaper && !dedupedPapers[existingIdx].saveAsFullPaper) {
+                        dedupedPapers[existingIdx] = dedupedPapers[existingIdx].copy(
+                            saveAsFullPaper = true,
+                            customPaperName = dedupedPapers[existingIdx].customPaperName ?: pair.customPaperName,
+                            paperYear = dedupedPapers[existingIdx].paperYear ?: pair.paperYear
+                        )
+                    }
                 } else {
+                    if (hash.isNotBlank()) {
+                        seenQuestionHashes[hash] = dedupedPapers.size
+                    }
                     dedupedPapers.add(pair)
                     dedupedHashes.add(hash)
                 }
             }
+
+            val hasFullPaperSaves = dedupedPapers.any { it.saveAsFullPaper }
 
             val initialJobMessage = if (duplicateSkippedHashes.isNotEmpty()) {
                 "Waiting in line • Duplicate file added once"
@@ -328,7 +347,8 @@ class AiImportRepository(
                         statusMessage = initialJobMessage,
                         totalPapers = dedupedPapers.size,
                         completedPapers = 0,
-                        promptRequestsJson = encodedRequestsJson
+                        promptRequestsJson = encodedRequestsJson,
+                        fullPaperFolderId = fullPaperFolderId?.takeIf { it > 0L }
                     )
                 )
                 val paperEntities = dedupedPapers.mapIndexed { idx, pair ->
@@ -350,6 +370,7 @@ class AiImportRepository(
                     } else {
                         null
                     }
+                    val customName = pair.customPaperName?.trim()?.ifBlank { null }
 
                     AiImportPaperEntity(
                         jobId = jobId,
@@ -367,7 +388,15 @@ class AiImportRepository(
                         memoIsPdf = pair.memoDoc?.isPdf ?: false,
                         memoPageCount = pair.memoDoc?.pageCount ?: 0,
                         status = AiImportPaperEntity.STATUS_WAITING,
-                        notes = dupNote
+                        notes = dupNote,
+                        saveAsFullPaper = pair.saveAsFullPaper,
+                        saveFolderId = if (pair.saveAsFullPaper) fullPaperFolderId?.takeIf { it > 0L } else null,
+                        customPaperName = customName,
+                        fullPaperSaveStatus = if (pair.saveAsFullPaper) {
+                            AiImportPaperEntity.SAVE_STATUS_PENDING
+                        } else {
+                            null
+                        }
                     )
                 }
                 aiImportDao.insertPapers(paperEntities)
@@ -375,9 +404,150 @@ class AiImportRepository(
             }
 
             if (enqueueWorker) {
+                if (hasFullPaperSaves) {
+                    AiImportQueueManager.enqueueSaveFullPapersOnly(context)
+                }
                 AiImportQueueManager.enqueueProcessing(context)
             }
             createdJobId
+        }
+    }
+
+    /**
+     * Saves any papers toggled "Also save as a full paper" for [jobId] into the Papers section
+     * by reusing [StudyVaultRepository.saveFullPaperFromSources]. Idempotent and never blocks or
+     * alters AI reading/cutting.
+     */
+    suspend fun saveSelectedFullPapersForJob(jobId: Long) = withContext(Dispatchers.IO) {
+        fullPaperSaveMutex.withLock {
+            val job = aiImportDao.getJobByIdSync(jobId) ?: return@withLock
+            if (job.deletedAt != null || job.isCancelled) return@withLock
+            val papers = aiImportDao.getPapersForJobSync(jobId)
+            val flagged = papers.filter { it.saveAsFullPaper }
+            if (flagged.isEmpty()) return@withLock
+
+            var savedCount = 0
+            var skippedCount = 0
+
+            for (paper in flagged) {
+                when (paper.fullPaperSaveStatus) {
+                    AiImportPaperEntity.SAVE_STATUS_SAVED -> {
+                        savedCount++
+                        continue
+                    }
+                    AiImportPaperEntity.SAVE_STATUS_ALREADY_IN_PAPERS -> {
+                        skippedCount++
+                        continue
+                    }
+                    AiImportPaperEntity.SAVE_STATUS_FAILED -> continue
+                }
+
+                val qFiles = paper.getQuestionPaths().map { File(it) }.filter { it.exists() && it.length() > 0L }
+                if (qFiles.isEmpty()) {
+                    aiImportDao.updatePaperFullPaperSaveState(
+                        paperId = paper.id,
+                        saveStatus = AiImportPaperEntity.SAVE_STATUS_FAILED,
+                        savedFullPaperId = null
+                    )
+                    continue
+                }
+
+                val qSource = if (paper.questionIsPdf) {
+                    com.example.data.repository.PaperSlotSource.PdfUri(
+                        uri = android.net.Uri.fromFile(qFiles.first()),
+                        displayName = paper.displayName,
+                        sizeBytes = qFiles.sumOf { it.length() }
+                    )
+                } else {
+                    com.example.data.repository.PaperSlotSource.ImageUris(
+                        uris = qFiles.map { android.net.Uri.fromFile(it) },
+                        displayName = paper.displayName,
+                        sizeBytes = qFiles.sumOf { it.length() }
+                    )
+                }
+
+                val mFiles = paper.getMemoPaths().map { File(it) }.filter { it.exists() && it.length() > 0L }
+                val mSource = if (mFiles.isNotEmpty() && paper.memoPageCount > 0) {
+                    val memoName = paper.memoDisplayName?.takeIf { it.isNotBlank() } ?: "Memo"
+                    if (paper.memoIsPdf) {
+                        com.example.data.repository.PaperSlotSource.PdfUri(
+                            uri = android.net.Uri.fromFile(mFiles.first()),
+                            displayName = memoName,
+                            sizeBytes = mFiles.sumOf { it.length() }
+                        )
+                    } else {
+                        com.example.data.repository.PaperSlotSource.ImageUris(
+                            uris = mFiles.map { android.net.Uri.fromFile(it) },
+                            displayName = memoName,
+                            sizeBytes = mFiles.sumOf { it.length() }
+                        )
+                    }
+                } else {
+                    null
+                }
+
+                val resolvedName = paper.customPaperName?.trim()?.ifBlank { null }
+                    ?: MemoPairingMatcher.cleanPaperTitle(paper.displayName)
+                val resolvedYear = MemoPairingMatcher.extractYear(resolvedName)?.toIntOrNull()
+                    ?: MemoPairingMatcher.extractYear(paper.displayName)?.toIntOrNull()
+
+                val outcome = runCatching {
+                    vaultRepository.saveFullPaperFromSources(
+                        context = context,
+                        subjectId = job.subjectId,
+                        folderId = paper.saveFolderId ?: job.fullPaperFolderId,
+                        paperSource = qSource,
+                        memoSource = mSource,
+                        name = resolvedName,
+                        paperYear = resolvedYear,
+                        compressPdf = true,
+                        skipIfDuplicate = true
+                    )
+                }
+
+                outcome.fold(
+                    onSuccess = { res ->
+                        when (res) {
+                            is com.example.data.repository.SaveFullPaperOutcome.Saved -> {
+                                savedCount++
+                                aiImportDao.updatePaperFullPaperSaveState(
+                                    paperId = paper.id,
+                                    saveStatus = AiImportPaperEntity.SAVE_STATUS_SAVED,
+                                    savedFullPaperId = res.paperId
+                                )
+                            }
+                            is com.example.data.repository.SaveFullPaperOutcome.AlreadyExists -> {
+                                skippedCount++
+                                aiImportDao.updatePaperFullPaperSaveState(
+                                    paperId = paper.id,
+                                    saveStatus = AiImportPaperEntity.SAVE_STATUS_ALREADY_IN_PAPERS,
+                                    savedFullPaperId = res.existingPaper.id
+                                )
+                            }
+                        }
+                    },
+                    onFailure = {
+                        aiImportDao.updatePaperFullPaperSaveState(
+                            paperId = paper.id,
+                            saveStatus = AiImportPaperEntity.SAVE_STATUS_FAILED,
+                            savedFullPaperId = null
+                        )
+                    }
+                )
+            }
+
+            aiImportDao.updateJobFullPaperSaveSummary(
+                jobId = jobId,
+                savedCount = savedCount,
+                skippedCount = skippedCount
+            )
+        }
+    }
+
+    suspend fun savePendingFullPapersAcrossJobs() = withContext(Dispatchers.IO) {
+        val jobIds = aiImportDao.getJobIdsWithPendingFullPaperSavesSync()
+        for (jobId in jobIds) {
+            saveSelectedFullPapersForJob(jobId)
         }
     }
 
@@ -608,6 +778,7 @@ class AiImportRepository(
         val jobs = aiImportDao.getDailyPausedJobsSync() + aiImportDao.getRunnableJobsSync()
         for (job in jobs.distinctBy { it.id }) {
             if (job.isCancelled || job.deletedAt != null) continue
+            saveSelectedFullPapersForJob(job.id)
             val papers = aiImportDao.getPapersForJobSync(job.id)
             for (paper in papers) {
                 if (paper.status != AiImportPaperEntity.STATUS_WAITING) continue
@@ -660,6 +831,10 @@ class AiImportRepository(
             }
 
             aiImportDao.resetInFlightReadingPapers(job.id)
+
+            // Save any user-selected full papers immediately in the background, independent of
+            // network connectivity, Gemini quota, or whether any questions are found.
+            saveSelectedFullPapersForJob(job.id)
 
             val papers = aiImportDao.getPapersForJobSync(job.id)
             val total = papers.size.coerceAtLeast(job.totalPapers)
@@ -982,7 +1157,10 @@ class AiImportRepository(
                                 if (!loadedQ.fallbackWholePagesOnly && qOutline.isEmpty()) {
                                     unrecoverableFailedPaperIds.add(paper.id)
                                     recordPaperReadStats(paper.id, loadedQ, loadedM)
-                                    AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+                                    AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(
+                                        context,
+                                        languageHasNoTesseractFile = AiQuestionFinder.usesLanguageWithoutTesseractFile(loadedQ, paper.displayName)
+                                    )
                                     aiImportDao.updatePaperStatusWithFound(
                                         paperId = paper.id,
                                         status = AiImportPaperEntity.STATUS_FAILED,
@@ -1930,7 +2108,10 @@ class AiImportRepository(
             )
         }
         if (entities.any { it.needsCheck && (it.hasPageError || it.outlineNotice != null || it.checkMessage?.contains("not found", ignoreCase = true) == true) }) {
-            AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+            AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(
+                context,
+                languageHasNoTesseractFile = AiQuestionFinder.usesLanguageWithoutTesseractFile(activeQDoc, paper.displayName)
+            )
         }
 
         val existingAccepted = if (paper.retryCount > 0) {
@@ -2274,7 +2455,10 @@ class AiImportRepository(
             )
         }
         if (entities.any { it.needsCheck && (it.hasPageError || it.outlineNotice != null || it.checkMessage?.contains("not found", ignoreCase = true) == true) }) {
-            AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(context)
+            AiKeyStoreManager.triggerTesseractHintOnceIfNeeded(
+                context,
+                languageHasNoTesseractFile = AiQuestionFinder.usesLanguageWithoutTesseractFile(activeQDoc, paper.displayName)
+            )
         }
 
         val existingAccepted = if (paper.retryCount > 0) {

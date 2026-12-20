@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1847,6 +1848,71 @@ private fun AiJobCard(
                 )
             }
 
+            val flaggedFullPaperCount = remember(papers) { papers.count { it.saveAsFullPaper } }
+            val pendingFullPaperSaveCount = remember(papers) {
+                papers.count {
+                    it.saveAsFullPaper && (
+                        it.fullPaperSaveStatus == null ||
+                            it.fullPaperSaveStatus == AiImportPaperEntity.SAVE_STATUS_PENDING
+                        )
+                }
+            }
+            val savedFullPaperCount = remember(papers, job.savedFullPapersCount) {
+                maxOf(
+                    job.savedFullPapersCount,
+                    papers.count { it.fullPaperSaveStatus == AiImportPaperEntity.SAVE_STATUS_SAVED }
+                )
+            }
+            val skippedFullPaperCount = remember(papers, job.skippedFullPapersCount) {
+                maxOf(
+                    job.skippedFullPapersCount,
+                    papers.count { it.fullPaperSaveStatus == AiImportPaperEntity.SAVE_STATUS_ALREADY_IN_PAPERS }
+                )
+            }
+            val failedFullPaperCount = remember(papers) {
+                papers.count { it.fullPaperSaveStatus == AiImportPaperEntity.SAVE_STATUS_FAILED }
+            }
+            val fullPaperSummaryText = when {
+                flaggedFullPaperCount == 0 && savedFullPaperCount == 0 && skippedFullPaperCount == 0 -> null
+                pendingFullPaperSaveCount > 0 && job.status != AiImportJobEntity.STATUS_CANCELLED -> "Saving papers..."
+                savedFullPaperCount > 0 && skippedFullPaperCount > 0 ->
+                    "$savedFullPaperCount ${if (savedFullPaperCount == 1) "paper" else "papers"} saved · Already in Papers"
+                savedFullPaperCount > 0 ->
+                    "$savedFullPaperCount ${if (savedFullPaperCount == 1) "paper" else "papers"} saved"
+                skippedFullPaperCount > 0 -> "Already in Papers"
+                failedFullPaperCount > 0 -> "Couldn't save paper"
+                else -> null
+            }
+            if (fullPaperSummaryText != null) {
+                val summaryBg = when {
+                    savedFullPaperCount > 0 && pendingFullPaperSaveCount == 0 -> LightSuccess
+                    skippedFullPaperCount > 0 -> LightAmber
+                    failedFullPaperCount > 0 -> LightDanger
+                    else -> LightTeal
+                }
+                val summaryFg = when {
+                    savedFullPaperCount > 0 && pendingFullPaperSaveCount == 0 -> SuccessGreen
+                    skippedFullPaperCount > 0 -> OnAmberText
+                    failedFullPaperCount > 0 -> DangerRed
+                    else -> DeepTeal
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = summaryBg,
+                    modifier = Modifier
+                        .semantics(mergeDescendants = true) {}
+                        .testTag("ai_job_full_papers_summary_${job.id}")
+                ) {
+                    Text(
+                        text = fullPaperSummaryText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = summaryFg,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             // Progress bar
             LinearProgressIndicator(
                 progress = { progressFraction },
@@ -2195,6 +2261,35 @@ private fun AiJobPaperRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            when (paper.fullPaperSaveStatus) {
+                AiImportPaperEntity.SAVE_STATUS_SAVED -> {
+                    Text(
+                        text = "Saved in Papers",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SuccessGreen,
+                        modifier = Modifier.testTag("ai_paper_saved_status_${paper.id}")
+                    )
+                }
+                AiImportPaperEntity.SAVE_STATUS_ALREADY_IN_PAPERS -> {
+                    Text(
+                        text = "Already in Papers",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnAmberText,
+                        modifier = Modifier.testTag("ai_paper_saved_status_${paper.id}")
+                    )
+                }
+                AiImportPaperEntity.SAVE_STATUS_FAILED -> {
+                    Text(
+                        text = "Couldn't save paper",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = DangerRed,
+                        modifier = Modifier.testTag("ai_paper_saved_status_${paper.id}")
+                    )
+                }
             }
         }
     }

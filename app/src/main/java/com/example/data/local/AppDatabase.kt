@@ -55,7 +55,7 @@ import com.example.ui.theme.SubjectColorPalette
         AiCachedDocumentEntity::class,
         AiCachedGeminiRequestEntity::class
     ],
-    version = 25,
+    version = 26,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -608,6 +608,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_import_jobs` ADD COLUMN `fullPaperFolderId` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_jobs` ADD COLUMN `savedFullPapersCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_import_jobs` ADD COLUMN `skippedFullPapersCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `saveAsFullPaper` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `saveFolderId` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `customPaperName` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `fullPaperSaveStatus` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `ai_import_papers` ADD COLUMN `savedFullPaperId` INTEGER DEFAULT NULL")
+            }
+        }
+
         val ALL_MIGRATIONS = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
@@ -632,10 +645,11 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_21_22,
             MIGRATION_22_23,
             MIGRATION_23_24,
-            MIGRATION_24_25
+            MIGRATION_24_25,
+            MIGRATION_25_26
         )
 
-        const val DATABASE_VERSION = 25
+        const val DATABASE_VERSION = 26
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {

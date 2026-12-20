@@ -218,9 +218,9 @@ object AiPdfCutLocator {
 
     private fun getMlKitRecognizer(): OcrPageRecognizer = ocrRecognizerOverride ?: defaultOcrRecognizer
 
-    private fun getTesseractRecognizer(context: Context): OcrPageRecognizer =
+    private fun getTesseractRecognizer(context: Context, languageCode: String? = null): OcrPageRecognizer =
         tesseractRecognizerOverride ?: OcrPageRecognizer { bitmap ->
-            TesseractOcrManager.recognizeBitmap(context, bitmap)
+            TesseractOcrManager.recognizeBitmap(context, bitmap, languageCode)
         }
 
     internal fun recognizeBitmapHandlingTallStrips(
@@ -954,7 +954,8 @@ object AiPdfCutLocator {
         if (candidatePages.isEmpty()) return doc to false
 
         ensureInitialized(context)
-        val tesseractOcr = getTesseractRecognizer(context)
+        val detectedLang = AiQuestionFinder.detectPaperLanguageCode(doc, files.firstOrNull()?.name)
+        val tesseractOcr = getTesseractRecognizer(context, detectedLang)
         val startNs = System.nanoTime()
 
         val updatedPages = doc.pages.toMutableList()

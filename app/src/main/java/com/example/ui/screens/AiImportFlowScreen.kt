@@ -45,6 +45,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -79,9 +81,11 @@ import com.example.data.ai.MemoPairingMatcher
 import com.example.data.ai.StagedAiDocument
 import com.example.data.ai.StagedPaperDraftInput
 import com.example.data.ai.TesseractDownloadUiState
+import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
 import com.example.ui.components.MiddleEllipsisText
+import com.example.ui.components.PaperFolderPickerSection
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.CardSurface
 import com.example.ui.theme.DangerRed
@@ -107,7 +111,9 @@ private data class DraftPaperPairRow(
     val questionDoc: StagedAiDocument,
     val memoDoc: StagedAiDocument? = null,
     val isMemoConfirmed: Boolean = false,
-    val isAutoSuggested: Boolean = false
+    val isAutoSuggested: Boolean = false,
+    val saveAsFullPaper: Boolean = false,
+    val customPaperName: String = ""
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -122,6 +128,9 @@ fun AiImportFlowScreen(
     activeQueueCount: Int = 0,
     initialDraftPapers: List<StagedPaperDraftInput> = emptyList(),
     initialUnattachedMemos: List<StagedAiDocument> = emptyList(),
+    paperFolders: List<PaperFolderEntity> = emptyList(),
+    initialPaperFolderId: Long? = null,
+    onCreatePaperFolder: (name: String, onCreated: (Long) -> Unit) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onAddNewTopic: (subjectId: Long, name: String, onAdded: (Long) -> Unit) -> Unit,
     onAcceptPrivacyConsent: () -> Unit,
@@ -145,6 +154,17 @@ fun AiImportFlowScreen(
             onResult: (Result<Long>) -> Unit
         ) -> Unit
     )? = null,
+    onStartJobWithFullPaperSave: (
+        (
+            subjectId: Long,
+            topicId: Long,
+            promptText: String,
+            promptRequests: List<String>,
+            draftPapers: List<StagedPaperDraftInput>,
+            fullPaperFolderId: Long?,
+            onResult: (Result<Long>) -> Unit
+        ) -> Unit
+    )? = null,
     onJobGenerated: (Long) -> Unit = { onBack() }
 ) {
     val context = LocalContext.current
@@ -163,6 +183,19 @@ fun AiImportFlowScreen(
             selectedTopicId = topics.firstOrNull()?.id
         }
     }
+    // Destination paper folder state (used when any pair has "Also save as a full paper" enabled)
+    var selectedPaperFolderId by remember(initialPaperFolderId, paperFolders) {
+        mutableStateOf(
+            initialPaperFolderId?.takeIf { id -> paperFolders.any { it.id == id } }
+                ?: paperFolders.firstOrNull()?.id
+        )
+    }
+    LaunchedEffect(paperFolders) {
+        if (selectedPaperFolderId == null || paperFolders.none { it.id == selectedPaperFolderId }) {
+            selectedPaperFolderId = paperFolders.firstOrNull { it.id == initialPaperFolderId }?.id
+                ?: paperFolders.firstOrNull()?.id
+        }
+    }
     var showTopicPickerSheet by remember { mutableStateOf(false) }
     var showCreateTopicDialog by remember { mutableStateOf(false) }
     var newTopicName by remember { mutableStateOf("") }
@@ -175,7 +208,9 @@ fun AiImportFlowScreen(
                     questionDoc = draft.questionDoc,
                     memoDoc = draft.memoDoc,
                     isMemoConfirmed = draft.memoDoc != null,
-                    isAutoSuggested = false
+                    isAutoSuggested = false,
+                    saveAsFullPaper = draft.saveAsFullPaper,
+                    customPaperName = draft.customPaperName.orEmpty()
                 )
             }
         )
@@ -518,6 +553,7 @@ fun AiImportFlowScreen(
     val attachedMemoCount = paperRows.count { it.memoDoc != null }
     val totalMemosCount = attachedMemoCount + unattachedMemoPool.size
     val unconfirmedSuggestionsCount = paperRows.count { it.memoDoc != null && !it.isMemoConfirmed }
+    val saveAsFullPaperCount = paperRows.count { it.saveAsFullPaper }
 
     fun addCurrentRequestChip() {
         val trimmed = requestText.trim()
@@ -531,9 +567,17 @@ fun AiImportFlowScreen(
         val topicId = selectedTopicId ?: return
         isStartingJob = true
         val inputs = paperRows.map { row ->
+            val cleanedName = row.customPaperName.trim().ifBlank {
+                MemoPairingMatcher.cleanPaperTitle(row.questionDoc.displayName)
+            }
+            val parsedYear = MemoPairingMatcher.extractYear(cleanedName)?.toIntOrNull()
+                ?: MemoPairingMatcher.extractYear(row.questionDoc.displayName)?.toIntOrNull()
             StagedPaperDraftInput(
                 questionDoc = row.questionDoc,
-                memoDoc = row.memoDoc
+                memoDoc = row.memoDoc,
+                saveAsFullPaper = row.saveAsFullPaper,
+                customPaperName = if (row.saveAsFullPaper) cleanedName else null,
+                paperYear = if (row.saveAsFullPaper) parsedYear else null
             )
         }
         val pendingTrimmed = requestText.trim()
@@ -568,11 +612,26 @@ fun AiImportFlowScreen(
                 }
             )
         }
+        val startWithFullPaper = onStartJobWithFullPaperSave
         val startWithRequests = onStartJobWithRequests
-        if (startWithRequests != null) {
-            startWithRequests(subjectId, topicId, effectivePrompt, combinedRequests, inputs, handleResult)
-        } else {
-            onStartJob(subjectId, topicId, effectivePrompt, inputs, handleResult)
+        when {
+            startWithFullPaper != null -> {
+                startWithFullPaper(
+                    subjectId,
+                    topicId,
+                    effectivePrompt,
+                    combinedRequests,
+                    inputs,
+                    selectedPaperFolderId,
+                    handleResult
+                )
+            }
+            startWithRequests != null -> {
+                startWithRequests(subjectId, topicId, effectivePrompt, combinedRequests, inputs, handleResult)
+            }
+            else -> {
+                onStartJob(subjectId, topicId, effectivePrompt, inputs, handleResult)
+            }
         }
     }
 
@@ -702,6 +761,64 @@ fun AiImportFlowScreen(
                         }
                     }
                 } else {
+                    item(key = "save_full_papers_bulk_actions") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Keep in Papers ($saveAsFullPaperCount of ${paperRows.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        paperRows = paperRows.map { r ->
+                                            r.copy(
+                                                saveAsFullPaper = true,
+                                                customPaperName = r.customPaperName.ifBlank {
+                                                    MemoPairingMatcher.cleanPaperTitle(r.questionDoc.displayName)
+                                                }
+                                            )
+                                        }
+                                    },
+                                    enabled = saveAsFullPaperCount < paperRows.size,
+                                    border = BorderStroke(1.dp, DeepTeal.copy(alpha = 0.5f)),
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ai_check_memos_select_all")
+                                ) {
+                                    Text(
+                                        text = "Select all",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = DeepTeal
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        paperRows = paperRows.map { it.copy(saveAsFullPaper = false) }
+                                    },
+                                    enabled = saveAsFullPaperCount > 0,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ai_check_memos_clear_all")
+                                ) {
+                                    Text(
+                                        text = "Clear",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     itemsIndexed(paperRows, key = { _, row -> row.rowId }) { idx, row ->
                         Surface(
                             shape = RoundedCornerShape(18.dp),
@@ -860,7 +977,100 @@ fun AiImportFlowScreen(
                                         }
                                     }
                                 }
+
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Also save as a full paper",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = if (row.memoDoc != null) {
+                                                "Keeps paper with memo attached in Papers"
+                                            } else {
+                                                "Keeps paper without a memo in Papers"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Switch(
+                                        checked = row.saveAsFullPaper,
+                                        onCheckedChange = { checked ->
+                                            paperRows = paperRows.map { r ->
+                                                if (r.rowId == row.rowId) {
+                                                    r.copy(
+                                                        saveAsFullPaper = checked,
+                                                        customPaperName = if (checked && r.customPaperName.isBlank()) {
+                                                            MemoPairingMatcher.cleanPaperTitle(r.questionDoc.displayName)
+                                                        } else {
+                                                            r.customPaperName
+                                                        }
+                                                    )
+                                                } else r
+                                            }
+                                        },
+                                        colors = SwitchDefaults.colors(checkedTrackColor = DeepTeal),
+                                        modifier = Modifier.testTag("ai_save_full_paper_switch_$idx")
+                                    )
+                                }
+
+                                if (row.saveAsFullPaper) {
+                                    val detectedYear = MemoPairingMatcher.extractYear(
+                                        row.customPaperName.ifBlank { row.questionDoc.displayName }
+                                    )
+                                    OutlinedTextField(
+                                        value = row.customPaperName,
+                                        onValueChange = { updatedName ->
+                                            paperRows = paperRows.map { r ->
+                                                if (r.rowId == row.rowId) r.copy(customPaperName = updatedName) else r
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                if (detectedYear != null) "Paper name ($detectedYear)" else "Paper name"
+                                            )
+                                        },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("ai_save_full_paper_name_$idx")
+                                    )
+                                }
                             }
+                        }
+                    }
+
+                    item(key = "check_memos_paper_folder_picker") {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ai_check_memos_folder_picker_card")
+                        ) {
+                            PaperFolderPickerSection(
+                                folders = paperFolders,
+                                selectedFolderId = selectedPaperFolderId,
+                                onSelectFolder = { selectedPaperFolderId = it },
+                                onCreateFolder = onCreatePaperFolder,
+                                title = "Folder for saved full papers",
+                                testTagPrefix = "ai_paper_folder",
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp)
+                            )
                         }
                     }
                 }
@@ -1474,11 +1684,19 @@ fun AiImportFlowScreen(
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
-                                if (unconfirmedSuggestionsCount > 0) {
+                                if (unconfirmedSuggestionsCount > 0 || saveAsFullPaperCount > 0) {
+                                    val subParts = buildList {
+                                        if (unconfirmedSuggestionsCount > 0) {
+                                            add("$unconfirmedSuggestionsCount auto-matched ${if (unconfirmedSuggestionsCount == 1) "pair" else "pairs"} ready")
+                                        }
+                                        if (saveAsFullPaperCount > 0) {
+                                            add("$saveAsFullPaperCount also saved to Papers")
+                                        }
+                                    }
                                     Text(
-                                        text = "$unconfirmedSuggestionsCount auto-matched ${if (unconfirmedSuggestionsCount == 1) "pair" else "pairs"} ready",
+                                        text = subParts.joinToString(" · "),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = OnAmberText
+                                        color = if (unconfirmedSuggestionsCount > 0) OnAmberText else DeepTeal
                                     )
                                 }
                             }

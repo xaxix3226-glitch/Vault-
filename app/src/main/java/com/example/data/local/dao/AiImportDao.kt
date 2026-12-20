@@ -140,6 +140,25 @@ interface AiImportDao {
 
     @Query(
         "UPDATE ai_import_jobs " +
+            "SET savedFullPapersCount = :savedCount, skippedFullPapersCount = :skippedCount, updatedAt = :updatedAt " +
+            "WHERE id = :jobId"
+    )
+    suspend fun updateJobFullPaperSaveSummary(
+        jobId: Long,
+        savedCount: Int,
+        skippedCount: Int,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "SELECT DISTINCT jobId FROM ai_import_papers " +
+            "WHERE saveAsFullPaper = 1 AND (fullPaperSaveStatus IS NULL OR fullPaperSaveStatus = 'PENDING') " +
+            "AND jobId IN (SELECT id FROM ai_import_jobs WHERE deletedAt IS NULL AND isCancelled = 0)"
+    )
+    suspend fun getJobIdsWithPendingFullPaperSavesSync(): List<Long>
+
+    @Query(
+        "UPDATE ai_import_jobs " +
             "SET isCancelled = 1, pauseRequested = 0, pausedUntilEpochMs = NULL, " +
             "status = 'CANCELLED', statusMessage = 'Cancelled', updatedAt = :updatedAt " +
             "WHERE id = :jobId"
@@ -209,6 +228,17 @@ interface AiImportDao {
         paperId: Long,
         readEngineLabel: String?,
         secondsPerPage: Double?
+    )
+
+    @Query(
+        "UPDATE ai_import_papers " +
+            "SET fullPaperSaveStatus = :saveStatus, savedFullPaperId = :savedFullPaperId " +
+            "WHERE id = :paperId"
+    )
+    suspend fun updatePaperFullPaperSaveState(
+        paperId: Long,
+        saveStatus: String?,
+        savedFullPaperId: Long?
     )
 
     @Query("UPDATE ai_import_papers SET retryCount = :retryCount WHERE id = :paperId")

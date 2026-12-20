@@ -44,7 +44,8 @@ data class AiSettingsState(
     val scannedPageReaderMode: ScannedPageReaderMode = ScannedPageReaderMode.ML_KIT_THEN_TESSERACT,
     val tesseractPromptHandled: Boolean = false,
     val tesseractHintShown: Boolean = false,
-    val tesseractHintVisible: Boolean = false
+    val tesseractHintVisible: Boolean = false,
+    val extraQuestionWords: List<String> = emptyList()
 ) {
     fun effectiveReaderMode(isTesseractDownloaded: Boolean): ScannedPageReaderMode {
         return if (isTesseractDownloaded) scannedPageReaderMode else ScannedPageReaderMode.ML_KIT_ONLY
@@ -74,6 +75,7 @@ object AiKeyStoreManager {
     private const val KEY_TESSERACT_PROMPT_HANDLED = "tesseract_prompt_handled"
     private const val KEY_TESSERACT_HINT_SHOWN = "tesseract_hint_shown"
     private const val KEY_TESSERACT_HINT_VISIBLE = "tesseract_hint_visible"
+    private const val KEY_EXTRA_QUESTION_WORDS = "extra_question_words"
 
     const val PRIVACY_NOTICE_TEXT =
         "The text of your papers (not the pages or pictures) is sent to Google Gemini using your own key. On Google's free tier, Google may use it to improve its products. Use a paid key to avoid that. Tesseract language files are downloaded from GitHub. Nothing you import is sent."
@@ -146,6 +148,8 @@ object AiKeyStoreManager {
         val tesseractPromptHandled = prefs.getBoolean(KEY_TESSERACT_PROMPT_HANDLED, false)
         val tesseractHintShown = prefs.getBoolean(KEY_TESSERACT_HINT_SHOWN, false)
         val tesseractHintVisible = prefs.getBoolean(KEY_TESSERACT_HINT_VISIBLE, false)
+        val extraWords = decodeStringList(prefs.getString(KEY_EXTRA_QUESTION_WORDS, null))
+        AiQuestionFinder.setExtraQuestionWords(extraWords)
 
         val snapshot = AiSettingsState(
             hasApiKey = rawKey.isNotEmpty(),
@@ -161,7 +165,8 @@ object AiKeyStoreManager {
             scannedPageReaderMode = readerMode,
             tesseractPromptHandled = tesseractPromptHandled,
             tesseractHintShown = tesseractHintShown,
-            tesseractHintVisible = tesseractHintVisible
+            tesseractHintVisible = tesseractHintVisible,
+            extraQuestionWords = AiQuestionFinder.getExtraQuestionWords()
         )
         _state.value = snapshot
         return snapshot
@@ -324,7 +329,12 @@ object AiKeyStoreManager {
         return getPrefs(context).getBoolean(KEY_TESSERACT_HINT_SHOWN, false)
     }
 
-    fun triggerTesseractHintOnceIfNeeded(context: Context) {
+    fun triggerTesseractHintOnceIfNeeded(
+        context: Context,
+        languageHasNoTesseractFile: Boolean = false
+    ) {
+        if (languageHasNoTesseractFile) return
+        if (TesseractOcrManager.isLanguageDownloaded(context, TesseractLanguage.ENGLISH)) return
         if (TesseractOcrManager.hasAnyLanguage(context)) return
         val prefs = getPrefs(context)
         if (prefs.getBoolean(KEY_TESSERACT_HINT_SHOWN, false)) return
@@ -340,6 +350,39 @@ object AiKeyStoreManager {
             .putBoolean(KEY_TESSERACT_HINT_SHOWN, true)
             .putBoolean(KEY_TESSERACT_HINT_VISIBLE, false)
             .apply()
+        refreshState(context)
+    }
+
+    fun getExtraQuestionWords(context: Context): List<String> {
+        val raw = getPrefs(context).getString(KEY_EXTRA_QUESTION_WORDS, null)
+        return decodeStringList(raw).mapNotNull { AiQuestionFinder.normalizeExtraQuestionWord(it) }
+    }
+
+    fun addExtraQuestionWord(context: Context, rawWord: String): Boolean {
+        val normalized = AiQuestionFinder.normalizeExtraQuestionWord(rawWord) ?: return false
+        val foldedKey = AiQuestionFinder.foldDiacritics(normalized).uppercase()
+        val current = getExtraQuestionWords(context)
+        if (current.any { AiQuestionFinder.foldDiacritics(it).uppercase() == foldedKey }) {
+            return false
+        }
+        val updated = current + normalized
+        getPrefs(context).edit()
+            .putString(KEY_EXTRA_QUESTION_WORDS, encodeStringList(updated))
+            .apply()
+        AiQuestionFinder.setExtraQuestionWords(updated)
+        refreshState(context)
+        return true
+    }
+
+    fun removeExtraQuestionWord(context: Context, word: String) {
+        val targetFolded = AiQuestionFinder.foldDiacritics(word.trim()).uppercase()
+        val updated = getExtraQuestionWords(context).filterNot {
+            AiQuestionFinder.foldDiacritics(it).uppercase() == targetFolded
+        }
+        getPrefs(context).edit()
+            .putString(KEY_EXTRA_QUESTION_WORDS, encodeStringList(updated))
+            .apply()
+        AiQuestionFinder.setExtraQuestionWords(updated)
         refreshState(context)
     }
 
@@ -422,6 +465,21 @@ object AiKeyStoreManager {
                     description = obj.optString("description", "")
                 )
             }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeStringList(items: List<String>): String {
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        return arr.toString()
+    }
+
+    private fun decodeStringList(json: String?): List<String> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            List(arr.length()) { idx -> arr.optString(idx, "") }
+                .filter { it.isNotBlank() }
         }.getOrDefault(emptyList())
     }
 }

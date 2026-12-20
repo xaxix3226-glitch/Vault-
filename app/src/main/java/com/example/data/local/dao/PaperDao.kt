@@ -65,6 +65,12 @@ interface PaperDao {
     @Query("SELECT * FROM papers WHERE subjectId = :subjectId AND sha256Hash = :hash AND deletedAt IS NULL LIMIT 1")
     suspend fun findDuplicateInSubject(subjectId: Long, hash: String): PaperEntity?
 
+    @Query(
+        "SELECT * FROM papers " +
+            "WHERE subjectId = :subjectId AND deletedAt IS NOT NULL AND name LIKE '%(Original uncompressed)'"
+    )
+    suspend fun getTrashedUncompressedOriginalsInSubjectSync(subjectId: Long): List<PaperEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPaper(paper: PaperEntity): Long
 
