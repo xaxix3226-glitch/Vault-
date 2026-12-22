@@ -27,8 +27,13 @@ data class NoteEntity(
     val title: String,
     val body: String,
     val attachmentsJson: String = "[]",
+    val blocksJson: String = "",
     val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null
 ) {
     fun getAttachments(): List<NoteAttachment> = NoteAttachment.listFromJsonString(attachmentsJson)
+
+    fun getBlocks(): List<NoteBlock> = NoteBlockCodec.fromJsonString(blocksJson, body)
+
+    fun getPictureRelativePaths(): List<String> = NoteBlockCodec.extractPictureRelativePaths(blocksJson)
 }

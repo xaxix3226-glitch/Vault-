@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -80,7 +81,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -104,6 +104,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.rememberAsyncImagePainter
 import com.example.data.local.entity.NoteAttachment
+import com.example.data.local.entity.NoteBlock
+import com.example.data.local.entity.NoteBlockCodec
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
@@ -112,7 +114,6 @@ import com.example.data.util.LowStorageCheckResult
 import com.example.data.util.NoteAttachmentManager
 import com.example.data.util.PdfPrefsManager
 import com.example.data.util.StorageManager
-import com.example.ui.components.AddEditNoteDialog
 import com.example.ui.components.DeleteNoteConfirmDialog
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.PermissionDeniedDialog
@@ -164,25 +165,22 @@ fun NotesScreen(
     onCreateFolder: (name: String) -> Unit,
     onRenameFolder: (folderId: Long, newName: String) -> Unit,
     onDeleteFolder: (folderId: Long) -> Unit,
-    onAddNote: (title: String, body: String, attachments: List<NoteAttachment>) -> Unit,
-    onUpdateNote: (id: Long, title: String, body: String, attachments: List<NoteAttachment>) -> Unit,
+    onCreateNote: () -> Unit,
+    onOpenNote: (NoteEntity) -> Unit,
+    onEditNote: (NoteEntity) -> Unit,
     onDeleteNote: (NoteEntity) -> Unit,
     onOpenPdfAttachment: (noteId: Long, attachment: NoteAttachment) -> Unit = { _, _ -> },
     onLowStorage: (LowStorageCheckResult) -> Unit = {}
 ) {
-    BackHandler { onBack() }
-
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Documents, 1 = Written notes
     var docSearchQuery by remember { mutableStateOf("") }
     var docSortOrder by rememberSaveable { mutableStateOf(PdfSortOrder.NEWEST) }
-    var folderFilter by remember { mutableStateOf<FolderFilter>(FolderFilter.All) }
+    var openedFolder by remember { mutableStateOf<FolderFilter?>(null) }
 
     var noteSearchQuery by remember { mutableStateOf("") }
-    var showAddNoteDialog by remember { mutableStateOf(false) }
-    var editingNote by remember { mutableStateOf<NoteEntity?>(null) }
     var deletingNote by remember { mutableStateOf<NoteEntity?>(null) }
 
     // Folder dialogs
@@ -197,11 +195,27 @@ fun NotesScreen(
     var deletingDocument by remember { mutableStateOf<NoteDocumentEntity?>(null) }
     var exportingDocument by remember { mutableStateOf<NoteDocumentEntity?>(null) }
 
+    val folderMap = remember(folders) { folders.associateBy { it.id } }
+
+    // Ensure opened folder resets cleanly to folder list if deleted externally
+    val resolvedOpenedFolder = when (val f = openedFolder) {
+        is FolderFilter.Folder -> if (folderMap.containsKey(f.folderId)) f else null
+        else -> f
+    }
+
+    BackHandler {
+        if (selectedTab == 0 && resolvedOpenedFolder != null) {
+            openedFolder = null
+        } else {
+            onBack()
+        }
+    }
+
     val multiPdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            val activeFolderId = (folderFilter as? FolderFilter.Folder)?.folderId
+            val activeFolderId = (resolvedOpenedFolder as? FolderFilter.Folder)?.folderId
             onImportPdfs(activeFolderId, uris)
         }
     }
@@ -234,19 +248,13 @@ fun NotesScreen(
     }
 
     val subjectName = subject?.name ?: "Subject"
-    val folderMap = remember(folders) { folders.associateBy { it.id } }
 
-    // Ensure selected folder filter still exists if a folder was deleted
-    val activeFolderFilter = when (val f = folderFilter) {
-        is FolderFilter.Folder -> if (folderMap.containsKey(f.folderId)) f else FolderFilter.All
-        else -> f
-    }
-
-    val filteredDocuments = remember(documents, docSearchQuery, docSortOrder, activeFolderFilter) {
-        val byFolder = when (activeFolderFilter) {
+    val filteredDocuments = remember(documents, docSearchQuery, docSortOrder, resolvedOpenedFolder) {
+        val activeFilter = resolvedOpenedFolder ?: FolderFilter.All
+        val byFolder = when (activeFilter) {
             FolderFilter.All -> documents
             FolderFilter.Unfiled -> documents.filter { it.folderId == null }
-            is FolderFilter.Folder -> documents.filter { it.folderId == activeFolderFilter.folderId }
+            is FolderFilter.Folder -> documents.filter { it.folderId == activeFilter.folderId }
         }
         val bySearch = if (docSearchQuery.isBlank()) {
             byFolder
@@ -268,8 +276,10 @@ fun NotesScreen(
             notes
         } else {
             notes.filter { note ->
+                val blockText = NoteBlockCodec.extractPlainText(note.getBlocks())
                 note.title.contains(noteSearchQuery, ignoreCase = true) ||
                     note.body.contains(noteSearchQuery, ignoreCase = true) ||
+                    blockText.contains(noteSearchQuery, ignoreCase = true) ||
                     note.getAttachments().any { it.displayName.contains(noteSearchQuery, ignoreCase = true) }
             }
         }
@@ -296,7 +306,13 @@ fun NotesScreen(
                 },
                 navigationIcon = {
                     IconButton(
-                        onClick = onBack,
+                        onClick = {
+                            if (selectedTab == 0 && resolvedOpenedFolder != null) {
+                                openedFolder = null
+                            } else {
+                                onBack()
+                            }
+                        },
                         modifier = Modifier.testTag("notes_back_button")
                     ) {
                         Icon(
@@ -305,34 +321,7 @@ fun NotesScreen(
                         )
                     }
                 },
-                actions = {
-                    if (selectedTab == 0) {
-                        IconButton(
-                            onClick = { showCreateFolderDialog = true },
-                            modifier = Modifier.testTag("create_folder_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CreateNewFolder,
-                                contentDescription = "Create folder",
-                                tint = DeepTeal
-                            )
-                        }
-                    }
-                    TextButton(
-                        onClick = { multiPdfPickerLauncher.launch(arrayOf("application/pdf")) },
-                        enabled = !pdfImportState.isImporting,
-                        modifier = Modifier.testTag("add_pdf_note_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PictureAsPdf,
-                            contentDescription = null,
-                            tint = DeepTeal,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Add PDF", color = DeepTeal, fontWeight = FontWeight.SemiBold)
-                    }
-                },
+                actions = {},
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
                 ),
@@ -355,7 +344,7 @@ fun NotesScreen(
                 )
             } else {
                 ExtendedFloatingActionButton(
-                    onClick = { showAddNoteDialog = true },
+                    onClick = onCreateNote,
                     containerColor = DeepTeal,
                     contentColor = Color.White,
                     icon = { Icon(Icons.Default.Add, contentDescription = "Add Note") },
@@ -370,7 +359,6 @@ fun NotesScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Switch between "Documents" (PDF library) and "Written notes"
             PrimaryTabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = MaterialTheme.colorScheme.surface,
@@ -447,16 +435,22 @@ fun NotesScreen(
                     filteredDocuments = filteredDocuments,
                     folders = folders,
                     folderMap = folderMap,
-                    activeFolderFilter = activeFolderFilter,
+                    openedFolder = resolvedOpenedFolder,
                     searchQuery = docSearchQuery,
                     sortOrder = docSortOrder,
                     onSearchChange = { docSearchQuery = it },
                     onSortChange = { docSortOrder = it },
-                    onFolderFilterChange = { folderFilter = it },
+                    onOpenFolder = {
+                        docSearchQuery = ""
+                        openedFolder = it
+                    },
+                    onBackToFolders = {
+                        docSearchQuery = ""
+                        openedFolder = null
+                    },
                     onCreateFolderClick = { showCreateFolderDialog = true },
                     onRenameFolderClick = { renamingFolder = it },
                     onDeleteFolderClick = { deletingFolder = it },
-                    onAddPdfClick = { multiPdfPickerLauncher.launch(arrayOf("application/pdf")) },
                     onOpenDocument = onOpenDocument,
                     onRenameDocument = { renamingDocument = it },
                     onMoveToFolder = { movingToFolderDoc = it },
@@ -478,8 +472,8 @@ fun NotesScreen(
                     filteredNotes = filteredNotes,
                     searchQuery = noteSearchQuery,
                     onSearchChange = { noteSearchQuery = it },
-                    onAddNoteClick = { showAddNoteDialog = true },
-                    onEditNote = { editingNote = it },
+                    onOpenNote = onOpenNote,
+                    onEditNote = onEditNote,
                     onDeleteNote = { deletingNote = it },
                     onOpenPdfAttachment = onOpenPdfAttachment
                 )
@@ -519,7 +513,7 @@ fun NotesScreen(
         )
     }
 
-    // Import Error Dialog (Password-protected, File access denied, or Corrupted PDFs)
+    // Import Error Dialog
     if (pdfImportState.importErrors.isNotEmpty() && currentDup == null) {
         val hasAccessError = pdfImportState.importErrors.any {
             it.contains("permission", ignoreCase = true) ||
@@ -613,7 +607,9 @@ fun NotesScreen(
                     onValueChange = { folderName = it },
                     label = { Text("Folder name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rename_folder_input")
                 )
             },
             confirmButton = {
@@ -624,7 +620,8 @@ fun NotesScreen(
                             renamingFolder = null
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal)
+                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                    modifier = Modifier.testTag("confirm_rename_folder_button")
                 ) {
                     Text("Save")
                 }
@@ -648,12 +645,15 @@ fun NotesScreen(
                 Button(
                     onClick = {
                         onDeleteFolder(folder.id)
-                        if (folderFilter is FolderFilter.Folder && (folderFilter as FolderFilter.Folder).folderId == folder.id) {
-                            folderFilter = FolderFilter.All
+                        if (openedFolder is FolderFilter.Folder &&
+                            (openedFolder as FolderFilter.Folder).folderId == folder.id
+                        ) {
+                            openedFolder = null
                         }
                         deletingFolder = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                    modifier = Modifier.testTag("confirm_delete_folder_button")
                 ) {
                     Text("Move to Trash")
                 }
@@ -861,29 +861,6 @@ fun NotesScreen(
         )
     }
 
-    // Written Notes Add/Edit/Delete Dialogs
-    if (showAddNoteDialog) {
-        AddEditNoteDialog(
-            initialNote = null,
-            onDismiss = { showAddNoteDialog = false },
-            onConfirm = { title, body, attachments ->
-                onAddNote(title, body, attachments)
-                showAddNoteDialog = false
-            }
-        )
-    }
-
-    editingNote?.let { note ->
-        AddEditNoteDialog(
-            initialNote = note,
-            onDismiss = { editingNote = null },
-            onConfirm = { title, body, attachments ->
-                onUpdateNote(note.id, title, body, attachments)
-                editingNote = null
-            }
-        )
-    }
-
     deletingNote?.let { note ->
         DeleteNoteConfirmDialog(
             note = note,
@@ -903,16 +880,16 @@ private fun DocumentsLibraryTab(
     filteredDocuments: List<NoteDocumentEntity>,
     folders: List<NoteFolderEntity>,
     folderMap: Map<Long, NoteFolderEntity>,
-    activeFolderFilter: FolderFilter,
+    openedFolder: FolderFilter?,
     searchQuery: String,
     sortOrder: PdfSortOrder,
     onSearchChange: (String) -> Unit,
     onSortChange: (PdfSortOrder) -> Unit,
-    onFolderFilterChange: (FolderFilter) -> Unit,
+    onOpenFolder: (FolderFilter) -> Unit,
+    onBackToFolders: () -> Unit,
     onCreateFolderClick: () -> Unit,
     onRenameFolderClick: (NoteFolderEntity) -> Unit,
     onDeleteFolderClick: (NoteFolderEntity) -> Unit,
-    onAddPdfClick: () -> Unit,
     onOpenDocument: (NoteDocumentEntity) -> Unit,
     onRenameDocument: (NoteDocumentEntity) -> Unit,
     onMoveToFolder: (NoteDocumentEntity) -> Unit,
@@ -921,15 +898,184 @@ private fun DocumentsLibraryTab(
     onExportDocument: (NoteDocumentEntity) -> Unit,
     onDeleteDocument: (NoteDocumentEntity) -> Unit
 ) {
+    if (openedFolder == null) {
+        // Folder list layout (same full-width card layout as SubjectCard on Home)
+        val unfiledCount = remember(documents) { documents.count { it.folderId == null } }
+        val countByFolderId = remember(documents) {
+            documents.filter { it.folderId != null }.groupingBy { it.folderId!! }.eachCount()
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("pdf_folders_list"),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 92.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item(key = "folder_all") {
+                NotesFolderListRow(
+                    title = "All",
+                    pdfCount = documents.size,
+                    accentColor = DeepTeal,
+                    isAllOrUnfiled = true,
+                    onClick = { onOpenFolder(FolderFilter.All) },
+                    modifier = Modifier.testTag("folder_row_all")
+                )
+            }
+
+            item(key = "folder_unfiled") {
+                NotesFolderListRow(
+                    title = "Unfiled",
+                    pdfCount = unfiledCount,
+                    accentColor = WarmAmber,
+                    isAllOrUnfiled = true,
+                    onClick = { onOpenFolder(FolderFilter.Unfiled) },
+                    modifier = Modifier.testTag("folder_row_unfiled")
+                )
+            }
+
+            items(
+                items = folders,
+                key = { it.id }
+            ) { folder ->
+                NotesFolderListRow(
+                    title = folder.name,
+                    pdfCount = countByFolderId[folder.id] ?: 0,
+                    accentColor = DeepTeal,
+                    isAllOrUnfiled = false,
+                    onClick = { onOpenFolder(FolderFilter.Folder(folder.id)) },
+                    onRename = { onRenameFolderClick(folder) },
+                    onDelete = { onDeleteFolderClick(folder) },
+                    folderIdForTag = folder.id,
+                    modifier = Modifier.testTag("folder_row_${folder.id}")
+                )
+            }
+
+            item(key = "new_folder_row") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = onCreateFolderClick)
+                        .testTag("new_folder_row"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, DeepTeal.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(TealContainer.copy(alpha = 0.6f))
+                                .border(1.5.dp, DeepTeal, RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CreateNewFolder,
+                                contentDescription = null,
+                                tint = DeepTeal,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "+ New folder",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = DeepTeal,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = DeepTeal.copy(alpha = 0.65f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            if (documents.isEmpty()) {
+                item(key = "documents_empty_box") {
+                    EmptyStateView(
+                        icon = Icons.Default.PictureAsPdf,
+                        title = "No PDFs in $subjectName",
+                        message = "Tap Add PDF to start",
+                        actionLabel = null,
+                        onActionClick = null
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    // Opened folder view: back arrow + folder name, search box, sort chips, and PDF grid
+    val openedFolderTitle = when (openedFolder) {
+        FolderFilter.All -> "All"
+        FolderFilter.Unfiled -> "Unfiled"
+        is FolderFilter.Folder -> folderMap[openedFolder.folderId]?.name ?: "Folder"
+    }
+
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 158.dp),
         modifier = Modifier
             .fillMaxSize()
             .testTag("pdf_documents_grid"),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 92.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 92.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Folder sub-header with back arrow to the folder list
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onBackToFolders,
+                        modifier = Modifier.testTag("folder_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to folders",
+                            tint = DeepTeal
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = openedFolderTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("opened_folder_title")
+                        )
+                        Text(
+                            text = "${filteredDocuments.size} ${if (filteredDocuments.size == 1) "PDF" else "PDFs"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
         // Search by PDF name
         item(span = { GridItemSpan(maxLineSpan) }) {
             OutlinedTextField(
@@ -963,7 +1109,7 @@ private fun DocumentsLibraryTab(
             )
         }
 
-        // Optional Sort Chips (Newest / Name / Last opened)
+        // Sort Chips (Newest / Name / Last opened)
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(
                 modifier = Modifier
@@ -993,150 +1139,49 @@ private fun DocumentsLibraryTab(
             }
         }
 
-        // Optional Folders Row
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilterChip(
-                    selected = activeFolderFilter is FolderFilter.All,
-                    onClick = { onFolderFilterChange(FolderFilter.All) },
-                    label = { Text("All (${documents.size})") },
-                    leadingIcon = {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = AmberContainer,
-                        selectedLabelColor = OnAmberContainer
+        if (filteredDocuments.isEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                if (searchQuery.isBlank()) {
+                    EmptyStateView(
+                        icon = Icons.Default.PictureAsPdf,
+                        title = "No PDFs in $openedFolderTitle",
+                        message = "Tap Add PDF to start",
+                        actionLabel = null,
+                        onActionClick = null
                     )
-                )
-
-                if (folders.isNotEmpty()) {
-                    val unfiledCount = documents.count { it.folderId == null }
-                    FilterChip(
-                        selected = activeFolderFilter is FolderFilter.Unfiled,
-                        onClick = { onFolderFilterChange(FolderFilter.Unfiled) },
-                        label = { Text("Unfiled ($unfiledCount)") },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AmberContainer,
-                            selectedLabelColor = OnAmberContainer
-                        )
-                    )
-                }
-
-                folders.forEach { folder ->
-                    var folderMenuOpen by remember { mutableStateOf(false) }
-                    val isSelected = activeFolderFilter is FolderFilter.Folder && activeFolderFilter.folderId == folder.id
-                    Box {
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { onFolderFilterChange(FolderFilter.Folder(folder.id)) },
-                            label = { Text(folder.name) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Default.Folder,
-                                    contentDescription = null,
-                                    tint = if (isSelected) OnAmberContainer else WarmAmber,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            trailingIcon = {
-                                Icon(
-                                    Icons.Default.MoreVert,
-                                    contentDescription = "Folder options",
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clickable { folderMenuOpen = true }
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AmberContainer,
-                                selectedLabelColor = OnAmberContainer
-                            ),
-                            modifier = Modifier.testTag("folder_chip_${folder.id}")
-                        )
-                        DropdownMenu(
-                            expanded = folderMenuOpen,
-                            onDismissRequest = { folderMenuOpen = false }
+                } else {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("Rename folder") },
-                                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = DeepTeal) },
-                                onClick = {
-                                    folderMenuOpen = false
-                                    onRenameFolderClick(folder)
-                                }
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.size(36.dp)
                             )
-                            DropdownMenuItem(
-                                text = { Text("Delete folder", color = DangerRed) },
-                                leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed) },
-                                onClick = {
-                                    folderMenuOpen = false
-                                    onDeleteFolderClick(folder)
-                                }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "No matching PDFs",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Clear the search to view PDFs in \"$openedFolderTitle\".",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
                             )
                         }
-                    }
-                }
-
-                FilterChip(
-                    selected = false,
-                    onClick = onCreateFolderClick,
-                    label = { Text("+ Folder") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
-                )
-            }
-        }
-
-        if (documents.isEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                EmptyStateView(
-                    icon = Icons.Default.PictureAsPdf,
-                    title = "No PDFs in $subjectName",
-                    message = "Add textbooks, past papers, lecture slides, or study summaries. Multiple PDFs can be selected at once and stored privately offline.",
-                    actionLabel = "Add PDF",
-                    onActionClick = onAddPdfClick
-                )
-            }
-        } else if (filteredDocuments.isEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 20.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(36.dp)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "No matching PDFs",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Clear the search or switch folders to view your stored documents.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
                     }
                 }
             }
@@ -1157,6 +1202,130 @@ private fun DocumentsLibraryTab(
                     onDelete = { onDeleteDocument(doc) }
                 )
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun NotesFolderListRow(
+    title: String,
+    pdfCount: Int,
+    accentColor: Color,
+    isAllOrUnfiled: Boolean,
+    onClick: () -> Unit,
+    onRename: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    folderIdForTag: Long? = null,
+    modifier: Modifier = Modifier
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = { if (!isAllOrUnfiled) menuExpanded = true }
+            ),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accentColor.copy(alpha = 0.14f))
+                    .border(2.dp, accentColor, RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isAllOrUnfiled) Icons.Default.FolderOpen else Icons.Default.Folder,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "$pdfCount ${if (pdfCount == 1) "PDF" else "PDFs"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (!isAllOrUnfiled && onRename != null && onDelete != null) {
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag(
+                            if (folderIdForTag != null) "folder_options_$folderIdForTag" else "folder_options"
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Folder options",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = DeepTeal) },
+                            onClick = {
+                                menuExpanded = false
+                                onRename()
+                            },
+                            modifier = Modifier.testTag(
+                                if (folderIdForTag != null) "menu_rename_folder_$folderIdForTag" else "menu_rename_folder"
+                            )
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to Trash", color = DangerRed) },
+                            leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed) },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            },
+                            modifier = Modifier.testTag(
+                                if (folderIdForTag != null) "menu_delete_folder_$folderIdForTag" else "menu_delete_folder"
+                            )
+                        )
+                    }
+                }
+            }
+
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.outlineVariant,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }
@@ -1194,7 +1363,6 @@ private fun PdfDocumentGridCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Cover thumbnail box (3:4 aspect)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1220,22 +1388,21 @@ private fun PdfDocumentGridCard(
                     }
                 }
 
-                // Overflow menu button at top-right (also triggered via long press)
+                // Overflow menu button at top-right with 48.dp interactive target
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.55f),
-                        modifier = Modifier.size(30.dp)
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("pdf_card_menu_${document.id}")
                     ) {
-                        IconButton(
-                            onClick = { menuExpanded = true },
+                        Box(
                             modifier = Modifier
                                 .size(30.dp)
-                                .testTag("pdf_card_menu_${document.id}")
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f)),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.MoreVert,
@@ -1301,7 +1468,6 @@ private fun PdfDocumentGridCard(
                     }
                 }
 
-                // Resume page badge at bottom-left if already read
                 if (document.lastPage > 0) {
                     Surface(
                         modifier = Modifier
@@ -1321,7 +1487,6 @@ private fun PdfDocumentGridCard(
                 }
             }
 
-            // Metadata footer
             Column(modifier = Modifier.padding(10.dp)) {
                 Text(
                     text = document.displayName,
@@ -1378,7 +1543,7 @@ private fun WrittenNotesTab(
     filteredNotes: List<NoteEntity>,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
-    onAddNoteClick: () -> Unit,
+    onOpenNote: (NoteEntity) -> Unit,
     onEditNote: (NoteEntity) -> Unit,
     onDeleteNote: (NoteEntity) -> Unit,
     onOpenPdfAttachment: (noteId: Long, attachment: NoteAttachment) -> Unit
@@ -1444,9 +1609,9 @@ private fun WrittenNotesTab(
                 EmptyStateView(
                     icon = Icons.Default.Description,
                     title = "No Written Notes Yet",
-                    message = "Capture key formulas, summary sheets, or lecture takeaways for \"$subjectName\".",
-                    actionLabel = "Create First Note",
-                    onActionClick = onAddNoteClick
+                    message = "Tap Add Note to start writing notes, drawings, or study pages for \"$subjectName\".",
+                    actionLabel = null,
+                    onActionClick = null
                 )
             }
         } else if (filteredNotes.isEmpty()) {
@@ -1493,6 +1658,7 @@ private fun WrittenNotesTab(
             ) { note ->
                 NoteCard(
                     note = note,
+                    onOpen = { onOpenNote(note) },
                     onEdit = { onEditNote(note) },
                     onDelete = { onDeleteNote(note) },
                     onOpenPdfAttachment = { attachment ->
@@ -1507,6 +1673,7 @@ private fun WrittenNotesTab(
 @Composable
 private fun NoteCard(
     note: NoteEntity,
+    onOpen: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onOpenPdfAttachment: (NoteAttachment) -> Unit
@@ -1514,8 +1681,19 @@ private fun NoteCard(
     val context = LocalContext.current
     var menuExpanded by remember { mutableStateOf(false) }
 
+    val blocks = remember(note.blocksJson, note.body) { note.getBlocks() }
+    val previewText = remember(blocks, note.body) {
+        NoteBlockCodec.extractPlainText(blocks).ifBlank { note.body }
+    }
+    val drawingCount = remember(blocks) {
+        blocks.count { it is NoteBlock.Drawing && it.strokes.isNotEmpty() }
+    }
+    val pictureCount = remember(blocks) {
+        blocks.count { it is NoteBlock.Picture }
+    }
     val attachments = remember(note.attachmentsJson) { note.getAttachments() }
     val pdfAttachments = remember(attachments) { attachments.filter { it.isPdf() } }
+    val hasVisualBlocks = drawingCount > 0 || pictureCount > 0
 
     val formattedDate = remember(note.updatedAt) {
         val formatter = SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault())
@@ -1527,10 +1705,10 @@ private fun NoteCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .clickable {
-                if (pdfAttachments.size == 1 && note.body.isBlank()) {
+                if (pdfAttachments.size == 1 && previewText.isBlank() && !hasVisualBlocks) {
                     onOpenPdfAttachment(pdfAttachments.first())
                 } else {
-                    onEdit()
+                    onOpen()
                 }
             }
             .testTag("note_card_${note.id}"),
@@ -1553,7 +1731,7 @@ private fun NoteCard(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f)
                 ) {
-                    val hasPdfOnly = pdfAttachments.isNotEmpty() && note.body.isBlank()
+                    val hasPdfOnly = pdfAttachments.isNotEmpty() && previewText.isBlank() && !hasVisualBlocks
                     Surface(
                         modifier = Modifier.size(32.dp),
                         shape = RoundedCornerShape(8.dp),
@@ -1621,15 +1799,35 @@ private fun NoteCard(
                 }
             }
 
-            if (note.body.isNotBlank()) {
+            if (previewText.isNotBlank()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = note.body,
+                    text = previewText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 4,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            if (hasVisualBlocks) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val metaParts = buildList {
+                    if (drawingCount > 0) add("$drawingCount ${if (drawingCount == 1) "drawing" else "drawings"}")
+                    if (pictureCount > 0) add("$pictureCount ${if (pictureCount == 1) "picture" else "pictures"}")
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = TealContainer.copy(alpha = 0.55f)
+                ) {
+                    Text(
+                        text = metaParts.joinToString(" • "),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = DeepTeal,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
 
             if (pdfAttachments.isNotEmpty()) {

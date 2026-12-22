@@ -1087,11 +1087,7 @@ private fun AiJobSelectedPageContent(
         if (isDailyOrQuota) {
             item(key = "daily_limit_note_${job.id}") {
                 Text(
-                    text = if (!isMultiQuestionJob) {
-                        "A job that asks for a topic has no question bar. Reading on your phone carries on while jobs are paused. The time is the next midnight in California, shown in your time zone."
-                    } else {
-                        "Reading on your phone carries on while jobs are paused. The time is the next midnight in California, shown in your time zone."
-                    },
+                    text = "Reading on your phone carries on while jobs are paused. The time is the next midnight in California, shown in your time zone.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)

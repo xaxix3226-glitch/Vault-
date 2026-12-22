@@ -21,6 +21,9 @@ object DbSafetyManager {
     private val _migrationError = MutableStateFlow<String?>(null)
     val migrationError: StateFlow<String?> = _migrationError.asStateFlow()
 
+    private val _isDatabaseUpdating = MutableStateFlow(false)
+    val isDatabaseUpdating: StateFlow<Boolean> = _isDatabaseUpdating.asStateFlow()
+
     fun getSafetyDir(context: Context): File {
         return File(context.filesDir, SAFETY_DIR_NAME).apply {
             if (!exists()) mkdirs()
@@ -33,6 +36,20 @@ object DbSafetyManager {
 
     fun clearMigrationError() {
         _migrationError.value = null
+    }
+
+    fun setDatabaseUpdating(updating: Boolean) {
+        _isDatabaseUpdating.value = updating
+    }
+
+    fun isDatabaseUpdatePending(
+        context: Context,
+        targetVersion: Int,
+        dbFile: File = context.getDatabasePath("study_vault.db")
+    ): Boolean {
+        if (!dbFile.exists() || dbFile.length() < 100L) return false
+        val currentVersion = readSqliteUserVersion(dbFile)
+        return currentVersion in 1 until targetVersion
     }
 
     /**

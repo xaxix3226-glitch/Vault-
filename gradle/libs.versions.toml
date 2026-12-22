@@ -44,11 +44,13 @@ workManager = "2.10.0"
 securityCrypto = "1.1.0-alpha06"
 pdfboxAndroid = "2.0.27.0"
 mlkitTextRecognition = "16.0.1"
+coreSplashscreen = "1.0.1"
 tesseract4android = "4.9.0"
 
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "coreSplashscreen" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }

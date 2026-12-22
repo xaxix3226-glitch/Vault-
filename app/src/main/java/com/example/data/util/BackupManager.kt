@@ -8,6 +8,7 @@ import androidx.room.withTransaction
 import com.example.BuildConfig
 import com.example.data.local.AppDatabase
 import com.example.data.local.entity.NoteAttachment
+import com.example.data.local.entity.NoteBlockCodec
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
@@ -310,6 +311,36 @@ object BackupManager {
                 noteAttachmentsDir.listFiles()?.forEach { attachmentFile ->
                     if (attachmentFile.isFile) {
                         addFileToZip(zipOut, attachmentFile, "note_attachments/${attachmentFile.name}")
+                        entryCount++
+                    }
+                }
+            }
+
+            // 3b. Pack written note pictures directory (STORED for .jpg/.webp/.png)
+            val notePicturesDir = File(context.filesDir, NotePictureStorage.NOTE_PICTURES_DIR)
+            if (notePicturesDir.exists() && notePicturesDir.isDirectory) {
+                notePicturesDir.listFiles()?.forEach { picFile ->
+                    if (picFile.isFile) {
+                        addFileToZip(
+                            zipOut,
+                            picFile,
+                            "${NotePictureStorage.NOTE_PICTURES_DIR}/${picFile.name}"
+                        )
+                        entryCount++
+                    }
+                }
+            }
+
+            // 3c. Pack reference sheets directory (STORED for .jpg/.webp/.png)
+            val refSheetsDir = File(context.filesDir, ReferenceSheetStorage.REFERENCE_SHEETS_DIR)
+            if (refSheetsDir.exists() && refSheetsDir.isDirectory) {
+                refSheetsDir.listFiles()?.forEach { sheetFile ->
+                    if (sheetFile.isFile) {
+                        addFileToZip(
+                            zipOut,
+                            sheetFile,
+                            "${ReferenceSheetStorage.REFERENCE_SHEETS_DIR}/${sheetFile.name}"
+                        )
                         entryCount++
                     }
                 }
@@ -722,6 +753,8 @@ object BackupManager {
             val imagesDir = File(context.filesDir, "question_vault").apply { mkdirs() }
             val embeddedDir = File(context.filesDir, "embedded_media").apply { mkdirs() }
             val noteAttachmentsDir = File(context.filesDir, "note_attachments").apply { mkdirs() }
+            val notePicturesDir = File(context.filesDir, NotePictureStorage.NOTE_PICTURES_DIR).apply { mkdirs() }
+            val refSheetsDir = File(context.filesDir, ReferenceSheetStorage.REFERENCE_SHEETS_DIR).apply { mkdirs() }
             val noteCoversDir = File(context.filesDir, "note_covers").apply { mkdirs() }
             val papersDir = File(context.filesDir, "papers").apply { mkdirs() }
             val paperCoversDir = File(context.filesDir, "paper_covers").apply { mkdirs() }
@@ -741,6 +774,10 @@ object BackupManager {
                                 safeChildFile(embeddedDir, entryName.substringAfter("embedded_media/"))
                             entryName.startsWith("note_attachments/") ->
                                 safeChildFile(noteAttachmentsDir, entryName.substringAfter("note_attachments/"))
+                            entryName.startsWith("${NotePictureStorage.NOTE_PICTURES_DIR}/") ->
+                                safeChildFile(notePicturesDir, entryName.substringAfter("${NotePictureStorage.NOTE_PICTURES_DIR}/"))
+                            entryName.startsWith("${ReferenceSheetStorage.REFERENCE_SHEETS_DIR}/") ->
+                                safeChildFile(refSheetsDir, entryName.substringAfter("${ReferenceSheetStorage.REFERENCE_SHEETS_DIR}/"))
                             entryName.startsWith("note_covers/") ->
                                 safeChildFile(noteCoversDir, entryName.substringAfter("note_covers/"))
                             entryName.startsWith("papers/") ->
@@ -811,6 +848,8 @@ object BackupManager {
         val imagesDir = File(context.filesDir, "question_vault").apply { mkdirs() }
         val embeddedDir = File(context.filesDir, "embedded_media").apply { mkdirs() }
         val noteAttachmentsDir = File(context.filesDir, "note_attachments").apply { mkdirs() }
+        val notePicturesDir = File(context.filesDir, NotePictureStorage.NOTE_PICTURES_DIR).apply { mkdirs() }
+        val refSheetsDir = File(context.filesDir, ReferenceSheetStorage.REFERENCE_SHEETS_DIR).apply { mkdirs() }
         val noteCoversDir = File(context.filesDir, "note_covers").apply { mkdirs() }
         val papersDir = File(context.filesDir, "papers").apply { mkdirs() }
         val paperCoversDir = File(context.filesDir, "paper_covers").apply { mkdirs() }
@@ -818,6 +857,8 @@ object BackupManager {
         val stagedDbFile = File(tempStageDir, "study_vault.db")
         val imageNameMap = mutableMapOf<String, String>()
         val attachmentNameMap = mutableMapOf<String, String>()
+        val pictureRelPathMap = mutableMapOf<String, String>()
+        val refSheetRelPathMap = mutableMapOf<String, String>()
         val coverNameMap = mutableMapOf<String, String>()
         val paperFileNameMap = mutableMapOf<String, String>()
         val paperCoverNameMap = mutableMapOf<String, String>()
@@ -868,6 +909,36 @@ object BackupManager {
                                 }
                                 newlyCreatedFiles.add(dest)
                                 attachmentNameMap[rawName] = dest.absolutePath
+                                mergedCount++
+                            }
+                        }
+                        entryName.startsWith("${NotePictureStorage.NOTE_PICTURES_DIR}/") -> {
+                            val rawName = File(entryName.substringAfter("${NotePictureStorage.NOTE_PICTURES_DIR}/")).name
+                            if (rawName.isNotBlank()) {
+                                val dest = allocateUniqueFile(notePicturesDir, rawName, stamp)
+                                FileOutputStream(dest).use { out ->
+                                    zipIn.copyTo(out)
+                                    out.fd.sync()
+                                }
+                                newlyCreatedFiles.add(dest)
+                                val newRel = "${NotePictureStorage.NOTE_PICTURES_DIR}/${dest.name}"
+                                pictureRelPathMap["${NotePictureStorage.NOTE_PICTURES_DIR}/$rawName"] = newRel
+                                pictureRelPathMap[rawName] = newRel
+                                mergedCount++
+                            }
+                        }
+                        entryName.startsWith("${ReferenceSheetStorage.REFERENCE_SHEETS_DIR}/") -> {
+                            val rawName = File(entryName.substringAfter("${ReferenceSheetStorage.REFERENCE_SHEETS_DIR}/")).name
+                            if (rawName.isNotBlank()) {
+                                val dest = allocateUniqueFile(refSheetsDir, rawName, stamp)
+                                FileOutputStream(dest).use { out ->
+                                    zipIn.copyTo(out)
+                                    out.fd.sync()
+                                }
+                                newlyCreatedFiles.add(dest)
+                                val newRel = "${ReferenceSheetStorage.REFERENCE_SHEETS_DIR}/${dest.name}"
+                                refSheetRelPathMap["${ReferenceSheetStorage.REFERENCE_SHEETS_DIR}/$rawName"] = newRel
+                                refSheetRelPathMap[rawName] = newRel
                                 mergedCount++
                             }
                         }
@@ -962,6 +1033,7 @@ object BackupManager {
                     }
                 }
 
+                val pendingTopicContinuePositions = mutableListOf<Triple<Long, Long, Long>>()
                 val topicHasDeletedAt = hasColumn(stagedDb, "topics", "deletedAt")
                 val topicWhere = if (topicHasDeletedAt) "WHERE deletedAt IS NULL" else ""
                 val topicOrder = if (hasColumn(stagedDb, "topics", "sortOrder")) "sortOrder ASC, id ASC" else "id ASC"
@@ -971,6 +1043,8 @@ object BackupManager {
                     val nameIdx = c.getColumnIndexOrThrow("name")
                     val colorIdx = c.getColumnIndex("color")
                     val sortOrderIdx = c.getColumnIndex("sortOrder")
+                    val lastQIdx = c.getColumnIndex("lastQuestionId")
+                    val lastOpenedIdx = c.getColumnIndex("lastOpenedAt")
                     while (c.moveToNext()) {
                         val oldId = c.getLong(idIdx)
                         val mappedSubjectId = subjectIdMap[c.getLong(subjIdx)] ?: continue
@@ -982,6 +1056,11 @@ object BackupManager {
                             sortOrder = if (sortOrderIdx >= 0 && !c.isNull(sortOrderIdx)) c.getInt(sortOrderIdx) else 0
                         )
                         topicIdMap[oldId] = newId
+                        if (lastQIdx >= 0 && !c.isNull(lastQIdx) && lastOpenedIdx >= 0 && !c.isNull(lastOpenedIdx)) {
+                            pendingTopicContinuePositions.add(
+                                Triple(newId, c.getLong(lastQIdx), c.getLong(lastOpenedIdx))
+                            )
+                        }
                         mergedCount++
                     }
                 }
@@ -1018,6 +1097,7 @@ object BackupManager {
                         val bodyIdx = c.getColumnIndexOrThrow("body")
                         val updIdx = c.getColumnIndex("updatedAt")
                         val attIdx = c.getColumnIndex("attachmentsJson")
+                        val blocksIdx = c.getColumnIndex("blocksJson")
                         while (c.moveToNext()) {
                             val mappedSubjectId = subjectIdMap[c.getLong(subjIdx)] ?: continue
                             val rawAttJson = if (attIdx >= 0 && !c.isNull(attIdx)) c.getString(attIdx) else "[]"
@@ -1026,13 +1106,16 @@ object BackupManager {
                                 val newPath = attachmentNameMap[fileName] ?: att.filePath
                                 att.copy(filePath = newPath)
                             }
+                            val rawBlocksJson = if (blocksIdx >= 0 && !c.isNull(blocksIdx)) c.getString(blocksIdx) else ""
+                            val remappedBlocksJson = NoteBlockCodec.remapPicturePathsInJson(rawBlocksJson, pictureRelPathMap)
                             insertNoteSync(
                                 sqliteOpenHelper,
                                 subjectId = mappedSubjectId,
                                 title = c.getString(titleIdx),
                                 body = c.getString(bodyIdx),
                                 updatedAt = if (updIdx >= 0 && !c.isNull(updIdx)) c.getLong(updIdx) else stamp,
-                                attachmentsJson = NoteAttachment.listToJsonString(remappedAtts)
+                                attachmentsJson = NoteAttachment.listToJsonString(remappedAtts),
+                                blocksJson = remappedBlocksJson
                             )
                             mergedCount++
                         }
@@ -1118,6 +1201,7 @@ object BackupManager {
                         val rawAPath = if (aPathIdx >= 0 && !c.isNull(aPathIdx)) c.getString(aPathIdx) else null
                         val newAPath = rawAPath?.let { imageNameMap[File(it).name] ?: it }
 
+                        val isDoneVal = if (isDoneIdx >= 0 && !c.isNull(isDoneIdx)) c.getInt(isDoneIdx) != 0 else false
                         val newQId = insertQuestionSync(
                             sqliteOpenHelper,
                             subjectId = mappedSubjectId,
@@ -1138,11 +1222,33 @@ object BackupManager {
                             sourceText = if (sourceTextIdx >= 0 && !c.isNull(sourceTextIdx)) c.getString(sourceTextIdx) else null,
                             answerSourceText = if (answerSourceTextIdx >= 0 && !c.isNull(answerSourceTextIdx)) c.getString(answerSourceTextIdx) else null,
                             rendererVersion = if (rendererVersionIdx >= 0 && !c.isNull(rendererVersionIdx)) c.getInt(rendererVersionIdx) else 1,
-                            isDone = if (isDoneIdx >= 0 && !c.isNull(isDoneIdx)) c.getInt(isDoneIdx) != 0 else false
+                            isDone = isDoneVal
                         )
                         questionIdMap[oldId] = newQId
+                        if (isDoneVal && !tableExists(stagedDb, "question_completions")) {
+                            val qcCv = android.content.ContentValues().apply {
+                                put("questionId", newQId)
+                                put("completedAt", stamp)
+                            }
+                            sqliteOpenHelper.insert("question_completions", SQLiteDatabase.CONFLICT_NONE, qcCv)
+                        }
                         mergedCount++
                     }
+                }
+
+                for ((newTopicId, oldLastQuestionId, lastOpenedAt) in pendingTopicContinuePositions) {
+                    val mappedQuestionId = questionIdMap[oldLastQuestionId] ?: continue
+                    val cv = android.content.ContentValues().apply {
+                        put("lastQuestionId", mappedQuestionId)
+                        put("lastOpenedAt", lastOpenedAt)
+                    }
+                    sqliteOpenHelper.update(
+                        "topics",
+                        SQLiteDatabase.CONFLICT_NONE,
+                        cv,
+                        "id = ?",
+                        arrayOf<Any>(newTopicId)
+                    )
                 }
 
                 if (tableExists(stagedDb, "paper_folders")) {
@@ -1257,6 +1363,59 @@ object BackupManager {
                     }
                 }
 
+                if (tableExists(stagedDb, "question_completions")) {
+                    stagedDb.rawQuery("SELECT * FROM question_completions ORDER BY id ASC", null).use { c ->
+                        val qIdIdx = c.getColumnIndexOrThrow("questionId")
+                        val compIdx = c.getColumnIndexOrThrow("completedAt")
+                        while (c.moveToNext()) {
+                            val mappedQId = questionIdMap[c.getLong(qIdIdx)] ?: continue
+                            val cv = android.content.ContentValues().apply {
+                                put("questionId", mappedQId)
+                                put("completedAt", c.getLong(compIdx))
+                            }
+                            sqliteOpenHelper.insert("question_completions", SQLiteDatabase.CONFLICT_NONE, cv)
+                        }
+                    }
+                }
+
+                if (tableExists(stagedDb, "reference_sheets")) {
+                    val rsHasDeletedAt = hasColumn(stagedDb, "reference_sheets", "deletedAt")
+                    val rsWhere = if (rsHasDeletedAt) "WHERE deletedAt IS NULL" else ""
+                    stagedDb.rawQuery("SELECT * FROM reference_sheets $rsWhere ORDER BY id ASC", null).use { c ->
+                        val subjIdx = c.getColumnIndexOrThrow("subjectId")
+                        val nameIdx = c.getColumnIndexOrThrow("name")
+                        val allTopicsIdx = c.getColumnIndex("allTopics")
+                        val topicIdsIdx = c.getColumnIndex("topicIdsJson")
+                        val imgPathsIdx = c.getColumnIndex("imagePathsJson")
+                        val lastIdxIdx = c.getColumnIndex("lastViewedIndex")
+                        val createdIdx = c.getColumnIndex("createdAt")
+                        val updatedIdx = c.getColumnIndex("updatedAt")
+                        while (c.moveToNext()) {
+                            val mappedSubjId = subjectIdMap[c.getLong(subjIdx)] ?: continue
+                            val rawTopicIdsJson = if (topicIdsIdx >= 0 && !c.isNull(topicIdsIdx)) c.getString(topicIdsIdx) else "[]"
+                            val remappedTopicIds = com.example.data.local.entity.ReferenceSheetEntity
+                                .parseTopicIds(rawTopicIdsJson)
+                                .mapNotNull { topicIdMap[it] }
+                            val rawImgJson = if (imgPathsIdx >= 0 && !c.isNull(imgPathsIdx)) c.getString(imgPathsIdx) else "[]"
+                            val remappedImgPaths = com.example.data.local.entity.ReferenceSheetEntity
+                                .parseImagePaths(rawImgJson)
+                                .map { rel -> refSheetRelPathMap[rel] ?: refSheetRelPathMap[File(rel).name] ?: rel }
+                            val cv = android.content.ContentValues().apply {
+                                put("subjectId", mappedSubjId)
+                                put("name", c.getString(nameIdx))
+                                put("allTopics", if (allTopicsIdx >= 0 && !c.isNull(allTopicsIdx)) c.getInt(allTopicsIdx) else 1)
+                                put("topicIdsJson", com.example.data.local.entity.ReferenceSheetEntity.encodeTopicIds(remappedTopicIds))
+                                put("imagePathsJson", com.example.data.local.entity.ReferenceSheetEntity.encodeImagePaths(remappedImgPaths))
+                                put("lastViewedIndex", if (lastIdxIdx >= 0 && !c.isNull(lastIdxIdx)) c.getInt(lastIdxIdx) else 0)
+                                put("createdAt", if (createdIdx >= 0 && !c.isNull(createdIdx)) c.getLong(createdIdx) else stamp)
+                                put("updatedAt", if (updatedIdx >= 0 && !c.isNull(updatedIdx)) c.getLong(updatedIdx) else stamp)
+                            }
+                            sqliteOpenHelper.insert("reference_sheets", SQLiteDatabase.CONFLICT_NONE, cv)
+                            mergedCount++
+                        }
+                    }
+                }
+
                 sqliteOpenHelper.setTransactionSuccessful()
             } finally {
                 sqliteOpenHelper.endTransaction()
@@ -1351,7 +1510,8 @@ object BackupManager {
         title: String,
         body: String,
         updatedAt: Long,
-        attachmentsJson: String
+        attachmentsJson: String,
+        blocksJson: String = ""
     ): Long {
         val cv = android.content.ContentValues().apply {
             put("subjectId", subjectId)
@@ -1359,6 +1519,7 @@ object BackupManager {
             put("body", body)
             put("updatedAt", updatedAt)
             put("attachmentsJson", attachmentsJson)
+            put("blocksJson", blocksJson)
         }
         return db.insert("notes", SQLiteDatabase.CONFLICT_NONE, cv)
     }

@@ -26,7 +26,13 @@ sealed interface StudyVaultScreen {
         val initialIndex: Int = 0
     ) : StudyVaultScreen
     data class Favourites(val subjectId: Long) : StudyVaultScreen
+    data class ReferenceSheets(val subjectId: Long) : StudyVaultScreen
     data class Notes(val subjectId: Long) : StudyVaultScreen
+    data class NoteEditor(
+        val subjectId: Long,
+        val noteId: Long? = null,
+        val startInEditMode: Boolean = (noteId == null)
+    ) : StudyVaultScreen
     data class PdfNoteViewer(
         val subjectId: Long,
         val documentId: Long = 0L,
@@ -125,9 +131,19 @@ sealed interface StudyVaultScreen {
                     put("type", "Favourites")
                     put("subjectId", subjectId)
                 }
+                is ReferenceSheets -> {
+                    put("type", "ReferenceSheets")
+                    put("subjectId", subjectId)
+                }
                 is Notes -> {
                     put("type", "Notes")
                     put("subjectId", subjectId)
+                }
+                is NoteEditor -> {
+                    put("type", "NoteEditor")
+                    put("subjectId", subjectId)
+                    if (noteId != null) put("noteId", noteId)
+                    put("startInEditMode", startInEditMode)
                 }
                 is PdfNoteViewer -> {
                     put("type", "PdfNoteViewer")
@@ -246,7 +262,13 @@ sealed interface StudyVaultScreen {
                     )
                 }
                 "Favourites" -> Favourites(obj.getLong("subjectId"))
+                "ReferenceSheets" -> ReferenceSheets(obj.getLong("subjectId"))
                 "Notes" -> Notes(obj.getLong("subjectId"))
+                "NoteEditor" -> NoteEditor(
+                    subjectId = obj.getLong("subjectId"),
+                    noteId = if (obj.has("noteId") && !obj.isNull("noteId")) obj.getLong("noteId") else null,
+                    startInEditMode = obj.optBoolean("startInEditMode", false)
+                )
                 "PdfNoteViewer" -> PdfNoteViewer(
                     subjectId = obj.getLong("subjectId"),
                     documentId = obj.optLong("documentId", 0L),

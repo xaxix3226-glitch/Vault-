@@ -89,7 +89,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.entity.QuestionEntity
+import com.example.data.local.entity.ReferenceSheetEntity
 import com.example.data.local.entity.TopicEntity
+import com.example.data.repository.QuestionCompletionSummary
 import com.example.data.repository.QuestionTrimUndoState
 import com.example.data.util.LowStorageCheckResult
 import com.example.data.util.QuestionShareManager
@@ -98,9 +100,13 @@ import com.example.ui.components.EditQuestionHubDialog
 import com.example.ui.components.EditQuestionLabelAndMarksDialog
 import com.example.ui.components.EditQuestionLabelDialog
 import com.example.ui.components.EditQuestionMarksDialog
+import com.example.ui.components.FloatingReferenceSheetPanel
 import com.example.ui.components.FullScreenZoomViewer
+import com.example.ui.components.MemoMarkDoneFooter
 import com.example.ui.components.MoveQuestionTopicDialog
+import com.example.ui.components.QuestionDoneChip
 import com.example.ui.components.QuestionShareDialog
+import com.example.ui.components.ReferenceSheetPickerDialog
 import com.example.ui.components.StrandImageDisplay
 import com.example.ui.components.TrimSavedQuestionDialog
 import com.example.ui.theme.AppIcons
@@ -133,7 +139,13 @@ fun QuestionListScreen(
     onEditTextQuestion: (questionId: Long) -> Unit = {},
     onToggleFavourite: (QuestionEntity) -> Unit,
     onToggleRevisit: (QuestionEntity) -> Unit = {},
+    @Suppress("UNUSED_PARAMETER")
     onToggleDone: (QuestionEntity) -> Unit = {},
+    completionSummaries: Map<Long, QuestionCompletionSummary> = emptyMap(),
+    onMarkQuestionDone: suspend (Long) -> Long = { -1L },
+    onUndoMarkQuestionDone: (questionId: Long, completionId: Long) -> Unit = { _, _ -> },
+    referenceSheets: List<ReferenceSheetEntity> = emptyList(),
+    onUpdateReferenceSheetIndex: (sheetId: Long, newIndex: Int) -> Unit = { _, _ -> },
     onUpdateLabel: (id: Long, label: String?) -> Unit,
     onUpdateMarks: (id: Long, marks: Int?) -> Unit = { _, _ -> },
     onUpdateLabelAndMarks: (id: Long, label: String?, marks: Int?) -> Unit = { id, label, marks ->
@@ -176,6 +188,15 @@ fun QuestionListScreen(
     var pendingExportQuestions by remember { mutableStateOf<List<QuestionEntity>>(emptyList()) }
     var zoomTarget by remember { mutableStateOf<Pair<File, String>?>(null) }
     var addingAnswerQuestion by remember { mutableStateOf<QuestionEntity?>(null) }
+    var activeReferenceSheetId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showReferenceSheetPicker by remember { mutableStateOf(false) }
+
+    val applicableReferenceSheets = remember(referenceSheets, currentTopicId) {
+        referenceSheets.filter { it.matchesTopic(currentTopicId) && it.getImagePaths().isNotEmpty() }
+    }
+    val activeReferenceSheet = remember(applicableReferenceSheets, activeReferenceSheetId) {
+        applicableReferenceSheets.firstOrNull { it.id == activeReferenceSheetId }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -236,6 +257,7 @@ fun QuestionListScreen(
         questions.filter { it.id in selectedQuestionIds }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -446,7 +468,7 @@ fun QuestionListScreen(
                     ) { index, question ->
                         val isAnswerExpanded = question.id in expandedAnswerIds
                         val isSelected = question.id in selectedQuestionIds
-                        val isDone = question.isDone
+                        val completionSummary = completionSummaries[question.id] ?: QuestionCompletionSummary()
                         val toggleSelect = {
                             selectedQuestionIds = if (isSelected) {
                                 selectedQuestionIds - question.id
@@ -459,11 +481,34 @@ fun QuestionListScreen(
                             canMoveTopic = allTopics.size > 1,
                             isMultiSelectMode = isMultiSelectMode,
                             isSelected = isSelected,
-                            isDone = isDone,
+                            completionSummary = completionSummary,
+                            hasReferenceSheets = applicableReferenceSheets.isNotEmpty(),
                             isAnswerExpanded = isAnswerExpanded,
                             showBottomDivider = false,
                             onToggleSelect = toggleSelect,
-                            onToggleDone = { onToggleDone(question) },
+                            onMarkDone = {
+                                scope.launch {
+                                    val newCompletionId = onMarkQuestionDone(question.id)
+                                    if (newCompletionId > 0L) {
+                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                        val action = snackbarHostState.showSnackbar(
+                                            message = "Marked as done",
+                                            actionLabel = "Undo",
+                                            duration = SnackbarDuration.Short
+                                        )
+                                        if (action == SnackbarResult.ActionPerformed) {
+                                            onUndoMarkQuestionDone(question.id, newCompletionId)
+                                        }
+                                    }
+                                }
+                            },
+                            onOpenReferenceSheets = {
+                                if (applicableReferenceSheets.size == 1) {
+                                    activeReferenceSheetId = applicableReferenceSheets.first().id
+                                } else if (applicableReferenceSheets.size > 1) {
+                                    showReferenceSheetPicker = true
+                                }
+                            },
                             onToggleExpandAnswer = {
                                 expandedAnswerIds = if (isAnswerExpanded) {
                                     expandedAnswerIds - question.id
@@ -553,6 +598,27 @@ fun QuestionListScreen(
                 }
             }
         }
+    }
+
+    // Non-modal movable & zoomable Reference Sheet Panel (only X closes; outside taps pass through)
+    if (activeReferenceSheet != null) {
+        FloatingReferenceSheetPanel(
+            sheet = activeReferenceSheet,
+            onClose = { activeReferenceSheetId = null },
+            onPageChanged = onUpdateReferenceSheetIndex
+        )
+    }
+    }
+
+    if (showReferenceSheetPicker && applicableReferenceSheets.isNotEmpty()) {
+        ReferenceSheetPickerDialog(
+            sheets = applicableReferenceSheets,
+            onSelectSheet = { sheet ->
+                showReferenceSheetPicker = false
+                activeReferenceSheetId = sheet.id
+            },
+            onDismiss = { showReferenceSheetPicker = false }
+        )
     }
 
     zoomTarget?.let { (file, label) ->
@@ -803,11 +869,13 @@ private fun PastPaperFeedItem(
     canMoveTopic: Boolean,
     isMultiSelectMode: Boolean = false,
     isSelected: Boolean = false,
-    isDone: Boolean = false,
+    completionSummary: QuestionCompletionSummary = QuestionCompletionSummary(),
+    hasReferenceSheets: Boolean = false,
     isAnswerExpanded: Boolean,
     showBottomDivider: Boolean,
     onToggleSelect: () -> Unit,
-    onToggleDone: () -> Unit,
+    onMarkDone: () -> Unit,
+    onOpenReferenceSheets: () -> Unit,
     onToggleExpandAnswer: () -> Unit,
     onZoomImage: (File, String) -> Unit,
     onOpenFocusViewer: () -> Unit,
@@ -828,7 +896,6 @@ private fun PastPaperFeedItem(
     val rowBackground by animateColorAsState(
         targetValue = when {
             isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
-            isDone -> MaterialTheme.colorScheme.tertiaryContainer
             else -> MaterialTheme.colorScheme.surface
         },
         label = "practiceRowBackground"
@@ -880,9 +947,21 @@ private fun PastPaperFeedItem(
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
+        } else if (completionSummary.validCount > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                QuestionDoneChip(
+                    summary = completionSummary,
+                    modifier = Modifier.testTag("question_done_badge_${question.id}")
+                )
+            }
         }
 
-        // 1. Edge-to-edge full-width Question strand (single tap -> zoom viewer; double tap -> DONE)
+        // 1. Edge-to-edge full-width Question strand (single tap -> zoom viewer)
         val qPath = question.questionImagePath
         val qFile = qPath?.takeIf { it.isNotBlank() }?.let { File(it) }
         if (qFile != null && qFile.exists()) {
@@ -891,9 +970,6 @@ private fun PastPaperFeedItem(
                 contentDescription = question.sourceText?.takeIf { it.isNotBlank() } ?: "Question image",
                 onClick = {
                     if (isMultiSelectMode) onToggleSelect() else onZoomImage(qFile, "Question")
-                },
-                onDoubleClick = {
-                    if (!isMultiSelectMode) onToggleDone()
                 },
                 onLongClick = onLongPressQuestion,
                 modifier = Modifier
@@ -911,7 +987,6 @@ private fun PastPaperFeedItem(
                     )
                     .combinedClickable(
                         onClick = { if (isMultiSelectMode) onToggleSelect() },
-                        onDoubleClick = { if (!isMultiSelectMode) onToggleDone() },
                         onLongClick = onLongPressQuestion
                     )
                     .padding(horizontal = 24.dp, vertical = 28.dp)
@@ -957,48 +1032,20 @@ private fun PastPaperFeedItem(
             }
         }
 
-        // 2. Slim row directly under the question: turns green with DONE on double-tap,
-        //    with ONLY the heart and the three-dot menu on the right.
+        // 2. Slim row directly under the question with ONLY the heart and the three-dot menu on the right.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(rowBackground)
                 .combinedClickable(
                     onClick = { if (isMultiSelectMode) onToggleSelect() },
-                    onDoubleClick = { if (!isMultiSelectMode) onToggleDone() },
                     onLongClick = onLongPressQuestion
                 )
                 .defaultMinSize(minHeight = 48.dp)
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 8.dp),
-                contentAlignment = Alignment.CenterStart
-            ) {
-                if (isDone) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.testTag("question_done_badge_${question.id}")
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.CheckCircle,
-                            contentDescription = "Done",
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "DONE",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                    }
-                }
-            }
+            Spacer(modifier = Modifier.weight(1f))
 
             IconButton(
                 onClick = onToggleFavourite,
@@ -1033,21 +1080,23 @@ private fun PastPaperFeedItem(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false }
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(if (isDone) "Unmark done" else "Mark done") },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = AppIcons.CheckCircle,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onTertiaryContainer
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onToggleDone()
-                        },
-                        modifier = Modifier.testTag("menu_toggle_done_${question.id}")
-                    )
+                    if (hasReferenceSheets) {
+                        DropdownMenuItem(
+                            text = { Text("Reference sheets") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = AppIcons.Functions,
+                                    contentDescription = null,
+                                    tint = DeepTeal
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenReferenceSheets()
+                            },
+                            modifier = Modifier.testTag("menu_reference_sheets_${question.id}")
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(if (question.isRevisit) "Remove revisit flag" else "Flag to revisit") },
                         leadingIcon = {
@@ -1230,7 +1279,6 @@ private fun PastPaperFeedItem(
                         imageFile = aFile,
                         contentDescription = question.answerSourceText?.takeIf { it.isNotBlank() } ?: "Answer image",
                         onClick = { onZoomImage(aFile, "Answer") },
-                        onDoubleClick = { if (!isMultiSelectMode) onToggleDone() },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("feed_answer_image_${question.id}")
@@ -1270,6 +1318,13 @@ private fun PastPaperFeedItem(
                         )
                     }
                 }
+
+                MemoMarkDoneFooter(
+                    questionId = question.id,
+                    summary = completionSummary,
+                    onMarkDoneClick = onMarkDone,
+                    buttonTestTag = "mark_done_button_${question.id}"
+                )
             }
         }
 

@@ -128,6 +128,7 @@ fun AiImportSettingsCard(
     onSelectModel: (GeminiModelOption) -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit,
     onToggleCutAutomatically: (Boolean) -> Unit = {},
+    onToggleTrimEmptySpaceAutomatically: (Boolean) -> Unit = {},
     onSelectReaderMode: (ScannedPageReaderMode) -> Unit = {},
     onDownloadTesseractLang: (TesseractLanguage) -> Unit = {},
     onCancelTesseractDownload: (TesseractLanguage) -> Unit = {},
@@ -605,6 +606,45 @@ fun AiImportSettingsCard(
                                 checkedTrackColor = DeepTeal
                             ),
                             modifier = Modifier.testTag("ai_cut_automatically_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Trim,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Trim empty space automatically",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Remove empty margins, headers, and footers from AI cuts",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = aiSettings.trimEmptySpaceAutomatically,
+                            onCheckedChange = onToggleTrimEmptySpaceAutomatically,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = DeepTeal
+                            ),
+                            modifier = Modifier.testTag("ai_trim_empty_space_switch")
                         )
                     }
                 }

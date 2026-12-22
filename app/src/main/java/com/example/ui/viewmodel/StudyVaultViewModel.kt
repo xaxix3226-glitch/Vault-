@@ -30,17 +30,21 @@ import com.example.data.local.entity.AiImportJobEntity
 import com.example.data.local.entity.AiImportPaperEntity
 import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.local.entity.NoteAttachment
+import com.example.data.local.entity.NoteBlock
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.PaperEntity
 import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.QuestionEntity
+import com.example.data.local.entity.ReferenceSheetEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
 import com.example.data.repository.PaperSlotSource
+import com.example.data.repository.QuestionCompletionSummary
 import com.example.data.repository.QuestionTrimUndoState
 import com.example.data.repository.StudyVaultRepository
+import com.example.data.repository.computeQuestionCompletionSummaries
 import com.example.ui.components.AiKeyTestUiState
 import com.example.data.repository.StudyVaultStats
 import com.example.data.repository.SubjectDeleteImpact
@@ -56,6 +60,7 @@ import com.example.data.util.BackupPrefsState
 import com.example.data.util.BackupRestoreMode
 import com.example.data.util.CompressionQuality
 import com.example.data.util.DeviceCapabilityUtils
+import com.example.data.util.DoneMarkerDuration
 import com.example.data.util.ImageProcessingUtils
 import com.example.data.util.ImageStorageManager
 import com.example.data.util.ImportSessionManager
@@ -69,6 +74,7 @@ import com.example.data.util.PdfExportOptions
 import com.example.data.util.PdfExportPlanSummary
 import com.example.data.util.QuestionShareManager
 import com.example.data.util.RecompressionReport
+import com.example.data.util.ReferenceSheetStorage
 import com.example.data.util.SavedImportSession
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSettings
@@ -84,9 +90,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -121,8 +129,15 @@ data class ContinueStudyInfo(
     val subjectId: Long,
     val subjectName: String,
     val subjectColor: Long,
+    val topicId: Long = question.topicId,
     val topicName: String,
-    val scrollY: Int
+    val topicColor: Long = subjectColor,
+    val questionNumber: Int = 1,
+    val totalQuestions: Int = 1,
+    val firstQuestionId: Long = question.id,
+    val isCompleted: Boolean = false,
+    val lastOpenedAt: Long = 0L,
+    val scrollY: Int = 0
 )
 
 sealed interface TrashUndoTarget {
@@ -135,6 +150,7 @@ sealed interface TrashUndoTarget {
     data class NoteDocument(val id: Long) : TrashUndoTarget
     data class NoteFolder(val id: Long) : TrashUndoTarget
     data class AiJob(val id: Long, val snapshot: AiJobClearSnapshot? = null) : TrashUndoTarget
+    data class ReferenceSheet(val id: Long) : TrashUndoTarget
 }
 
 data class TrashPromptState(
@@ -189,15 +205,48 @@ class StudyVaultViewModel(
     private val _hasAnyData = MutableStateFlow(false)
     val hasAnyData: StateFlow<Boolean> = _hasAnyData.asStateFlow()
 
+    private val _statsLoaded = MutableStateFlow(false)
+    private val _subjectsLoaded = MutableStateFlow(false)
+    private val _continueDataLoaded = MutableStateFlow(false)
+    private val _startupTasksDone = MutableStateFlow(false)
+
+    val isInitialDataLoaded: StateFlow<Boolean> = combine(
+        _statsLoaded,
+        _subjectsLoaded,
+        _continueDataLoaded,
+        _startupTasksDone
+    ) { statsOk, subjectsOk, continueOk, tasksOk ->
+        statsOk && subjectsOk && continueOk && tasksOk
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = false
+    )
+
+    // ---------------- Appearance & Device Profile ----------------
+    val lowMemoryProfile: LowMemoryProfile = DeviceCapabilityUtils.getProfile(app)
+
+    private val _appThemeMode = MutableStateFlow(AppearanceSettings.getAppThemeMode(app))
+    val appThemeMode: StateFlow<AppThemeMode> = _appThemeMode.asStateFlow()
+
+    private val _paperDisplayMode = MutableStateFlow(AppearanceSettings.getPaperDisplayMode(app))
+    val paperDisplayMode: StateFlow<PaperDisplayMode> = _paperDisplayMode.asStateFlow()
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
             AiKeyStoreManager.refreshState(app)
+            com.example.data.ai.TesseractOcrManager.refreshState(app)
+            _welcomeCompleted.value = TimerSettings.hasCompletedWelcomeOnboarding(app)
+            _appThemeMode.value = AppearanceSettings.getAppThemeMode(app)
+            _paperDisplayMode.value = AppearanceSettings.getPaperDisplayMode(app)
             repository.migrateLegacyDonePrefsIfNeeded(app)
-            repository.runStartupCleanup(app)
-            _activeImportSession.value = ImportSessionManager.getActiveSession(app)
+            repository.migrateLegacyContinueStudyIfNeeded(app)
             val hasData = repository.hasAnyDataIncludingTrash()
             _hasAnyData.value = hasData
             _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, hasData)
+            _startupTasksDone.value = true
+            repository.runStartupCleanup(app)
+            _activeImportSession.value = ImportSessionManager.getActiveSession(app)
             if (BackupPreferences.isAutoBackupDue(_backupPrefs.value)) {
                 runAutoBackupInternal()
             }
@@ -233,15 +282,6 @@ class StudyVaultViewModel(
         savedStateHandle["nav_backstack_json"] = StudyVaultScreen.backstackToJsonString(next)
     }
 
-    // ---------------- Appearance & Device Profile ----------------
-    val lowMemoryProfile: LowMemoryProfile = DeviceCapabilityUtils.getProfile(app)
-
-    private val _appThemeMode = MutableStateFlow(AppearanceSettings.getAppThemeMode(app))
-    val appThemeMode: StateFlow<AppThemeMode> = _appThemeMode.asStateFlow()
-
-    private val _paperDisplayMode = MutableStateFlow(AppearanceSettings.getPaperDisplayMode(app))
-    val paperDisplayMode: StateFlow<PaperDisplayMode> = _paperDisplayMode.asStateFlow()
-
     fun setAppThemeMode(mode: AppThemeMode) {
         AppearanceSettings.setAppThemeMode(app, mode)
         _appThemeMode.value = mode
@@ -254,16 +294,18 @@ class StudyVaultViewModel(
 
     // ---------------- Stats & Subjects ----------------
     val stats: StateFlow<StudyVaultStats> = repository.liveStats
+        .onEach { _statsLoaded.value = true }
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000),
+            started = SharingStarted.Eagerly,
             initialValue = StudyVaultStats()
         )
 
     val subjects: StateFlow<List<SubjectEntity>> = repository.allSubjects
+        .onEach { _subjectsLoaded.value = true }
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000),
+            started = SharingStarted.Eagerly,
             initialValue = emptyList()
         )
 
@@ -281,36 +323,84 @@ class StudyVaultViewModel(
             initialValue = 0
         )
 
-    val continueStudyItem: StateFlow<ContinueStudyInfo?> = combine(
-        _lastOpenedQuestionId,
+    val continueStudyItems: StateFlow<List<ContinueStudyInfo>> = combine(
+        repository.allActiveTopics,
         repository.allActiveQuestions,
-        repository.allSubjects,
-        repository.allActiveTopics
-    ) { lastId, allQuestions, allSubjects, allTopics ->
-        if (lastId <= 0L) return@combine null
-        val question = allQuestions.firstOrNull { it.id == lastId } ?: return@combine null
-        val topic = allTopics.firstOrNull { it.id == question.topicId } ?: return@combine null
-        val subject = allSubjects.firstOrNull {
-            it.id == (if (question.subjectId != 0L) question.subjectId else topic.subjectId)
-        } ?: return@combine null
-        ContinueStudyInfo(
-            question = question,
-            subjectId = subject.id,
-            subjectName = subject.name,
-            subjectColor = subject.color,
-            topicName = topic.name,
-            scrollY = TimerSettings.getQuestionScrollY(app, question.id)
+        repository.allSubjects
+    ) { allTopics, allQuestions, allSubjects ->
+        val subjectMap = allSubjects.associateBy { it.id }
+        val questionsByTopic = allQuestions.groupBy { it.topicId }
+            .mapValues { (_, list) ->
+                list.sortedWith(compareBy<QuestionEntity> { it.sortIndex }.thenBy { it.id })
+            }
+        val items = allTopics
+            .filter { it.lastOpenedAt != null && it.lastQuestionId != null }
+            .sortedWith(compareByDescending<TopicEntity> { it.lastOpenedAt ?: 0L }.thenByDescending { it.id })
+            .mapNotNull { topic ->
+                val subject = subjectMap[topic.subjectId] ?: return@mapNotNull null
+                val topicQuestions = questionsByTopic[topic.id].orEmpty()
+                if (topicQuestions.isEmpty()) return@mapNotNull null
+                val lastQId = topic.lastQuestionId ?: return@mapNotNull null
+                val matchedIdx = topicQuestions.indexOfFirst { it.id == lastQId }
+                val resolvedIdx = if (matchedIdx >= 0) matchedIdx else 0
+                val question = topicQuestions[resolvedIdx]
+                val total = topicQuestions.size
+                val questionNumber = resolvedIdx + 1
+                ContinueStudyInfo(
+                    question = question,
+                    subjectId = subject.id,
+                    subjectName = subject.name,
+                    subjectColor = subject.color,
+                    topicId = topic.id,
+                    topicName = topic.name,
+                    topicColor = topic.color,
+                    questionNumber = questionNumber,
+                    totalQuestions = total,
+                    firstQuestionId = topicQuestions.first().id,
+                    isCompleted = total > 0 && questionNumber >= total,
+                    lastOpenedAt = topic.lastOpenedAt ?: 0L,
+                    scrollY = TimerSettings.getQuestionScrollY(app, question.id)
+                )
+            }
+            .take(5)
+        items
+    }
+        .onEach { _continueDataLoaded.value = true }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList()
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = null
-    )
+
+    val continueStudyItem: StateFlow<ContinueStudyInfo?> = continueStudyItems
+        .map { it.firstOrNull() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = null
+        )
 
     fun markQuestionOpened(question: QuestionEntity) {
         if (question.id <= 0L) return
         _lastOpenedQuestionId.value = question.id
         TimerSettings.setLastOpenedQuestionId(app, question.id)
+        if (question.topicId > 0L) {
+            val now = System.currentTimeMillis()
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.recordTopicQuestionPosition(
+                    topicId = question.topicId,
+                    questionId = question.id,
+                    openedAt = now
+                )
+            }
+        }
+    }
+
+    fun dismissContinueStudyItem(topicId: Long) {
+        if (topicId <= 0L) return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.dismissTopicFromContinueStudying(topicId)
+        }
     }
 
     // ---------------- Trash State & Global Trash Prompt ----------------
@@ -371,6 +461,7 @@ class StudyVaultViewModel(
                     is TrashUndoTarget.Note -> repository.restoreNote(target.id)
                     is TrashUndoTarget.NoteDocument -> repository.restoreNoteDocument(target.id)
                     is TrashUndoTarget.NoteFolder -> repository.restoreNoteFolder(target.id)
+                    is TrashUndoTarget.ReferenceSheet -> repository.restoreReferenceSheet(target.id)
                     is TrashUndoTarget.AiJob -> {
                         val snap = target.snapshot
                         if (snap != null) {
@@ -512,6 +603,21 @@ class StudyVaultViewModel(
         }
     }
 
+    fun setDoneMarkerDuration(duration: DoneMarkerDuration) {
+        _timerPreferences.value = TimerSettings.setDoneMarkerDuration(app, duration)
+    }
+
+    val questionCompletionSummaries: StateFlow<Map<Long, QuestionCompletionSummary>> = combine(
+        repository.allActiveCompletions,
+        _timerPreferences.map { it.doneMarkerDuration }.distinctUntilChanged()
+    ) { completions, duration ->
+        computeQuestionCompletionSummaries(completions, duration)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyMap()
+    )
+
     fun compressExistingQuestions() {
         if (_compressionUiState.value.isRunning) return
         val quality = _compressionQuality.value
@@ -626,7 +732,10 @@ class StudyVaultViewModel(
     }
 
     fun getTopicPracticeStatsForSubject(subjectId: Long): Flow<Map<Long, TopicPracticeStats>> =
-        repository.getTopicPracticeStatsForSubject(subjectId)
+        repository.getTopicPracticeStatsForSubject(
+            subjectId = subjectId,
+            durationFlow = _timerPreferences.map { it.doneMarkerDuration }.distinctUntilChanged()
+        )
 
     fun addTopic(subjectId: Long, name: String, color: Long? = null, onAdded: (Long) -> Unit = {}) {
         if (name.isBlank()) return
@@ -1033,6 +1142,35 @@ class StudyVaultViewModel(
     fun getNotesForSubject(subjectId: Long): Flow<List<NoteEntity>> =
         repository.getNotesForSubject(subjectId)
 
+    fun getNoteById(noteId: Long): Flow<NoteEntity?> =
+        repository.getNoteById(noteId)
+
+    suspend fun saveNoteWithBlocks(
+        subjectId: Long,
+        noteId: Long?,
+        title: String,
+        blocks: List<NoteBlock>,
+        attachments: List<NoteAttachment>
+    ): Long {
+        val savedId = repository.saveNoteWithBlocks(
+            subjectId = subjectId,
+            noteId = noteId,
+            title = title,
+            blocks = blocks,
+            attachments = attachments
+        )
+        _hasAnyData.value = true
+        _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
+        return savedId
+    }
+
+    suspend fun movePictureBlockToTrash(subjectId: Long, pictureBlock: NoteBlock.Picture): Long =
+        repository.movePictureBlockToTrash(subjectId = subjectId, pictureBlock = pictureBlock)
+
+    suspend fun undoTrashedPicture(trashedNoteId: Long) {
+        repository.undoTrashedPicture(trashedNoteId)
+    }
+
     fun addNote(subjectId: Long, title: String, body: String, attachments: List<NoteAttachment> = emptyList()) {
         if (title.isBlank() && body.isBlank() && attachments.isEmpty()) return
         viewModelScope.launch {
@@ -1432,6 +1570,119 @@ class StudyVaultViewModel(
         }
     }
 
+    suspend fun markQuestionDoneManually(questionId: Long): Long {
+        if (questionId <= 0L) return -1L
+        val completionId = withContext(Dispatchers.IO) {
+            repository.markQuestionDoneManually(questionId)
+        }
+        if (completionId > 0L) {
+            _hasAnyData.value = true
+            _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
+        }
+        return completionId
+    }
+
+    fun undoManualDoneCompletion(questionId: Long, completionId: Long) {
+        if (questionId <= 0L || completionId <= 0L) return
+        viewModelScope.launch {
+            repository.undoManualDoneCompletion(questionId, completionId)
+        }
+    }
+
+    // ---------------- Reference Sheets Actions ----------------
+    fun getReferenceSheetsForSubject(subjectId: Long): Flow<List<ReferenceSheetEntity>> =
+        repository.getReferenceSheetsForSubject(subjectId)
+
+    fun getReferenceSheetById(sheetId: Long): Flow<ReferenceSheetEntity?> =
+        repository.getReferenceSheetById(sheetId)
+
+    suspend fun importReferenceSheetImages(uris: List<Uri>): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (uris.isEmpty()) return@runCatching emptyList()
+                val est = StorageManager.estimateUriSizeBytes(app, uris)
+                val spaceCheck = StorageManager.checkFreeSpace(app, est)
+                if (!spaceCheck.hasEnoughSpace) {
+                    throw InsufficientStorageException(spaceCheck)
+                }
+                val paths = mutableListOf<String>()
+                for (uri in uris) {
+                    val res = ReferenceSheetStorage.importImageFromUri(app, uri)
+                    paths.add(res.getOrThrow().relativePath)
+                }
+                refreshStorageStats()
+                paths
+            }
+        }
+
+    fun createReferenceSheet(
+        subjectId: Long,
+        name: String,
+        allTopics: Boolean,
+        topicIds: List<Long>,
+        imageRelativePaths: List<String>,
+        onCreated: (Long) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val id = repository.createReferenceSheet(
+                subjectId = subjectId,
+                name = name,
+                allTopics = allTopics,
+                topicIds = topicIds,
+                imageRelativePaths = imageRelativePaths
+            )
+            if (id > 0L) {
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.ensureFirstDataCreatedAt(app, true)
+                refreshStorageStats()
+                onCreated(id)
+            }
+        }
+    }
+
+    fun updateReferenceSheet(
+        sheetId: Long,
+        name: String,
+        allTopics: Boolean,
+        topicIds: List<Long>,
+        imageRelativePaths: List<String>,
+        onDone: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            repository.updateReferenceSheet(
+                context = app,
+                sheetId = sheetId,
+                name = name,
+                allTopics = allTopics,
+                topicIds = topicIds,
+                imageRelativePaths = imageRelativePaths
+            )
+            refreshStorageStats()
+            onDone()
+        }
+    }
+
+    fun renameReferenceSheet(sheetId: Long, newName: String) {
+        if (newName.isBlank()) return
+        viewModelScope.launch {
+            repository.renameReferenceSheet(sheetId, newName)
+        }
+    }
+
+    fun updateReferenceSheetLastViewedIndex(sheetId: Long, index: Int) {
+        if (sheetId <= 0L) return
+        viewModelScope.launch {
+            repository.updateReferenceSheetLastViewedIndex(sheetId, index)
+        }
+    }
+
+    fun deleteReferenceSheet(sheetId: Long) {
+        viewModelScope.launch {
+            repository.deleteReferenceSheet(sheetId)
+            recordSoftDelete(listOf(TrashUndoTarget.ReferenceSheet(sheetId)))
+        }
+    }
+
     fun deleteQuestion(question: QuestionEntity) {
         viewModelScope.launch {
             repository.deleteQuestion(question)
@@ -1701,6 +1952,10 @@ class StudyVaultViewModel(
 
     fun setAiCutQuestionsAutomatically(enabled: Boolean) {
         AiKeyStoreManager.setCutQuestionsAutomatically(app, enabled)
+    }
+
+    fun setAiTrimEmptySpaceAutomatically(enabled: Boolean) {
+        AiKeyStoreManager.setTrimEmptySpaceAutomatically(app, enabled)
     }
 
     fun setScannedPageReaderMode(mode: ScannedPageReaderMode) {
@@ -2071,6 +2326,10 @@ class StudyVaultViewModel(
         viewModelScope.launch { repository.restoreAiJob(jobId) }
     }
 
+    fun restoreReferenceSheet(sheetId: Long) {
+        viewModelScope.launch { repository.restoreReferenceSheet(sheetId) }
+    }
+
     fun deleteSubjectForever(subjectId: Long) {
         viewModelScope.launch {
             repository.deleteSubjectForever(app, subjectId)
@@ -2130,6 +2389,13 @@ class StudyVaultViewModel(
     fun deleteAiJobForever(jobId: Long) {
         viewModelScope.launch {
             repository.deleteAiJobForever(app, jobId)
+            refreshStorageStats()
+        }
+    }
+
+    fun deleteReferenceSheetForever(sheetId: Long) {
+        viewModelScope.launch {
+            repository.deleteReferenceSheetForever(app, sheetId)
             refreshStorageStats()
         }
     }

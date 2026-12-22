@@ -203,6 +203,17 @@ object AiQuestionFinder {
     }
 
     /**
+     * Returns true when every request item inside a job is number-only (runs completely offline
+     * on-device with zero Gemini or network dependency).
+     */
+    fun isNumberOnlyJob(promptText: String, promptRequestsJson: String? = null): Boolean {
+        val items = parseRequestedQuestions(promptText, promptRequestsJson)
+            .ifEmpty { listOf(promptText.trim()) }
+            .filter { it.isNotBlank() }
+        return items.isNotEmpty() && items.all { isNumberOnlyRequest(it) }
+    }
+
+    /**
      * Parses a number-only request into an ordered list of labels preserving request order,
      * e.g. "2, 1.1, 3.2.1" -> ["Question 2", "1.1", "3.2.1"], "1 to 3" -> ["Question 1", "Question 2", "Question 3"].
      * Returns emptyList() if the request is not number-only.

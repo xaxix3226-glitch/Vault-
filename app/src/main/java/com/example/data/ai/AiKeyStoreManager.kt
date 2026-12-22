@@ -38,6 +38,7 @@ data class AiSettingsState(
     val availableModels: List<GeminiModelOption> = emptyList(),
     val wifiOnly: Boolean = true,
     val cutQuestionsAutomatically: Boolean = true,
+    val trimEmptySpaceAutomatically: Boolean = true,
     val consentAccepted: Boolean = false,
     val modelSwitchedNotice: String? = null,
     val notificationPermissionAsked: Boolean = false,
@@ -67,6 +68,7 @@ object AiKeyStoreManager {
     private const val KEY_MODELS_JSON = "available_models_json"
     private const val KEY_WIFI_ONLY = "wifi_only"
     private const val KEY_CUT_QUESTIONS_AUTO = "cut_questions_automatically"
+    private const val KEY_TRIM_EMPTY_SPACE_AUTO = "trim_empty_space_automatically"
     private const val KEY_CONSENT_ACCEPTED = "consent_accepted"
     private const val KEY_MODEL_SWITCH_NOTICE = "model_switch_notice"
     private const val KEY_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
@@ -139,6 +141,7 @@ object AiKeyStoreManager {
         val selectedName = prefs.getString(KEY_SELECTED_MODEL_NAME, "")?.trim().orEmpty()
         val wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, true)
         val cutAutomatically = prefs.getBoolean(KEY_CUT_QUESTIONS_AUTO, true)
+        val trimEmptySpaceAutomatically = prefs.getBoolean(KEY_TRIM_EMPTY_SPACE_AUTO, true)
         val consent = prefs.getBoolean(KEY_CONSENT_ACCEPTED, false)
         val notice = prefs.getString(KEY_MODEL_SWITCH_NOTICE, null)?.takeIf { it.isNotBlank() }
         val notificationAsked = prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)
@@ -159,6 +162,7 @@ object AiKeyStoreManager {
             availableModels = models,
             wifiOnly = wifiOnly,
             cutQuestionsAutomatically = cutAutomatically,
+            trimEmptySpaceAutomatically = trimEmptySpaceAutomatically,
             consentAccepted = consent,
             modelSwitchedNotice = notice,
             notificationPermissionAsked = notificationAsked,
@@ -274,6 +278,15 @@ object AiKeyStoreManager {
 
     fun setCutQuestionsAutomatically(context: Context, cutAutomatically: Boolean) {
         getPrefs(context).edit().putBoolean(KEY_CUT_QUESTIONS_AUTO, cutAutomatically).apply()
+        refreshState(context)
+    }
+
+    fun isTrimEmptySpaceAutomatically(context: Context): Boolean {
+        return getPrefs(context).getBoolean(KEY_TRIM_EMPTY_SPACE_AUTO, true)
+    }
+
+    fun setTrimEmptySpaceAutomatically(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(KEY_TRIM_EMPTY_SPACE_AUTO, enabled).apply()
         refreshState(context)
     }
 

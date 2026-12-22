@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Inset rounded badge so the StudyVault icon stays cleanly inside the Android 12+ splash mask -->
+    <item
+        android:width="112dp"
+        android:height="112dp"
+        android:gravity="center">
+        <shape android:shape="rectangle">
+            <solid android:color="#FF0F766E" />
+            <corners android:radius="28dp" />
+        </shape>
+    </item>
+    <item
+        android:width="148dp"
+        android:height="148dp"
+        android:drawable="@drawable/ic_launcher_foreground"
+        android:gravity="center" />
+</layer-list>

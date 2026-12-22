@@ -1539,6 +1539,306 @@ object AiPdfCutLocator {
         return strandTop to strandBottom
     }
 
+    data class SmartStrandTrimResult(
+        val topTrimFraction: Float,
+        val bottomTrimFraction: Float,
+        val firstPageStartYFraction: Float,
+        val lastPageEndYFraction: Float,
+        val isUncertain: Boolean = false,
+        val uncertainReason: String? = null
+    )
+
+    private val HEADER_FOOTER_EXTRA_JUNK_REGEX = Regex(
+        """(?i)(downloaded\s+from|please\s+turn\s+over|\bpto\b|copyright\s+reserved|kopiereg\s+voorbehou|blaai\s+om\s+asseblief|\bpage\s*\d+\s*(of|/)\s*\d+\b|\bbladsy\s*\d+\s*(van|/)\s*\d+\b|^\s*[-–—]?\s*\d{1,3}\s*[-–—]?\s*$|stanmorephysics|testpapers|saexampapers|education\.gov\.za)"""
+    )
+    private val MARK_ALLOCATION_REGEX = Regex("""\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\)""")
+
+    private fun normalizeRepeatingJunkKey(text: String): String {
+        return text.trim()
+            .lowercase()
+            .replace(Regex("""\d+"""), "#")
+            .replace(Regex("""\s+"""), " ")
+    }
+
+    private fun isProtectedHeadingOrMark(line: PaperTextLine): Boolean {
+        val text = line.text.trim()
+        if (text.isEmpty()) return false
+        if (MARK_ALLOCATION_REGEX.containsMatchIn(text)) return true
+        val headingPattern = Regex("""(?i)^(?:${AiQuestionFinder.getQuestionKeywordRegexAlternation()})\s*\d+\b""")
+        if (headingPattern.containsMatchIn(text)) return true
+        return Regex("""^\d+\.\d+\b""").containsMatchIn(text)
+    }
+
+    /**
+     * Detects header and footer junk bands on each page by combining:
+     * - Lines repeating at the same vertical position across multiple pages
+     * - Known exam header/footer phrases ("Downloaded from...", page numbers, copyright, "Please turn over")
+     *
+     * Returns a map of `pageNumber -> (headerBottomFraction, footerTopFraction)`.
+     */
+    fun computeRepeatingHeaderFooterBands(doc: ExtractedPaperDocument): Map<Int, Pair<Float, Float>> {
+        if (doc.pages.isEmpty()) return emptyMap()
+        val pageCount = doc.pages.size
+        val repeatThreshold = when {
+            pageCount <= 1 -> Int.MAX_VALUE
+            pageCount <= 4 -> 2
+            else -> max(3, (pageCount * 0.4f).toInt())
+        }
+
+        // Count how many distinct pages each (normalizedText, 5%-vertical-bucket) appears on
+        val pagesPerSignature = HashMap<Pair<String, Int>, MutableSet<Int>>()
+        for (page in doc.pages) {
+            for (line in page.lines) {
+                if (line.bottom > 0.14f && line.top < 0.86f) continue
+                if (isProtectedHeadingOrMark(line)) continue
+                val key = normalizeRepeatingJunkKey(line.text)
+                if (key.isEmpty()) continue
+                val bucket = (line.top * 20f).toInt().coerceIn(0, 19)
+                pagesPerSignature.getOrPut(key to bucket) { mutableSetOf() }.add(page.pageNumber)
+            }
+        }
+
+        fun isHeaderFooterJunk(line: PaperTextLine): Boolean {
+            if (isProtectedHeadingOrMark(line)) return false
+            val text = line.text.trim()
+            if (text.isEmpty()) return false
+            if (AiQuestionFinder.isJunkLine(text) || HEADER_FOOTER_EXTRA_JUNK_REGEX.containsMatchIn(text)) {
+                return true
+            }
+            val key = normalizeRepeatingJunkKey(text)
+            val bucket = (line.top * 20f).toInt().coerceIn(0, 19)
+            val seenPages = pagesPerSignature[key to bucket]?.size ?: 0
+            return seenPages >= repeatThreshold
+        }
+
+        val out = HashMap<Int, Pair<Float, Float>>(doc.pages.size)
+        for (page in doc.pages) {
+            val sortedLines = page.lines.sortedBy { it.top }
+            var headerBottom = 0f
+            for (line in sortedLines) {
+                if (line.bottom <= 0.16f && isHeaderFooterJunk(line)) {
+                    headerBottom = max(headerBottom, line.bottom)
+                } else if (line.top > 0.16f) {
+                    break
+                } else if (!isHeaderFooterJunk(line)) {
+                    break
+                }
+            }
+            var footerTop = 1f
+            for (line in sortedLines.asReversed()) {
+                if (line.top >= 0.84f && isHeaderFooterJunk(line)) {
+                    footerTop = min(footerTop, line.top)
+                } else if (line.bottom < 0.84f) {
+                    break
+                } else if (!isHeaderFooterJunk(line)) {
+                    break
+                }
+            }
+            out[page.pageNumber] = headerBottom.coerceIn(0f, 0.18f) to footerTop.coerceIn(0.82f, 1f)
+        }
+        return out
+    }
+
+    /**
+     * Computes smart on-device outer trim fractions for an AI cut (question or memo) using:
+     * 1. Known text/OCR line positions and visual regions (diagrams/tables)
+     * 2. Repeating header & footer junk band detection across the document
+     * 3. [com.example.data.util.ImageProcessingUtils.computeTrimBounds] (dark pixels only,
+     *    12px safety margin, ignoring light grey watermarks, preserving "[10]" marks and internal gaps)
+     *
+     * Returns combined-strand `(topTrimFraction, bottomTrimFraction)` matching `VerticalTrimPreview`.
+     * When trimming would remove real content or looks uncertain, returns untrimmed `(0f, 1f)`
+     * with `isUncertain = true` and `uncertainReason = "Check trim"`.
+     */
+    fun computeSmartStrandTrim(
+        renderer: DocumentRenderer,
+        doc: ExtractedPaperDocument,
+        startPage: Int,
+        endPage: Int,
+        startYFraction: Float,
+        endYFraction: Float,
+        startLineId: String?,
+        nextLineId: String?,
+        paddingPx: Int = 12,
+        gapPx: Int = 4,
+        maxWidthPx: Int = 1400
+    ): SmartStrandTrimResult {
+        val safeStart = startPage.coerceIn(1, renderer.pageCount.coerceAtLeast(1))
+        val safeEnd = endPage.coerceIn(safeStart, renderer.pageCount.coerceAtLeast(1))
+        val headerFooterBands = computeRepeatingHeaderFooterBands(doc)
+        val pagesByNum = doc.pages.associateBy { it.pageNumber }
+
+        val startLine = startLineId?.let { doc.lineById[it] }
+        val nextLine = nextLineId?.let { doc.lineById[it] }
+
+        // Gather protected bands (non-junk question text lines + visual regions) for a given page
+        fun protectedBandsForPage(pageNum: Int, minY: Float, maxY: Float): List<com.example.data.util.ImageProcessingUtils.PageBand> {
+            val pageText = pagesByNum[pageNum] ?: return emptyList()
+            val (hdrBottom, ftrTop) = headerFooterBands[pageNum] ?: (0f to 1f)
+            val bands = mutableListOf<com.example.data.util.ImageProcessingUtils.PageBand>()
+
+            for (line in pageText.lines) {
+                // Skip header/footer junk unless it looks like a heading or mark
+                if (!isProtectedHeadingOrMark(line) && (line.bottom <= hdrBottom + 0.002f || line.top >= ftrTop - 0.002f)) {
+                    continue
+                }
+                if (startLine != null && line.page == startLine.page && line.lineNumber < startLine.lineNumber) {
+                    continue
+                }
+                if (nextLine != null && line.page == nextLine.page && line.lineNumber >= nextLine.lineNumber) {
+                    continue
+                }
+                if (line.bottom <= minY || line.top >= maxY - 0.002f) {
+                    continue
+                }
+                bands.add(com.example.data.util.ImageProcessingUtils.PageBand(line.top, line.bottom))
+            }
+            for (region in pageText.visualRegionsY) {
+                if (region.isFullPageBackground) continue
+                if (region.bottom <= minY || region.top >= maxY - 0.002f) continue
+                if (region.bottom <= hdrBottom + 0.002f || region.top >= ftrTop - 0.002f) continue
+                bands.add(
+                    com.example.data.util.ImageProcessingUtils.PageBand(
+                        top = max(region.top, minY),
+                        bottom = min(region.bottom, maxY)
+                    )
+                )
+            }
+            return bands
+        }
+
+        val firstPageMinY = if (startLine != null && startLine.page == safeStart) {
+            min(startYFraction.coerceIn(0f, 0.985f), startLine.top.coerceIn(0f, 0.985f))
+        } else {
+            startYFraction.coerceIn(0f, 0.985f)
+        }
+        val lastPageMaxY = if (nextLine != null && nextLine.page == safeEnd) {
+            val stopTop = nextLine.top.coerceIn(0.015f, 1f)
+            if (endYFraction > 0.015f && endYFraction < 0.999f) min(endYFraction, stopTop) else stopTop
+        } else {
+            endYFraction.coerceIn(0.015f, 1f)
+        }
+
+        val (firstHdrBottom, firstFtrTop) = headerFooterBands[safeStart] ?: (0f to 1f)
+        val (lastHdrBottom, lastFtrTop) = headerFooterBands[safeEnd] ?: (0f to 1f)
+
+        val firstPageBmp = renderer.renderPageForStitching(safeStart - 1)
+        if (firstPageBmp == null) {
+            val fallbackStartY = max(firstPageMinY, firstHdrBottom).coerceIn(0f, 0.985f)
+            val fallbackEndY = min(lastPageMaxY, lastFtrTop).coerceIn(0.015f, 1f)
+            val safeEndY = if (safeStart == safeEnd && fallbackEndY <= fallbackStartY + 0.01f) {
+                lastPageMaxY.coerceIn((fallbackStartY + 0.01f).coerceAtMost(1f), 1f)
+            } else {
+                fallbackEndY
+            }
+            val (strandTop, strandBottom) = computeCombinedStrandTrimFractions(
+                renderer = renderer,
+                startPage = safeStart,
+                endPage = safeEnd,
+                startYFraction = fallbackStartY,
+                endYFraction = safeEndY,
+                gapPx = gapPx,
+                maxWidthPx = maxWidthPx
+            )
+            return SmartStrandTrimResult(
+                topTrimFraction = strandTop,
+                bottomTrimFraction = strandBottom,
+                firstPageStartYFraction = fallbackStartY,
+                lastPageEndYFraction = safeEndY,
+                isUncertain = false,
+                uncertainReason = null
+            )
+        }
+
+        var lastPageBmp: Bitmap? = null
+        return try {
+            val isSinglePage = safeStart == safeEnd
+            val firstBounds = com.example.data.util.ImageProcessingUtils.computeTrimBounds(
+                source = firstPageBmp,
+                paddingPx = paddingPx,
+                minAllowedTopFraction = firstPageMinY,
+                maxAllowedBottomFraction = if (isSinglePage) lastPageMaxY else 1f,
+                excludedHeaderBottomFraction = firstHdrBottom,
+                excludedFooterTopFraction = if (isSinglePage) lastFtrTop else firstFtrTop,
+                protectedBands = protectedBandsForPage(
+                    safeStart,
+                    minY = max(firstPageMinY, firstHdrBottom),
+                    maxY = if (isSinglePage) min(lastPageMaxY, lastFtrTop) else firstFtrTop
+                ),
+                enforceSafetyCheck = true
+            )
+
+            if (firstBounds.isUncertain) {
+                return SmartStrandTrimResult(
+                    topTrimFraction = 0f,
+                    bottomTrimFraction = 1f,
+                    firstPageStartYFraction = 0f,
+                    lastPageEndYFraction = 1f,
+                    isUncertain = true,
+                    uncertainReason = firstBounds.uncertainReason ?: "Check trim"
+                )
+            }
+
+            val refinedStartY = firstBounds.topFraction
+            val refinedEndY = if (isSinglePage) {
+                firstBounds.bottomFraction
+            } else {
+                lastPageBmp = renderer.renderPageForStitching(safeEnd - 1)
+                val endBmp = lastPageBmp
+                if (endBmp == null) {
+                    min(lastPageMaxY, lastFtrTop).coerceIn(0.015f, 1f)
+                } else {
+                val lastBounds = com.example.data.util.ImageProcessingUtils.computeTrimBounds(
+                    source = endBmp,
+                    paddingPx = paddingPx,
+                    minAllowedTopFraction = lastHdrBottom,
+                    maxAllowedBottomFraction = lastPageMaxY,
+                    excludedHeaderBottomFraction = lastHdrBottom,
+                    excludedFooterTopFraction = lastFtrTop,
+                    protectedBands = protectedBandsForPage(
+                        safeEnd,
+                        minY = lastHdrBottom,
+                        maxY = min(lastPageMaxY, lastFtrTop)
+                    ),
+                    enforceSafetyCheck = true
+                )
+                if (lastBounds.isUncertain) {
+                    return SmartStrandTrimResult(
+                        topTrimFraction = 0f,
+                        bottomTrimFraction = 1f,
+                        firstPageStartYFraction = 0f,
+                        lastPageEndYFraction = 1f,
+                        isUncertain = true,
+                        uncertainReason = lastBounds.uncertainReason ?: "Check trim"
+                    )
+                }
+                    lastBounds.bottomFraction
+                }
+            }
+
+            val (strandTop, strandBottom) = computeCombinedStrandTrimFractions(
+                renderer = renderer,
+                startPage = safeStart,
+                endPage = safeEnd,
+                startYFraction = refinedStartY,
+                endYFraction = refinedEndY,
+                gapPx = gapPx,
+                maxWidthPx = maxWidthPx
+            )
+            SmartStrandTrimResult(
+                topTrimFraction = strandTop,
+                bottomTrimFraction = strandBottom,
+                firstPageStartYFraction = refinedStartY,
+                lastPageEndYFraction = refinedEndY,
+                isUncertain = false,
+                uncertainReason = null
+            )
+        } finally {
+            if (!firstPageBmp.isRecycled) firstPageBmp.recycle()
+            if (lastPageBmp != null && !lastPageBmp!!.isRecycled) lastPageBmp!!.recycle()
+        }
+    }
+
     private fun detectPageVisualRegions(pdPage: PDPage): List<VisualRegionY> {
         val box = pdPage.cropBox ?: pdPage.mediaBox ?: return emptyList()
         val pageW = box.width.takeIf { it > 0f } ?: return emptyList()

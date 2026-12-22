@@ -13,6 +13,19 @@ enum class QuestionTimerStatus {
     OVERTIME
 }
 
+enum class DoneMarkerDuration(
+    val label: String,
+    val durationMs: Long?
+) {
+    ONE_WEEK("1 week", 7L * 24L * 60L * 60L * 1000L),
+    ONE_MONTH("1 month", 30L * 24L * 60L * 60L * 1000L),
+    THREE_MONTHS("3 months", 90L * 24L * 60L * 60L * 1000L),
+    FOREVER("Forever", null);
+
+    fun cutoffTimestampMs(nowMs: Long = System.currentTimeMillis()): Long? =
+        durationMs?.let { nowMs - it }
+}
+
 data class TimerPreferences(
     val minutesPerMarkTenths: Int = TimerSettings.DEFAULT_MINUTES_PER_MARK_TENTHS,
     val soundEnabled: Boolean = true,
@@ -20,7 +33,8 @@ data class TimerPreferences(
     val showTimerOnQuestions: Boolean = true,
     val lastSuggestedMarks: Int? = null,
     val pillOnRightEdge: Boolean = true,
-    val pillYFraction: Float = 0.5f
+    val pillYFraction: Float = 0.5f,
+    val doneMarkerDuration: DoneMarkerDuration = DoneMarkerDuration.ONE_MONTH
 ) {
     val minutesPerMark: Float
         get() = minutesPerMarkTenths / 10f
@@ -92,6 +106,7 @@ object TimerSettings {
     private const val KEY_LAST_OPENED_QUESTION_ID = "last_opened_question_id"
     private const val KEY_TIMER_QUESTION_LABEL = "active_timer_question_label"
     private const val KEY_NOTIF_PERMISSION_REQUESTED = "timer_notif_permission_requested"
+    private const val KEY_DONE_MARKER_DURATION = "practice_done_marker_duration"
 
     fun hasRequestedNotificationPermission(context: Context): Boolean {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -124,6 +139,10 @@ object TimerSettings {
             .coerceIn(MIN_MINUTES_PER_MARK_TENTHS, MAX_MINUTES_PER_MARK_TENTHS)
         val suggested = prefs.getInt(KEY_LAST_SUGGESTED_MARKS, -1)
             .takeIf { it in MIN_MARKS..MAX_MARKS }
+        val rawDoneDur = prefs.getString(KEY_DONE_MARKER_DURATION, DoneMarkerDuration.ONE_MONTH.name)
+        val doneDur = runCatching {
+            DoneMarkerDuration.valueOf(rawDoneDur ?: DoneMarkerDuration.ONE_MONTH.name)
+        }.getOrDefault(DoneMarkerDuration.ONE_MONTH)
         return TimerPreferences(
             minutesPerMarkTenths = tenths,
             soundEnabled = prefs.getBoolean(KEY_SOUND_ENABLED, true),
@@ -131,8 +150,25 @@ object TimerSettings {
             showTimerOnQuestions = prefs.getBoolean(KEY_SHOW_ON_QUESTIONS, true),
             lastSuggestedMarks = suggested,
             pillOnRightEdge = prefs.getBoolean(KEY_PILL_RIGHT_EDGE, true),
-            pillYFraction = prefs.getFloat(KEY_PILL_Y_FRACTION, 0.5f).coerceIn(0.06f, 0.88f)
+            pillYFraction = prefs.getFloat(KEY_PILL_Y_FRACTION, 0.5f).coerceIn(0.06f, 0.88f),
+            doneMarkerDuration = doneDur
         )
+    }
+
+    fun getDoneMarkerDuration(context: Context): DoneMarkerDuration {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DONE_MARKER_DURATION, DoneMarkerDuration.ONE_MONTH.name)
+        return runCatching {
+            DoneMarkerDuration.valueOf(raw ?: DoneMarkerDuration.ONE_MONTH.name)
+        }.getOrDefault(DoneMarkerDuration.ONE_MONTH)
+    }
+
+    fun setDoneMarkerDuration(context: Context, duration: DoneMarkerDuration): TimerPreferences {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DONE_MARKER_DURATION, duration.name)
+            .apply()
+        return getPreferences(context)
     }
 
     fun setMinutesPerMarkTenths(context: Context, tenths: Int): TimerPreferences {
@@ -234,6 +270,17 @@ object TimerSettings {
             days <= 0 -> "Last practised: Today"
             days == 1 -> "Last practised: 1 day ago"
             else -> "Last practised: $days days ago"
+        }
+    }
+
+    fun formatDoneAgo(completedAt: Long?, nowMs: Long = System.currentTimeMillis()): String {
+        if (completedAt == null || completedAt <= 0L) return "Today"
+        val diffMs = (nowMs - completedAt).coerceAtLeast(0L)
+        val days = (diffMs / (24L * 60L * 60L * 1000L)).toInt()
+        return when {
+            days <= 0 -> "Today"
+            days == 1 -> "1 day ago"
+            else -> "$days days ago"
         }
     }
 

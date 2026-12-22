@@ -76,6 +76,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.ai.AiImportNotificationManager
@@ -89,6 +90,7 @@ import com.example.data.util.CrashRecoveryManager
 import com.example.data.util.DbSafetyManager
 import com.example.timer.ExamTimerNotificationManager
 import com.example.ui.components.LowStorageWarningDialog
+import com.example.ui.components.StartupLoadingScreen
 import com.example.ui.navigation.StudyVaultScreen
 import com.example.ui.screens.AddPaperScreen
 import com.example.ui.screens.AiImportFlowScreen
@@ -100,6 +102,7 @@ import com.example.ui.screens.DocumentViewerScreen
 import com.example.ui.screens.ExportPdfScreen
 import com.example.ui.screens.FavouritesScreen
 import com.example.ui.screens.MainHomeScreen
+import com.example.ui.screens.NoteEditorScreen
 import com.example.ui.screens.NotesScreen
 import com.example.ui.screens.PaperViewerScreen
 import com.example.ui.screens.PapersScreen
@@ -107,6 +110,7 @@ import com.example.ui.screens.PdfNoteViewerScreen
 import com.example.ui.screens.PracticeProblemsScreen
 import com.example.ui.screens.QuestionListScreen
 import com.example.ui.screens.QuestionViewerScreen
+import com.example.ui.screens.ReferenceSheetsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StorageSettingsScreen
 import com.example.ui.screens.SubjectHomeScreen
@@ -128,21 +132,39 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        internal const val STARTUP_TIMEOUT_MS = 6_000L
+
+        @Volatile
+        var hasCompletedColdStart: Boolean = false
+    }
+
     private val sharedUrisState = mutableStateOf<List<Uri>?>(null)
     private val pendingNotificationQuestionIdState = mutableStateOf<Long?>(null)
     private val pendingAiNotificationTargetState = mutableStateOf<Pair<Long, Long>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        val isFreshStart = savedInstanceState == null && !hasCompletedColdStart
+        var keepNativeSplash = isFreshStart
+        splashScreen.setKeepOnScreenCondition { keepNativeSplash }
+
+        val initialThemeMode = AppearanceSettings.getAppThemeMode(this)
+        val initialPaperDisplayMode = AppearanceSettings.getPaperDisplayMode(this)
+        keepNativeSplash = false
+
         handleSendIntent(intent)
         enableEdgeToEdge()
         setContent {
             StudyVaultTheme(
-                themeMode = AppearanceSettings.getAppThemeMode(this),
-                paperDisplayMode = AppearanceSettings.getPaperDisplayMode(this)
+                themeMode = initialThemeMode,
+                paperDisplayMode = initialPaperDisplayMode
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     StudyVaultApp(
+                        isFreshStart = isFreshStart,
+                        onStartupFinished = { hasCompletedColdStart = true },
                         sharedUris = sharedUrisState.value,
                         onSharedUrisHandled = { sharedUrisState.value = null },
                         pendingNotificationQuestionId = pendingNotificationQuestionIdState.value,
@@ -204,8 +226,19 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+internal fun canExitStartupLoading(
+    migrationCheckDone: Boolean,
+    firstScreenReady: Boolean,
+    startupTimedOut: Boolean,
+    isDatabaseUpdating: Boolean
+): Boolean {
+    return (migrationCheckDone && firstScreenReady) || (startupTimedOut && !isDatabaseUpdating)
+}
+
 @Composable
 fun StudyVaultApp(
+    isFreshStart: Boolean = true,
+    onStartupFinished: () -> Unit = {},
     sharedUris: List<Uri>? = null,
     onSharedUrisHandled: () -> Unit = {},
     pendingNotificationQuestionId: Long? = null,
@@ -218,15 +251,35 @@ fun StudyVaultApp(
     val scope = rememberCoroutineScope()
 
     var retryMigrationTrigger by remember { mutableIntStateOf(0) }
-    var migrationCheckDone by remember { mutableStateOf(false) }
+    var migrationCheckDone by remember { mutableStateOf(!isFreshStart) }
+    var startupTimedOut by remember { mutableStateOf(false) }
+    var firstScreenReady by remember { mutableStateOf(!isFreshStart) }
     val migrationError by DbSafetyManager.migrationError.collectAsStateWithLifecycle()
+    val isDatabaseUpdating by DbSafetyManager.isDatabaseUpdating.collectAsStateWithLifecycle()
 
     LaunchedEffect(retryMigrationTrigger) {
+        if (!isFreshStart && retryMigrationTrigger == 0) {
+            migrationCheckDone = true
+            return@LaunchedEffect
+        }
+        val pendingUpdate = withContext(Dispatchers.IO) {
+            DbSafetyManager.isDatabaseUpdatePending(app, AppDatabase.DATABASE_VERSION)
+        }
+        if (pendingUpdate) {
+            DbSafetyManager.setDatabaseUpdating(true)
+        }
         migrationCheckDone = false
         withContext(Dispatchers.IO) {
             AppDatabase.verifyMigrationSafe(app)
         }
         migrationCheckDone = true
+    }
+
+    LaunchedEffect(isFreshStart, retryMigrationTrigger) {
+        if (!isFreshStart) return@LaunchedEffect
+        startupTimedOut = false
+        delay(MainActivity.STARTUP_TIMEOUT_MS)
+        startupTimedOut = true
     }
 
     val restoreFromErrorLauncher = rememberLauncherForActivityResult(
@@ -252,15 +305,20 @@ fun StudyVaultApp(
         }
     }
 
-    when {
-        !migrationCheckDone -> {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(color = DeepTeal)
-            }
+    val allowShowContent = canExitStartupLoading(
+        migrationCheckDone = migrationCheckDone,
+        firstScreenReady = firstScreenReady,
+        startupTimedOut = startupTimedOut,
+        isDatabaseUpdating = isDatabaseUpdating
+    )
+
+    LaunchedEffect(allowShowContent) {
+        if (allowShowContent && migrationError == null) {
+            onStartupFinished()
         }
+    }
+
+    when {
         migrationError != null -> {
             Box(
                 modifier = Modifier
@@ -336,16 +394,26 @@ fun StudyVaultApp(
                 }
             }
         }
+        !migrationCheckDone && !allowShowContent -> {
+            StartupLoadingScreen(isUpdatingDatabase = isDatabaseUpdating)
+        }
         else -> {
-            StudyVaultAppContent(
-                app = app,
-                sharedUris = sharedUris,
-                onSharedUrisHandled = onSharedUrisHandled,
-                pendingNotificationQuestionId = pendingNotificationQuestionId,
-                onNotificationQuestionHandled = onNotificationQuestionHandled,
-                pendingAiNotificationTarget = pendingAiNotificationTarget,
-                onAiNotificationHandled = onAiNotificationHandled
-            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                StudyVaultAppContent(
+                    app = app,
+                    isStartupVisible = !allowShowContent,
+                    onInitialDataReady = { firstScreenReady = true },
+                    sharedUris = sharedUris,
+                    onSharedUrisHandled = onSharedUrisHandled,
+                    pendingNotificationQuestionId = pendingNotificationQuestionId,
+                    onNotificationQuestionHandled = onNotificationQuestionHandled,
+                    pendingAiNotificationTarget = pendingAiNotificationTarget,
+                    onAiNotificationHandled = onAiNotificationHandled
+                )
+                if (!allowShowContent) {
+                    StartupLoadingScreen(isUpdatingDatabase = isDatabaseUpdating)
+                }
+            }
         }
     }
 }
@@ -353,6 +421,8 @@ fun StudyVaultApp(
 @Composable
 private fun StudyVaultAppContent(
     app: Application,
+    isStartupVisible: Boolean = false,
+    onInitialDataReady: () -> Unit = {},
     sharedUris: List<Uri>?,
     onSharedUrisHandled: () -> Unit,
     pendingNotificationQuestionId: Long?,
@@ -364,6 +434,19 @@ private fun StudyVaultAppContent(
     val viewModel: StudyVaultViewModel = viewModel(
         factory = StudyVaultViewModel.provideFactory(app)
     )
+
+    val isInitialDataLoaded by viewModel.isInitialDataLoaded.collectAsStateWithLifecycle()
+    LaunchedEffect(isInitialDataLoaded) {
+        if (isInitialDataLoaded) {
+            onInitialDataReady()
+        }
+    }
+
+    if (isStartupVisible) {
+        // Hold off composing the first screen until DB data + settings are ready
+        // so it renders completely on its very first frame with no layout jump.
+        return
+    }
 
     val backstack by viewModel.backstack.collectAsStateWithLifecycle()
     val currentScreen = backstack.lastOrNull() ?: StudyVaultScreen.Home
@@ -377,6 +460,7 @@ private fun StudyVaultAppContent(
     val welcomeCompleted by viewModel.welcomeCompleted.collectAsStateWithLifecycle()
     val activeImportSession by viewModel.activeImportSession.collectAsStateWithLifecycle()
     val continueStudyItem by viewModel.continueStudyItem.collectAsStateWithLifecycle()
+    val continueStudyItems by viewModel.continueStudyItems.collectAsStateWithLifecycle()
     val lowStorageWarning by viewModel.lowStorageWarning.collectAsStateWithLifecycle()
     val appThemeMode by viewModel.appThemeMode.collectAsStateWithLifecycle()
     val paperDisplayMode by viewModel.paperDisplayMode.collectAsStateWithLifecycle()
@@ -386,6 +470,7 @@ private fun StudyVaultAppContent(
     val selectedPaperFolders by viewModel.selectedPaperFolderBySubject.collectAsStateWithLifecycle()
     val aiSettings by viewModel.aiSettingsState.collectAsStateWithLifecycle()
     val tesseractState by viewModel.tesseractUiState.collectAsStateWithLifecycle()
+    val completionSummaries by viewModel.questionCompletionSummaries.collectAsStateWithLifecycle()
 
     var pendingCrashReport by remember {
         mutableStateOf(CrashRecoveryManager.getPendingCrashReport(app))
@@ -473,6 +558,7 @@ private fun StudyVaultAppContent(
             is StudyVaultScreen.PaperViewer -> currentScreen.subjectId
             is StudyVaultScreen.ExportPdf -> currentScreen.subjectId
             is StudyVaultScreen.Notes -> currentScreen.subjectId
+            is StudyVaultScreen.NoteEditor -> currentScreen.subjectId
             is StudyVaultScreen.PdfNoteViewer -> currentScreen.subjectId
             is StudyVaultScreen.TopicQuestions -> currentScreen.subjectId
             is StudyVaultScreen.SubjectSearch -> currentScreen.subjectId
@@ -483,6 +569,7 @@ private fun StudyVaultAppContent(
             is StudyVaultScreen.AiImportSetup -> currentScreen.subjectId
             is StudyVaultScreen.AiJobs -> currentScreen.subjectId
             is StudyVaultScreen.AiImportInbox -> currentScreen.subjectId
+            is StudyVaultScreen.ReferenceSheets -> currentScreen.subjectId
             else -> null
         }
         viewModel.setSelectedSubjectId(subjectId)
@@ -504,12 +591,14 @@ private fun StudyVaultAppContent(
             is StudyVaultScreen.QuestionViewer -> "Viewer: ${currentScreen.title}"
             is StudyVaultScreen.Favourites -> "Favourites (#${currentScreen.subjectId})"
             is StudyVaultScreen.Notes -> "Notes (#${currentScreen.subjectId})"
+            is StudyVaultScreen.NoteEditor -> "Note Editor (#${currentScreen.subjectId})"
             is StudyVaultScreen.PdfNoteViewer -> "PDF Viewer: ${currentScreen.displayName}"
             is StudyVaultScreen.ImportEngine -> "Import Paper (#${currentScreen.subjectId})"
             is StudyVaultScreen.TextQuestionEditor -> "Type or Paste (#${currentScreen.subjectId})"
             is StudyVaultScreen.AiImportSetup -> "Import with AI (#${currentScreen.subjectId})"
             is StudyVaultScreen.AiJobs -> "AI jobs (#${currentScreen.subjectId})"
             is StudyVaultScreen.AiImportInbox -> "AI Review Inbox (#${currentScreen.subjectId})"
+            is StudyVaultScreen.ReferenceSheets -> "Reference Sheets (#${currentScreen.subjectId})"
         }
         CrashRecoveryManager.setCurrentScreenSummary(app, summary)
     }
@@ -635,6 +724,7 @@ private fun StudyVaultAppContent(
                     hasAnyData = hasAnyData,
                     activeImportSession = activeImportSession,
                     continueStudyItem = continueStudyItem,
+                    continueStudyItems = continueStudyItems,
                     onResumeImportSession = { session ->
                         viewModel.navigateTo(
                             StudyVaultScreen.ImportEngine(
@@ -654,12 +744,27 @@ private fun StudyVaultAppContent(
                             StudyVaultScreen.QuestionViewer(
                                 title = info.topicName,
                                 subjectId = info.subjectId,
-                                topicId = info.question.topicId,
+                                topicId = info.topicId,
                                 tappedQuestionId = info.question.id,
                                 questionIds = emptyList(),
                                 initialIndex = 0
                             )
                         )
+                    },
+                    onContinueStudyStartAgain = { info ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.QuestionViewer(
+                                title = info.topicName,
+                                subjectId = info.subjectId,
+                                topicId = info.topicId,
+                                tappedQuestionId = info.firstQuestionId,
+                                questionIds = emptyList(),
+                                initialIndex = 0
+                            )
+                        )
+                    },
+                    onDismissContinueStudyItem = { topicId ->
+                        viewModel.dismissContinueStudyItem(topicId)
                     },
                     onGetSubjectDeleteImpact = { subjectId ->
                         viewModel.getSubjectDeleteImpact(subjectId)
@@ -742,6 +847,7 @@ private fun StudyVaultAppContent(
                     onSetTimerSound = { enabled -> viewModel.setTimerSoundEnabled(enabled) },
                     onSetTimerVibration = { enabled -> viewModel.setTimerVibrationEnabled(enabled) },
                     onSetShowTimerOnQuestions = { show -> viewModel.setShowTimerOnQuestions(show) },
+                    onSelectDoneMarkerDuration = { duration -> viewModel.setDoneMarkerDuration(duration) },
                     onRefreshStorage = { viewModel.refreshStorageStats() },
                     onBack = { viewModel.navigateBack() },
                     onOpenStorageSettings = {
@@ -784,6 +890,7 @@ private fun StudyVaultAppContent(
                     onSelectAiModel = { viewModel.selectAiModel(it) },
                     onToggleAiWifiOnly = { viewModel.setAiWifiOnly(it) },
                     onToggleAiCutAutomatically = { viewModel.setAiCutQuestionsAutomatically(it) },
+                    onToggleAiTrimEmptySpaceAutomatically = { viewModel.setAiTrimEmptySpaceAutomatically(it) },
                     tesseractState = tesseractState,
                     onSelectAiReaderMode = { viewModel.setScannedPageReaderMode(it) },
                     onDownloadTesseractLang = { viewModel.downloadTesseractLanguage(it) },
@@ -840,6 +947,7 @@ private fun StudyVaultAppContent(
                     onRestoreDocument = { viewModel.restoreNoteDocument(it) },
                     onRestoreFolder = { viewModel.restoreNoteFolder(it) },
                     onRestoreAiJob = { viewModel.restoreAiJob(it) },
+                    onRestoreReferenceSheet = { viewModel.restoreReferenceSheet(it) },
                     onDeleteSubjectForever = { viewModel.deleteSubjectForever(it) },
                     onDeleteTopicForever = { viewModel.deleteTopicForever(it) },
                     onDeleteQuestionForever = { viewModel.deleteQuestionForever(it) },
@@ -849,6 +957,7 @@ private fun StudyVaultAppContent(
                     onDeleteDocumentForever = { viewModel.deleteNoteDocumentForever(it) },
                     onDeleteFolderForever = { viewModel.deleteNoteFolderForever(it) },
                     onDeleteAiJobForever = { viewModel.deleteAiJobForever(it) },
+                    onDeleteReferenceSheetForever = { viewModel.deleteReferenceSheetForever(it) },
                     onEmptyTrash = { viewModel.emptyTrash() }
                 )
             }
@@ -974,6 +1083,55 @@ private fun StudyVaultAppContent(
                     },
                     onNavigateToExportPdf = {
                         viewModel.navigateTo(StudyVaultScreen.ExportPdf(screen.subjectId))
+                    },
+                    onNavigateToReferenceSheets = {
+                        viewModel.navigateTo(StudyVaultScreen.ReferenceSheets(screen.subjectId))
+                    }
+                )
+            }
+
+            is StudyVaultScreen.ReferenceSheets -> {
+                val sheets by viewModel.getReferenceSheetsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val topics by viewModel.getTopicsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val refSubject = activeSubject?.takeIf { it.id == screen.subjectId }
+                    ?: subjects.firstOrNull { it.id == screen.subjectId }
+
+                ReferenceSheetsScreen(
+                    subject = refSubject,
+                    sheets = sheets,
+                    topics = topics,
+                    onBack = { viewModel.navigateBack() },
+                    onImportImages = { uris ->
+                        viewModel.importReferenceSheetImages(uris)
+                    },
+                    onCreateSheet = { name, allTopics, topicIds, imagePaths ->
+                        viewModel.createReferenceSheet(
+                            subjectId = screen.subjectId,
+                            name = name,
+                            allTopics = allTopics,
+                            topicIds = topicIds,
+                            imageRelativePaths = imagePaths
+                        )
+                    },
+                    onUpdateSheet = { sheetId, name, allTopics, topicIds, imagePaths ->
+                        viewModel.updateReferenceSheet(
+                            sheetId = sheetId,
+                            name = name,
+                            allTopics = allTopics,
+                            topicIds = topicIds,
+                            imageRelativePaths = imagePaths
+                        )
+                    },
+                    onRenameSheet = { sheetId, newName ->
+                        viewModel.renameReferenceSheet(sheetId, newName)
+                    },
+                    onDeleteSheet = { sheetId ->
+                        viewModel.deleteReferenceSheet(sheetId)
+                    },
+                    onLowStorage = { checkResult ->
+                        viewModel.reportLowStorageWarning(checkResult)
                     }
                 )
             }
@@ -1193,6 +1351,8 @@ private fun StudyVaultAppContent(
                     .collectAsStateWithLifecycle(initialValue = emptyList())
                 val topics by viewModel.getTopicsForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
+                val referenceSheets by viewModel.getReferenceSheetsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
                 val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
 
                 QuestionListScreen(
@@ -1267,6 +1427,17 @@ private fun StudyVaultAppContent(
                     onToggleDone = { question ->
                         viewModel.toggleQuestionDone(question)
                     },
+                    completionSummaries = completionSummaries,
+                    onMarkQuestionDone = { qId ->
+                        viewModel.markQuestionDoneManually(qId)
+                    },
+                    onUndoMarkQuestionDone = { qId, compId ->
+                        viewModel.undoManualDoneCompletion(qId, compId)
+                    },
+                    referenceSheets = referenceSheets,
+                    onUpdateReferenceSheetIndex = { sheetId, newIdx ->
+                        viewModel.updateReferenceSheetLastViewedIndex(sheetId, newIdx)
+                    },
                     onUpdateLabel = { id, label ->
                         viewModel.updateQuestionLabel(id, label)
                     },
@@ -1335,6 +1506,8 @@ private fun StudyVaultAppContent(
                 }.collectAsStateWithLifecycle(initialValue = null)
 
                 val topics by viewModel.getTopicsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val referenceSheets by viewModel.getReferenceSheetsForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
                 val timerPrefs by viewModel.timerPreferences.collectAsStateWithLifecycle()
 
@@ -1407,6 +1580,17 @@ private fun StudyVaultAppContent(
                     },
                     onToggleRevisit = { question ->
                         viewModel.toggleQuestionRevisit(question.id, question.isRevisit)
+                    },
+                    completionSummaries = completionSummaries,
+                    onMarkQuestionDone = { qId ->
+                        viewModel.markQuestionDoneManually(qId)
+                    },
+                    onUndoMarkQuestionDone = { qId, compId ->
+                        viewModel.undoManualDoneCompletion(qId, compId)
+                    },
+                    referenceSheets = referenceSheets,
+                    onUpdateReferenceSheetIndex = { sheetId, newIdx ->
+                        viewModel.updateReferenceSheetLastViewedIndex(sheetId, newIdx)
                     },
                     onAttachAnswer = { questionId ->
                         viewModel.navigateTo(
@@ -1526,11 +1710,32 @@ private fun StudyVaultAppContent(
                     onDeleteFolder = { folderId ->
                         viewModel.deleteNoteFolder(folderId)
                     },
-                    onAddNote = { title, body, attachments ->
-                        viewModel.addNote(screen.subjectId, title, body, attachments)
+                    onCreateNote = {
+                        viewModel.navigateTo(
+                            StudyVaultScreen.NoteEditor(
+                                subjectId = screen.subjectId,
+                                noteId = null,
+                                startInEditMode = true
+                            )
+                        )
                     },
-                    onUpdateNote = { id, title, body, attachments ->
-                        viewModel.updateNote(id, screen.subjectId, title, body, attachments)
+                    onOpenNote = { note ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.NoteEditor(
+                                subjectId = screen.subjectId,
+                                noteId = note.id,
+                                startInEditMode = false
+                            )
+                        )
+                    },
+                    onEditNote = { note ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.NoteEditor(
+                                subjectId = screen.subjectId,
+                                noteId = note.id,
+                                startInEditMode = true
+                            )
+                        )
                     },
                     onDeleteNote = { note ->
                         viewModel.deleteNote(note.id)
@@ -1548,6 +1753,52 @@ private fun StudyVaultAppContent(
                     },
                     onLowStorage = { checkResult ->
                         viewModel.reportLowStorageWarning(checkResult)
+                    }
+                )
+            }
+
+            is StudyVaultScreen.NoteEditor -> {
+                val existingNoteState = screen.noteId?.let { id ->
+                    viewModel.getNoteById(id).collectAsStateWithLifecycle(initialValue = null).value
+                }
+                val editorSubject = activeSubject?.takeIf { it.id == screen.subjectId }
+                    ?: subjects.firstOrNull { it.id == screen.subjectId }
+
+                NoteEditorScreen(
+                    subjectId = screen.subjectId,
+                    subjectName = editorSubject?.name ?: "Notes",
+                    initialNoteId = screen.noteId,
+                    existingNote = existingNoteState,
+                    initialStartInEditMode = screen.startInEditMode,
+                    onSaveNote = { noteId, title, blocks, attachments ->
+                        viewModel.saveNoteWithBlocks(
+                            subjectId = screen.subjectId,
+                            noteId = noteId,
+                            title = title,
+                            blocks = blocks,
+                            attachments = attachments
+                        )
+                    },
+                    onDeleteNote = { noteId ->
+                        viewModel.deleteNote(noteId)
+                    },
+                    onOpenPdfAttachment = { noteId, attachment ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.PdfNoteViewer(
+                                subjectId = screen.subjectId,
+                                noteId = noteId,
+                                attachmentId = attachment.id,
+                                filePath = attachment.filePath,
+                                displayName = attachment.displayName
+                            )
+                        )
+                    },
+                    onBack = { viewModel.navigateBack() },
+                    onMovePictureToTrash = { pictureBlock ->
+                        viewModel.movePictureBlockToTrash(screen.subjectId, pictureBlock)
+                    },
+                    onUndoTrashedPicture = { trashedNoteId ->
+                        viewModel.undoTrashedPicture(trashedNoteId)
                     }
                 )
             }
@@ -2043,10 +2294,12 @@ private fun StudyVaultAppContent(
                     is StudyVaultScreen.Papers,
                     is StudyVaultScreen.AddPaper,
                     is StudyVaultScreen.Notes,
+                    is StudyVaultScreen.NoteEditor,
                     is StudyVaultScreen.PaperViewer,
                     is StudyVaultScreen.PdfNoteViewer,
                     is StudyVaultScreen.QuestionViewer,
                     is StudyVaultScreen.ExportPdf,
+                    is StudyVaultScreen.ReferenceSheets,
                     is StudyVaultScreen.ImportEngine -> 84.dp
                     else -> 16.dp
                 }

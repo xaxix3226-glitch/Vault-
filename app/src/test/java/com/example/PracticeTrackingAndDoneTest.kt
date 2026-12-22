@@ -114,7 +114,7 @@ class PracticeTrackingAndDoneTest {
     }
 
     @Test
-    fun `1b expanding answer in QuestionListScreen changes nothing and ticking Done sets practisedAt`() {
+    fun `1b expanding answer in QuestionListScreen changes nothing and marking Done sets completion and practisedAt`() {
         val repo = StudyVaultRepository(database)
         val (sId, tId, qId) = runBlocking(Dispatchers.IO) {
             val s = repo.insertSubject("Physics", 0xFF2563EB)
@@ -123,6 +123,7 @@ class PracticeTrackingAndDoneTest {
             Triple(s, t, q)
         }
         val initialQ = runBlocking(Dispatchers.IO) { database.questionDao().getQuestionByIdSync(qId)!! }
+        val summariesState = androidx.compose.runtime.mutableStateOf<Map<Long, com.example.data.repository.QuestionCompletionSummary>>(emptyMap())
 
         composeRule.setContent {
             StudyVaultTheme {
@@ -131,15 +132,30 @@ class PracticeTrackingAndDoneTest {
                     currentTopicId = tId,
                     allTopics = emptyList(),
                     questions = listOf(initialQ),
+                    completionSummaries = summariesState.value,
+                    onMarkQuestionDone = { id ->
+                        val insertedId = runBlocking(Dispatchers.IO) { repo.markQuestionDoneManually(id) }
+                        val all = runBlocking(Dispatchers.IO) { database.questionCompletionDao().getAllCompletionsSync() }
+                        summariesState.value = com.example.data.repository.computeQuestionCompletionSummaries(
+                            all,
+                            com.example.data.util.DoneMarkerDuration.ONE_MONTH
+                        )
+                        insertedId
+                    },
+                    onUndoMarkQuestionDone = { id, compId ->
+                        runBlocking(Dispatchers.IO) { repo.undoManualDoneCompletion(id, compId) }
+                        val all = runBlocking(Dispatchers.IO) { database.questionCompletionDao().getAllCompletionsSync() }
+                        summariesState.value = com.example.data.repository.computeQuestionCompletionSummaries(
+                            all,
+                            com.example.data.util.DoneMarkerDuration.ONE_MONTH
+                        )
+                    },
                     onBack = {},
                     onQuestionClick = { _, _ -> },
                     onOpenImportEngine = {},
                     onReplaceQuestionCrop = {},
                     onReplaceAnswerCrop = {},
                     onToggleFavourite = {},
-                    onToggleDone = { q ->
-                        runBlocking(Dispatchers.IO) { repo.setQuestionDone(q.id, !q.isDone) }
-                    },
                     onUpdateLabel = { _, _ -> },
                     onMoveTopic = { _, _ -> },
                     onDeleteQuestion = {}
@@ -158,14 +174,14 @@ class PracticeTrackingAndDoneTest {
             val sMid = database.subjectDao().getSubjectByIdSync(sId)!!
             assertNull(qMid.practisedAt)
             assertFalse(qMid.isDone)
+            assertEquals(0, database.questionCompletionDao().countCompletionsForQuestionSync(qId))
             assertNull(sMid.lastPractisedAt)
         }
 
-        // Ticking Done via 3-dot menu sets isDone, practisedAt, and subject.lastPractisedAt
-        composeRule.onNodeWithTag("question_more_options_$qId").performClick()
+        // Tapping "Mark as done" below the memo sets completion, isDone, practisedAt, and subject.lastPractisedAt
+        composeRule.onNodeWithTag("mark_done_button_$qId").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("menu_toggle_done_$qId").performClick()
-        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("question_done_badge_$qId").assertExists()
 
         runBlocking(Dispatchers.IO) {
             val qAfter = database.questionDao().getQuestionByIdSync(qId)!!
@@ -173,12 +189,15 @@ class PracticeTrackingAndDoneTest {
             assertTrue(qAfter.isDone)
             assertNotNull(qAfter.practisedAt)
             assertNotNull(sAfter.lastPractisedAt)
+            val completions = database.questionCompletionDao().getCompletionsForQuestionSync(qId)
+            assertEquals(1, completions.size)
 
-            // Unticking Done clears isDone but preserves existing practisedAt
+            // Undoing removes that completion and clears isDone while preserving existing practisedAt
             val savedPractisedAt = qAfter.practisedAt
-            repo.setQuestionDone(qId, false)
+            repo.undoManualDoneCompletion(qId, completions.single().id)
             val qUnmarked = database.questionDao().getQuestionByIdSync(qId)!!
             assertFalse(qUnmarked.isDone)
+            assertEquals(0, database.questionCompletionDao().countCompletionsForQuestionSync(qId))
             assertEquals(savedPractisedAt, qUnmarked.practisedAt)
         }
     }

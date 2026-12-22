@@ -194,6 +194,12 @@ class StudyVaultUpdateFeaturesTest {
         assertNotNull(q2AfterAttempt.practisedAt)
         assertTrue(database.subjectDao().getSubjectByIdSync(sId)!!.lastPractisedAt!! >= firstPractisedAt)
 
+        val statsAfterAttemptOnly = repo.getTopicPracticeStatsForSubject(sId).first()[tId]!!
+        assertEquals(2, statsAfterAttemptOnly.totalCount)
+        assertEquals(1, statsAfterAttemptOnly.practisedCount)
+
+        // Marking q2 Done counts toward topic "x of N practised"
+        repo.markQuestionDoneManually(q2)
         val statsAfter = repo.getTopicPracticeStatsForSubject(sId).first()[tId]!!
         assertEquals(2, statsAfter.totalCount)
         assertEquals(2, statsAfter.practisedCount)

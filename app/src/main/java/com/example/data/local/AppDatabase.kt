@@ -13,8 +13,10 @@ import com.example.data.local.dao.NoteFolderDao
 import com.example.data.local.dao.PaperDao
 import com.example.data.local.dao.PaperFolderDao
 import com.example.data.local.dao.QuestionAttemptDao
+import com.example.data.local.dao.QuestionCompletionDao
 import com.example.data.local.dao.QuestionDao
 import com.example.data.local.dao.QuizResultDao
+import com.example.data.local.dao.ReferenceSheetDao
 import com.example.data.local.dao.StatsDao
 import com.example.data.local.dao.SubjectDao
 import com.example.data.local.dao.TopicDao
@@ -30,8 +32,10 @@ import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.PaperEntity
 import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.QuestionAttemptEntity
+import com.example.data.local.entity.QuestionCompletionEntity
 import com.example.data.local.entity.QuestionEntity
 import com.example.data.local.entity.QuizResultEntity
+import com.example.data.local.entity.ReferenceSheetEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
 import com.example.data.util.DbSafetyManager
@@ -46,16 +50,18 @@ import com.example.ui.theme.SubjectColorPalette
         NoteDocumentEntity::class,
         QuestionEntity::class,
         QuestionAttemptEntity::class,
+        QuestionCompletionEntity::class,
         QuizResultEntity::class,
         PaperEntity::class,
         PaperFolderEntity::class,
+        ReferenceSheetEntity::class,
         AiImportJobEntity::class,
         AiImportPaperEntity::class,
         AiImportResultEntity::class,
         AiCachedDocumentEntity::class,
         AiCachedGeminiRequestEntity::class
     ],
-    version = 26,
+    version = 29,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -66,10 +72,12 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDocumentDao(): NoteDocumentDao
     abstract fun questionDao(): QuestionDao
     abstract fun questionAttemptDao(): QuestionAttemptDao
+    abstract fun questionCompletionDao(): QuestionCompletionDao
     abstract fun quizResultDao(): QuizResultDao
     abstract fun statsDao(): StatsDao
     abstract fun paperDao(): PaperDao
     abstract fun paperFolderDao(): PaperFolderDao
+    abstract fun referenceSheetDao(): ReferenceSheetDao
     abstract fun aiImportDao(): AiImportDao
 
     companion object {
@@ -621,6 +629,62 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_26_27 = object : Migration(26, 27) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `topics` ADD COLUMN `lastQuestionId` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `topics` ADD COLUMN `lastOpenedAt` INTEGER DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_27_28 = object : Migration(27, 28) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `blocksJson` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        val MIGRATION_28_29 = object : Migration(28, 29) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `question_completions` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `questionId` INTEGER NOT NULL,
+                        `completedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`questionId`) REFERENCES `questions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_question_completions_questionId` ON `question_completions` (`questionId`)")
+                db.execSQL(
+                    """
+                    INSERT INTO `question_completions` (`questionId`, `completedAt`)
+                    SELECT `id`, (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+                    FROM `questions`
+                    WHERE `isDone` = 1
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `reference_sheets` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `subjectId` INTEGER NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `allTopics` INTEGER NOT NULL,
+                        `topicIdsJson` TEXT NOT NULL,
+                        `imagePathsJson` TEXT NOT NULL,
+                        `lastViewedIndex` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `deletedAt` INTEGER,
+                        FOREIGN KEY(`subjectId`) REFERENCES `subjects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_reference_sheets_subjectId` ON `reference_sheets` (`subjectId`)")
+            }
+        }
+
         val ALL_MIGRATIONS = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
@@ -646,10 +710,13 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_22_23,
             MIGRATION_23_24,
             MIGRATION_24_25,
-            MIGRATION_25_26
+            MIGRATION_25_26,
+            MIGRATION_26_27,
+            MIGRATION_27_28,
+            MIGRATION_28_29
         )
 
-        const val DATABASE_VERSION = 26
+        const val DATABASE_VERSION = 29
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -676,8 +743,13 @@ abstract class AppDatabase : RoomDatabase() {
          * and records the error instead of wiping user data.
          */
         fun verifyMigrationSafe(context: Context): Result<Unit> {
+            val appContext = context.applicationContext
+            val updatePending = DbSafetyManager.isDatabaseUpdatePending(appContext, DATABASE_VERSION)
+            if (updatePending) {
+                DbSafetyManager.setDatabaseUpdating(true)
+            }
             return try {
-                val db = getInstance(context)
+                val db = getInstance(appContext)
                 db.openHelper.writableDatabase
                 DbSafetyManager.clearMigrationError()
                 Result.success(Unit)
@@ -688,6 +760,10 @@ abstract class AppDatabase : RoomDatabase() {
                     "Database update failed ($detail). Your existing data file was kept untouched."
                 )
                 Result.failure(t)
+            } finally {
+                if (updatePending) {
+                    DbSafetyManager.setDatabaseUpdating(false)
+                }
             }
         }
 

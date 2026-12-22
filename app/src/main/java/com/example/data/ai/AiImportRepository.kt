@@ -210,6 +210,11 @@ class AiImportRepository(
     suspend fun hasRunnableJobsSync(): Boolean =
         aiImportDao.getRunnableJobsSync().isNotEmpty()
 
+    suspend fun hasRunnableNumberOnlyJobsSync(): Boolean =
+        aiImportDao.getRunnableJobsSync().any {
+            AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson)
+        }
+
     fun getJobById(jobId: Long): Flow<AiImportJobEntity?> =
         aiImportDao.getJobById(jobId)
 
@@ -407,7 +412,10 @@ class AiImportRepository(
                 if (hasFullPaperSaves) {
                     AiImportQueueManager.enqueueSaveFullPapersOnly(context)
                 }
-                AiImportQueueManager.enqueueProcessing(context)
+                AiImportQueueManager.enqueueProcessing(
+                    context,
+                    isNumberOnlyHint = AiQuestionFinder.isNumberOnlyJob(effectivePrompt, encodedRequestsJson)
+                )
             }
             createdJobId
         }
@@ -808,16 +816,30 @@ class AiImportRepository(
         sleepFn: suspend (Long) -> Unit = { ms -> delay(ms) },
         nowProvider: () -> Long = { System.currentTimeMillis() },
         localTimeZone: TimeZone = TimeZone.getDefault(),
+        offlineNumberJobsOnly: Boolean = false,
         onReadProgress: suspend (currentPaperIndex: Int, totalPapers: Int, statusText: String) -> Unit = { _, _, _ -> },
         onProgress: suspend (currentPaperIndex: Int, totalPapers: Int, paperName: String) -> Unit = { _, _, _ -> }
     ): JobQueueExecutionOutcome = withContext(Dispatchers.IO) {
         queueMutex.withLock {
             val client = getGeminiClient()
             val apiKey = AiKeyStoreManager.getApiKey(context)
-            resumeExpiredDailyLimitJobs(nowProvider())
+            if (!offlineNumberJobsOnly) {
+                resumeExpiredDailyLimitJobs(nowProvider())
+            }
 
         while (true) {
-            val nextJob = aiImportDao.getRunnableJobsSync().firstOrNull() ?: break
+            val runnableJobs = aiImportDao.getRunnableJobsSync()
+            val numberOnlyJobs = runnableJobs.filter {
+                AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson)
+            }
+            val networkJobs = runnableJobs.filterNot {
+                AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson)
+            }
+            val nextJob = if (offlineNumberJobsOnly) {
+                numberOnlyJobs.firstOrNull() ?: break
+            } else {
+                numberOnlyJobs.firstOrNull() ?: networkJobs.firstOrNull() ?: break
+            }
             var job = aiImportDao.getJobByIdSync(nextJob.id) ?: continue
             if (job.isCancelled || job.deletedAt != null) continue
             if (job.pauseRequested) {
@@ -1009,14 +1031,16 @@ class AiImportRepository(
                             }
 
                             if (apiKey.isEmpty()) {
-                                aiImportDao.getRunnableJobsSync().forEach { activeJob ->
-                                    aiImportDao.updateJobStatusFull(
-                                        jobId = activeJob.id,
-                                        status = AiImportJobEntity.STATUS_PAUSED_KEY,
-                                        statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
-                                        pausedUntilEpochMs = null
-                                    )
-                                }
+                                aiImportDao.getRunnableJobsSync()
+                                    .filterNot { AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson) }
+                                    .forEach { activeJob ->
+                                        aiImportDao.updateJobStatusFull(
+                                            jobId = activeJob.id,
+                                            status = AiImportJobEntity.STATUS_PAUSED_KEY,
+                                            statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
+                                            pausedUntilEpochMs = null
+                                        )
+                                    }
                                 return@supervisorScope JobQueueExecutionOutcome.Done
                             }
                         }
@@ -1450,14 +1474,16 @@ class AiImportRepository(
                                                 localTimeZone = localTimeZone
                                             )
                                             val msg = "Daily limit reached. Continues at $hhMm"
-                                            aiImportDao.getRunnableJobsSync().forEach { activeJob ->
-                                                aiImportDao.updateJobStatusFull(
-                                                    jobId = activeJob.id,
-                                                    status = AiImportJobEntity.STATUS_PAUSED_DAILY,
-                                                    statusMessage = msg,
-                                                    pausedUntilEpochMs = resumeAtMs
-                                                )
-                                            }
+                                            aiImportDao.getRunnableJobsSync()
+                                                .filterNot { AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson) }
+                                                .forEach { activeJob ->
+                                                    aiImportDao.updateJobStatusFull(
+                                                        jobId = activeJob.id,
+                                                        status = AiImportJobEntity.STATUS_PAUSED_DAILY,
+                                                        statusMessage = msg,
+                                                        pausedUntilEpochMs = resumeAtMs
+                                                    )
+                                                }
                                             processLocalReadingForPausedJobs()
                                             return@supervisorScope JobQueueExecutionOutcome.DailyQuotaPaused(resumeAtMs)
                                         } else {
@@ -1506,14 +1532,16 @@ class AiImportRepository(
 
                                     is GeminiAnalyzeResult.InvalidKey -> {
                                         aiImportDao.updatePaperStatus(paper.id, AiImportPaperEntity.STATUS_WAITING, null, paper.notes)
-                                        aiImportDao.getRunnableJobsSync().forEach { activeJob ->
-                                            aiImportDao.updateJobStatusFull(
-                                                jobId = activeJob.id,
-                                                status = AiImportJobEntity.STATUS_PAUSED_KEY,
-                                                statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
-                                                pausedUntilEpochMs = null
-                                            )
-                                        }
+                                        aiImportDao.getRunnableJobsSync()
+                                            .filterNot { AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson) }
+                                            .forEach { activeJob ->
+                                                aiImportDao.updateJobStatusFull(
+                                                    jobId = activeJob.id,
+                                                    status = AiImportJobEntity.STATUS_PAUSED_KEY,
+                                                    statusMessage = AiImportJobEntity.MESSAGE_CHECK_KEY,
+                                                    pausedUntilEpochMs = null
+                                                )
+                                            }
                                         return@supervisorScope JobQueueExecutionOutcome.Done
                                     }
 
@@ -1858,6 +1886,7 @@ class AiImportRepository(
         var activeMDoc = mDoc
         var anyResultFoundByTesseract = false
         val cutAutomatically = AiKeyStoreManager.isCutQuestionsAutomatically(context)
+        val trimEmptySpaceAuto = AiKeyStoreManager.isTrimEmptySpaceAutomatically(context)
         val qRenderer = openRendererOrNull(qPaths, paper.questionIsPdf, paper.displayName)
         val mRenderer = if (hasMemo) openRendererOrNull(mPaths, paper.memoIsPdf, paper.memoDisplayName) else null
 
@@ -1960,29 +1989,63 @@ class AiImportRepository(
                         val mFrom = mSpan?.startPage
                         val mTo = mSpan?.endPage
 
-                        val (qTrimTop, qTrimBottom) = if (cutAutomatically && qRenderer != null) {
-                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
-                                renderer = qRenderer,
-                                startPage = qFrom,
-                                endPage = qTo,
-                                startYFraction = qSpan.startYFraction,
-                                endYFraction = qSpan.endYFraction
-                            )
+                        val qTrimResult = if (cutAutomatically && qRenderer != null) {
+                            if (trimEmptySpaceAuto) {
+                                AiPdfCutLocator.computeSmartStrandTrim(
+                                    renderer = qRenderer,
+                                    doc = activeQDoc,
+                                    startPage = qFrom,
+                                    endPage = qTo,
+                                    startYFraction = qSpan.startYFraction,
+                                    endYFraction = qSpan.endYFraction,
+                                    startLineId = qSpan.startLine.id,
+                                    nextLineId = qSpan.nextLine?.id
+                                )
+                            } else {
+                                val (t, b) = AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                    renderer = qRenderer,
+                                    startPage = qFrom,
+                                    endPage = qTo,
+                                    startYFraction = qSpan.startYFraction,
+                                    endYFraction = qSpan.endYFraction
+                                )
+                                AiPdfCutLocator.SmartStrandTrimResult(t, b, qSpan.startYFraction, qSpan.endYFraction, false, null)
+                            }
                         } else {
-                            0f to 1f
+                            AiPdfCutLocator.SmartStrandTrimResult(0f, 1f, 0f, 1f, false, null)
                         }
 
-                        val (mTrimTop, mTrimBottom) = if (cutAutomatically && mRenderer != null && mSpan != null && mFrom != null && mTo != null) {
-                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
-                                renderer = mRenderer,
-                                startPage = mFrom,
-                                endPage = mTo,
-                                startYFraction = mSpan.startYFraction,
-                                endYFraction = mSpan.endYFraction
-                            )
+                        val mTrimResult = if (cutAutomatically && mRenderer != null && mSpan != null && mFrom != null && mTo != null && activeMDoc != null) {
+                            if (trimEmptySpaceAuto) {
+                                AiPdfCutLocator.computeSmartStrandTrim(
+                                    renderer = mRenderer,
+                                    doc = activeMDoc!!,
+                                    startPage = mFrom,
+                                    endPage = mTo,
+                                    startYFraction = mSpan.startYFraction,
+                                    endYFraction = mSpan.endYFraction,
+                                    startLineId = mSpan.startLine.id,
+                                    nextLineId = mSpan.nextLine?.id
+                                )
+                            } else {
+                                val (t, b) = AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                    renderer = mRenderer,
+                                    startPage = mFrom,
+                                    endPage = mTo,
+                                    startYFraction = mSpan.startYFraction,
+                                    endYFraction = mSpan.endYFraction
+                                )
+                                AiPdfCutLocator.SmartStrandTrimResult(t, b, mSpan.startYFraction, mSpan.endYFraction, false, null)
+                            }
                         } else {
-                            0f to 1f
+                            AiPdfCutLocator.SmartStrandTrimResult(0f, 1f, 0f, 1f, false, null)
                         }
+
+                        val qTrimTop = if (qTrimResult.isUncertain) 0f else qTrimResult.topTrimFraction
+                        val qTrimBottom = if (qTrimResult.isUncertain) 1f else qTrimResult.bottomTrimFraction
+                        val mTrimTop = if (mTrimResult.isUncertain) 0f else mTrimResult.topTrimFraction
+                        val mTrimBottom = if (mTrimResult.isUncertain) 1f else mTrimResult.bottomTrimFraction
+                        val trimUncertain = qTrimResult.isUncertain || mTrimResult.isUncertain
 
                         val numberingReport = if (activeMDoc != null && mSpan != null) {
                             AiNumberingChecker.checkResultNumbering(
@@ -2015,13 +2078,15 @@ class AiImportRepository(
                             memoNotFound ||
                             qSpan.isCutUncertain ||
                             (mSpan?.isCutUncertain == true) ||
-                            outlineNotice != null
+                            outlineNotice != null ||
+                            trimUncertain
                         val checkMessage = when {
                             foreignWarning != null -> foreignWarning
                             memoNotFound -> "Memo not found"
                             outlineNotice != null -> "Check cut"
                             qSpan.isCutUncertain -> qSpan.uncertainReason ?: "Check cut"
                             mSpan?.isCutUncertain == true -> mSpan.uncertainReason ?: "Check cut"
+                            trimUncertain -> "Check trim"
                             else -> null
                         }
 
@@ -2074,7 +2139,7 @@ class AiImportRepository(
                                 memoStartYFraction = mSpan?.startYFraction ?: 0f,
                                 memoEndYFraction = mSpan?.endYFraction ?: 1f,
                                 hasPageError = false,
-                                isCutUncertain = foreignWarning != null || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
+                                isCutUncertain = foreignWarning != null || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null || trimUncertain,
                                 qCutPreviewPath = null,
                                 memoCutPreviewPath = null,
                                 qStartLineId = qSpan.startLine.id,
@@ -2158,6 +2223,7 @@ class AiImportRepository(
         var activeMDoc = mDoc
         var anyResultFoundByTesseract = false
         val cutAutomatically = AiKeyStoreManager.isCutQuestionsAutomatically(context)
+        val trimEmptySpaceAuto = AiKeyStoreManager.isTrimEmptySpaceAutomatically(context)
         val qRenderer = openRendererOrNull(qPaths, paper.questionIsPdf, paper.displayName)
         val mRenderer = if (hasMemo) openRendererOrNull(mPaths, paper.memoIsPdf, paper.memoDisplayName) else null
 
@@ -2306,29 +2372,63 @@ class AiImportRepository(
                         val mFrom = mSpan?.startPage
                         val mTo = mSpan?.endPage
 
-                        val (qTrimTop, qTrimBottom) = if (cutAutomatically && qRenderer != null) {
-                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
-                                renderer = qRenderer,
-                                startPage = qFrom,
-                                endPage = qTo,
-                                startYFraction = qSpan.startYFraction,
-                                endYFraction = qSpan.endYFraction
-                            )
+                        val qTrimResult = if (cutAutomatically && qRenderer != null) {
+                            if (trimEmptySpaceAuto) {
+                                AiPdfCutLocator.computeSmartStrandTrim(
+                                    renderer = qRenderer,
+                                    doc = activeQDoc,
+                                    startPage = qFrom,
+                                    endPage = qTo,
+                                    startYFraction = qSpan.startYFraction,
+                                    endYFraction = qSpan.endYFraction,
+                                    startLineId = qSpan.startLine.id,
+                                    nextLineId = qSpan.nextLine?.id
+                                )
+                            } else {
+                                val (t, b) = AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                    renderer = qRenderer,
+                                    startPage = qFrom,
+                                    endPage = qTo,
+                                    startYFraction = qSpan.startYFraction,
+                                    endYFraction = qSpan.endYFraction
+                                )
+                                AiPdfCutLocator.SmartStrandTrimResult(t, b, qSpan.startYFraction, qSpan.endYFraction, false, null)
+                            }
                         } else {
-                            0f to 1f
+                            AiPdfCutLocator.SmartStrandTrimResult(0f, 1f, 0f, 1f, false, null)
                         }
 
-                        val (mTrimTop, mTrimBottom) = if (cutAutomatically && mRenderer != null && mSpan != null && mFrom != null && mTo != null) {
-                            AiPdfCutLocator.computeCombinedStrandTrimFractions(
-                                renderer = mRenderer,
-                                startPage = mFrom,
-                                endPage = mTo,
-                                startYFraction = mSpan.startYFraction,
-                                endYFraction = mSpan.endYFraction
-                            )
+                        val mTrimResult = if (cutAutomatically && mRenderer != null && mSpan != null && mFrom != null && mTo != null && activeMDoc != null) {
+                            if (trimEmptySpaceAuto) {
+                                AiPdfCutLocator.computeSmartStrandTrim(
+                                    renderer = mRenderer,
+                                    doc = activeMDoc!!,
+                                    startPage = mFrom,
+                                    endPage = mTo,
+                                    startYFraction = mSpan.startYFraction,
+                                    endYFraction = mSpan.endYFraction,
+                                    startLineId = mSpan.startLine.id,
+                                    nextLineId = mSpan.nextLine?.id
+                                )
+                            } else {
+                                val (t, b) = AiPdfCutLocator.computeCombinedStrandTrimFractions(
+                                    renderer = mRenderer,
+                                    startPage = mFrom,
+                                    endPage = mTo,
+                                    startYFraction = mSpan.startYFraction,
+                                    endYFraction = mSpan.endYFraction
+                                )
+                                AiPdfCutLocator.SmartStrandTrimResult(t, b, mSpan.startYFraction, mSpan.endYFraction, false, null)
+                            }
                         } else {
-                            0f to 1f
+                            AiPdfCutLocator.SmartStrandTrimResult(0f, 1f, 0f, 1f, false, null)
                         }
+
+                        val qTrimTop = if (qTrimResult.isUncertain) 0f else qTrimResult.topTrimFraction
+                        val qTrimBottom = if (qTrimResult.isUncertain) 1f else qTrimResult.bottomTrimFraction
+                        val mTrimTop = if (mTrimResult.isUncertain) 0f else mTrimResult.topTrimFraction
+                        val mTrimBottom = if (mTrimResult.isUncertain) 1f else mTrimResult.bottomTrimFraction
+                        val trimUncertain = qTrimResult.isUncertain || mTrimResult.isUncertain
 
                         val numberingReport = if (activeMDoc != null && mSpan != null) {
                             AiNumberingChecker.checkResultNumbering(
@@ -2361,13 +2461,15 @@ class AiImportRepository(
                             memoNotFound ||
                             qSpan.isCutUncertain ||
                             (mSpan?.isCutUncertain == true) ||
-                            outlineNotice != null
+                            outlineNotice != null ||
+                            trimUncertain
                         val checkMessage = when {
                             foreignWarning != null -> foreignWarning
                             memoNotFound -> "Memo not found"
                             outlineNotice != null -> "Check cut"
                             qSpan.isCutUncertain -> qSpan.uncertainReason ?: "Check cut"
                             mSpan?.isCutUncertain == true -> mSpan.uncertainReason ?: "Check cut"
+                            trimUncertain -> "Check trim"
                             else -> null
                         }
 
@@ -2421,7 +2523,7 @@ class AiImportRepository(
                                 memoStartYFraction = mSpan?.startYFraction ?: 0f,
                                 memoEndYFraction = mSpan?.endYFraction ?: 1f,
                                 hasPageError = false,
-                                isCutUncertain = foreignWarning != null || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null,
+                                isCutUncertain = foreignWarning != null || qSpan.isCutUncertain || (mSpan?.isCutUncertain == true) || outlineNotice != null || trimUncertain,
                                 qCutPreviewPath = null,
                                 memoCutPreviewPath = null,
                                 qStartLineId = qSpan.startLine.id,
@@ -2854,7 +2956,10 @@ class AiImportRepository(
             if (validIndices.isEmpty()) {
                 return com.example.data.util.StitchOutcome(errorReason = "Selected pages are outside document bounds.")
             }
-            val hasPageLevelCut = !isWholePages && (startYFraction > 0.001f || endYFraction < 0.999f)
+            val tTop = trimTop.coerceIn(0f, 0.99f)
+            val tBottom = trimBottom.coerceIn((tTop + 0.01f).coerceAtMost(1f), 1f)
+            val hasCombinedTrim = tTop > 0.001f || tBottom < 0.999f
+            val hasPageLevelCut = !isWholePages && !hasCombinedTrim && (startYFraction > 0.001f || endYFraction < 0.999f)
             val fragments = if (hasPageLevelCut || extraPages.isNotEmpty()) {
                 AiPdfCutLocator.buildPageFragmentsForCutAndExtraPages(
                     startPage = fromPage,
@@ -2867,8 +2972,6 @@ class AiImportRepository(
             } else {
                 validIndices.map { CropFragment(pageIndex = it) }
             }
-            val tTop = trimTop.coerceIn(0f, 0.99f)
-            val tBottom = trimBottom.coerceIn((tTop + 0.01f).coerceAtMost(1f), 1f)
 
             PageStitcher.stitchFragmentsAndSaveToWebP(
                 renderer = renderer,
@@ -2880,7 +2983,7 @@ class AiImportRepository(
                 quality = 65,
                 deduplicateExisting = false,
                 maxWidthPx = 420,
-                autoTrimMargins = !(hasPageLevelCut || isWholePages || extraPages.isNotEmpty())
+                autoTrimMargins = false
             )
         } finally {
             renderer.close()
@@ -3129,7 +3232,10 @@ class AiImportRepository(
             if (validIndices.isEmpty()) {
                 return com.example.data.util.StitchOutcome(errorReason = "Selected pages are outside document bounds.")
             }
-            val hasPageLevelCut = startYFraction > 0.001f || endYFraction < 0.999f
+            val tTop = trimTop.coerceIn(0f, 0.99f)
+            val tBottom = trimBottom.coerceIn((tTop + 0.01f).coerceAtMost(1f), 1f)
+            val hasCombinedTrim = tTop > 0.001f || tBottom < 0.999f
+            val hasPageLevelCut = !hasCombinedTrim && (startYFraction > 0.001f || endYFraction < 0.999f)
             if (hasPageLevelCut || extraPages.isNotEmpty()) {
                 val fragments = AiPdfCutLocator.buildPageFragmentsForCutAndExtraPages(
                     startPage = fromPage,
@@ -3139,8 +3245,6 @@ class AiImportRepository(
                     extraPages = extraPages,
                     maxPageCount = renderer.pageCount
                 )
-                val tTop = trimTop.coerceIn(0f, 0.99f)
-                val tBottom = trimBottom.coerceIn((tTop + 0.01f).coerceAtMost(1f), 1f)
                 PageStitcher.stitchFragmentsAndSaveToWebP(
                     renderer = renderer,
                     fragments = fragments,
@@ -3159,8 +3263,8 @@ class AiImportRepository(
                     fragments = fragments,
                     targetDir = targetDir,
                     prefix = prefix,
-                    topTrimFraction = trimTop,
-                    bottomTrimFraction = trimBottom,
+                    topTrimFraction = tTop,
+                    bottomTrimFraction = tBottom,
                     quality = quality,
                     deduplicateExisting = deduplicateExisting,
                     autoTrimMargins = false

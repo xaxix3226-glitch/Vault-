@@ -123,6 +123,12 @@ fun AiImportInboxScreen(
         }
     }
 
+    val sortedPendingResults = remember(pendingResults) {
+        pendingResults.sortedBy { result ->
+            if (result.needsCheck && result.checkMessage?.contains("Check trim", ignoreCase = true) == true) 0 else 1
+        }
+    }
+
     val eligibleHighCount = pendingResults.count {
         it.confidence.equals(AiImportResultEntity.CONFIDENCE_HIGH, ignoreCase = true) && !it.needsCheck
     }
@@ -323,7 +329,7 @@ fun AiImportInboxScreen(
                             }
                         }
                     } else {
-                        items(pendingResults, key = { it.id }) { item ->
+                        items(sortedPendingResults, key = { it.id }) { item ->
                             val paper = papersById[item.paperItemId]
                             AiInboxResultRow(
                                 result = item,
@@ -641,7 +647,10 @@ private fun AiInboxResultRow(
                 }
                 val startY = if (viewingMemo) result.memoStartYFraction else result.qStartYFraction
                 val endY = if (viewingMemo) result.memoEndYFraction else result.qEndYFraction
-                val hasPageCut = !result.isWholePages && (startY > 0.001f || endY < 0.999f)
+                val topTrim = (if (viewingMemo) result.memoTrimTop else result.trimTop).coerceIn(0f, 0.99f)
+                val bottomTrim = (if (viewingMemo) result.memoTrimBottom else result.trimBottom).coerceIn((topTrim + 0.01f).coerceAtMost(1f), 1f)
+                val hasCombinedTrim = topTrim > 0.001f || bottomTrim < 0.999f
+                val hasPageCut = !result.isWholePages && !hasCombinedTrim && (startY > 0.001f || endY < 0.999f)
                 val extraPages = if (!viewingMemo) result.getExtraQuestionPages() else emptyList()
 
                 val fragments = if (hasPageCut || extraPages.isNotEmpty()) {
@@ -661,12 +670,6 @@ private fun AiInboxResultRow(
                 if (fragments.isEmpty()) {
                     return@withContext CutPreviewLoadState.Unavailable("Pages out of range.")
                 }
-                val topTrim = if (!hasPageCut) {
-                    if (viewingMemo) result.memoTrimTop else result.trimTop
-                } else 0f
-                val bottomTrim = if (!hasPageCut) {
-                    if (viewingMemo) result.memoTrimBottom else result.trimBottom
-                } else 1f
 
                 val stitched = PageStitcher.stitchFragmentsFromRenderer(
                     renderer = renderer,
@@ -674,7 +677,7 @@ private fun AiInboxResultRow(
                     topTrimFraction = topTrim,
                     bottomTrimFraction = bottomTrim,
                     maxWidthPx = 760,
-                    autoTrimMargins = !(hasPageCut || result.isWholePages || extraPages.isNotEmpty())
+                    autoTrimMargins = false
                 )
                 if (stitched != null) {
                     CutPreviewLoadState.Ready(stitched)
@@ -804,7 +807,9 @@ private fun AiInboxResultRow(
                     }
                 }
                 if (result.needsCheck) {
-                    if (result.checkMessage?.startsWith("Contains Question ") == true) {
+                    val isForeignHeading = result.checkMessage?.startsWith("Contains Question ") == true
+                    val isCheckTrim = result.checkMessage?.contains("Check trim", ignoreCase = true) == true
+                    if (isForeignHeading || isCheckTrim) {
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = LightAmber,
@@ -822,7 +827,9 @@ private fun AiInboxResultRow(
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = LightAmber,
-                        modifier = Modifier.testTag("ai_inbox_check_pages_${result.id}")
+                        modifier = Modifier.testTag(
+                            if (isCheckTrim) "ai_inbox_check_trim_${result.id}" else "ai_inbox_check_pages_${result.id}"
+                        )
                     ) {
                         Text(
                             text = result.checkMessage ?: "Check cut",

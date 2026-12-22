@@ -99,7 +99,8 @@ fun SubjectHomeScreen(
     onAddTopicClick: () -> Unit = onNavigateToPractice,
     onNavigateToSearch: () -> Unit = {},
     onNavigateToRevisit: () -> Unit = {},
-    onNavigateToExportPdf: () -> Unit = {}
+    onNavigateToExportPdf: () -> Unit = {},
+    onNavigateToReferenceSheets: () -> Unit = {}
 ) {
     BackHandler { onBack() }
     var showMissingKeySheet by remember { mutableStateOf(false) }
@@ -578,6 +579,70 @@ fun SubjectHomeScreen(
                                 tint = OnAmberText
                             )
                         }
+                    }
+                }
+            }
+
+            // Reference sheets row card
+            item(span = { GridItemSpan(2) }) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { onNavigateToReferenceSheets() }
+                        .testTag("subject_reference_sheets_row")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = LightTeal,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = AppIcons.Functions,
+                                        contentDescription = null,
+                                        tint = DeepTeal,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "Reference sheets",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (studyMeta.referenceSheetCount > 0) {
+                                        "${studyMeta.referenceSheetCount} ${if (studyMeta.referenceSheetCount == 1) "sheet" else "sheets"} · Formula sheets & summaries"
+                                    } else {
+                                        "Formula sheets & summaries for practice"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = AppIcons.ChevronRight,
+                            contentDescription = "Open Reference sheets",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

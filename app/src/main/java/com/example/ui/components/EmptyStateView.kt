@@ -39,8 +39,8 @@ fun EmptyStateView(
     icon: ImageVector = Icons.Default.AutoStories,
     title: String = "Your Study Vault is Empty",
     message: String = "Add your first subject (like Mathematics, Physics, or Biology) to begin organizing practice topics and notes.",
-    actionLabel: String = "Add Subject",
-    onActionClick: () -> Unit,
+    actionLabel: String? = "Add Subject",
+    onActionClick: (() -> Unit)? = null,
     secondaryActionLabel: String? = null,
     onSecondaryActionClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -95,24 +95,26 @@ fun EmptyStateView(
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(24.dp))
+            if (!actionLabel.isNullOrBlank() && onActionClick != null) {
+                Spacer(modifier = Modifier.height(24.dp))
 
-            Button(
-                onClick = onActionClick,
-                colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth(0.85f)
-                    .height(48.dp)
-                    .testTag("empty_state_primary_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.size(8.dp))
-                Text(actionLabel)
+                Button(
+                    onClick = onActionClick,
+                    colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth(0.85f)
+                        .height(48.dp)
+                        .testTag("empty_state_primary_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text(actionLabel)
+                }
             }
 
             if (secondaryActionLabel != null && onSecondaryActionClick != null) {

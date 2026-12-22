@@ -24,6 +24,7 @@ class AiImportWorker(
         const val KEY_CURRENT = "current_paper"
         const val KEY_TOTAL = "total_papers"
         const val KEY_LOCAL_READ_ONLY = "local_read_only"
+        const val KEY_OFFLINE_NUMBER_JOBS_ONLY = "offline_number_jobs_only"
         const val KEY_RESUME_EXPIRED_DAILY = "resume_expired_daily"
         const val KEY_SAVE_FULL_PAPERS_ONLY = "save_full_papers_only"
     }
@@ -42,7 +43,9 @@ class AiImportWorker(
             return Result.success()
         }
 
-        if (inputData.getBoolean(KEY_RESUME_EXPIRED_DAILY, false)) {
+        val offlineNumberJobsOnly = inputData.getBoolean(KEY_OFFLINE_NUMBER_JOBS_ONLY, false)
+
+        if (!offlineNumberJobsOnly && inputData.getBoolean(KEY_RESUME_EXPIRED_DAILY, false)) {
             repo.resumeExpiredDailyLimitJobs()
         }
 
@@ -52,6 +55,7 @@ class AiImportWorker(
 
         while (true) {
             val outcome = repo.processNextPendingJobs(
+                offlineNumberJobsOnly = offlineNumberJobsOnly,
                 onReadProgress = { current, total, _ ->
                     runCatching { setProgress(workDataOf(KEY_CURRENT to current, KEY_TOTAL to total)) }
                     val label = if (total > 0 && current > 0) {
@@ -90,7 +94,12 @@ class AiImportWorker(
 
             when (outcome) {
                 JobQueueExecutionOutcome.Done -> {
-                    if (repo.hasRunnableJobsSync()) {
+                    val hasMore = if (offlineNumberJobsOnly) {
+                        repo.hasRunnableNumberOnlyJobsSync()
+                    } else {
+                        repo.hasRunnableJobsSync()
+                    }
+                    if (hasMore) {
                         continue
                     }
                     return Result.success()

@@ -24,11 +24,29 @@ import java.util.concurrent.TimeUnit
 object AiImportQueueManager {
 
     const val UNIQUE_WORK_NAME = "studyvault_ai_import_queue"
+    const val UNIQUE_OFFLINE_WORK_NAME = "studyvault_ai_import_offline_queue"
     const val UNIQUE_DAILY_RESUME_WORK_NAME = "studyvault_ai_daily_resume"
     const val UNIQUE_LOCAL_READ_WORK_NAME = "studyvault_ai_local_read"
     const val UNIQUE_SAVE_FULL_PAPERS_WORK_NAME = "studyvault_ai_save_full_papers"
 
-    fun enqueueProcessing(context: Context, replaceExisting: Boolean = false) {
+    fun enqueueOfflineNumberJobs(context: Context, replaceExisting: Boolean = false) {
+        val appContext = context.applicationContext
+        val request = OneTimeWorkRequestBuilder<AiImportWorker>()
+            .setConstraints(Constraints.NONE)
+            .setInputData(workDataOf(AiImportWorker.KEY_OFFLINE_NUMBER_JOBS_ONLY to true))
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .build()
+
+        val wm = WorkManager.getInstance(appContext)
+        val policy = resolveEnqueuePolicy(wm, UNIQUE_OFFLINE_WORK_NAME, replaceExisting)
+        wm.enqueueUniqueWork(
+            UNIQUE_OFFLINE_WORK_NAME,
+            policy,
+            request
+        )
+    }
+
+    private fun enqueueNetworkProcessing(context: Context, replaceExisting: Boolean = false) {
         val appContext = context.applicationContext
         val wifiOnly = AiKeyStoreManager.isWifiOnly(appContext)
         val networkType = if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
@@ -43,22 +61,84 @@ object AiImportQueueManager {
             .build()
 
         val wm = WorkManager.getInstance(appContext)
-        val policy = if (replaceExisting) {
+        val policy = resolveEnqueuePolicy(wm, UNIQUE_WORK_NAME, replaceExisting)
+        wm.enqueueUniqueWork(
+            UNIQUE_WORK_NAME,
+            policy,
+            request
+        )
+    }
+
+    private fun resolveEnqueuePolicy(
+        wm: WorkManager,
+        uniqueWorkName: String,
+        replaceExisting: Boolean
+    ): ExistingWorkPolicy {
+        return if (replaceExisting) {
             ExistingWorkPolicy.REPLACE
         } else if (Looper.myLooper() != Looper.getMainLooper()) {
-            val infos = runCatching { wm.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME).get() }.getOrNull().orEmpty()
+            val infos = runCatching { wm.getWorkInfosForUniqueWork(uniqueWorkName).get() }.getOrNull().orEmpty()
             val hasRunning = infos.any { it.state == WorkInfo.State.RUNNING }
             val hasEnqueued = infos.any { it.state == WorkInfo.State.ENQUEUED }
             if (hasRunning && !hasEnqueued) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
         } else {
             ExistingWorkPolicy.KEEP
         }
+    }
 
-        wm.enqueueUniqueWork(
-            UNIQUE_WORK_NAME,
-            policy,
-            request
-        )
+    /**
+     * Enqueues runnable AI import work:
+     * - Number-only jobs are queued with NO network requirement so they run offline immediately.
+     * - Topic/Gemini jobs keep the network requirement (and Wi-Fi-only preference).
+     */
+    fun enqueueProcessing(
+        context: Context,
+        replaceExisting: Boolean = false,
+        isNumberOnlyHint: Boolean? = null
+    ) {
+        val appContext = context.applicationContext
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            CoroutineScope(Dispatchers.IO).launch {
+                enqueueProcessingSync(appContext, replaceExisting, isNumberOnlyHint)
+            }
+        } else {
+            enqueueProcessingSync(appContext, replaceExisting, isNumberOnlyHint)
+        }
+    }
+
+    private fun enqueueProcessingSync(
+        appContext: Context,
+        replaceExisting: Boolean,
+        isNumberOnlyHint: Boolean? = null
+    ) {
+        val runnable = runCatching {
+            kotlinx.coroutines.runBlocking {
+                AppDatabase.getInstance(appContext).aiImportDao().getRunnableJobsSync()
+            }
+        }.getOrDefault(emptyList())
+
+        if (runnable.isEmpty()) {
+            when (isNumberOnlyHint) {
+                true -> enqueueOfflineNumberJobs(appContext, replaceExisting = replaceExisting)
+                false -> enqueueNetworkProcessing(appContext, replaceExisting = replaceExisting)
+                null -> Unit
+            }
+            return
+        }
+
+        val hasOfflineNumberJobs = runnable.any {
+            AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson)
+        }
+        val hasNetworkJobs = runnable.any {
+            !AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson)
+        }
+
+        if (hasOfflineNumberJobs) {
+            enqueueOfflineNumberJobs(appContext, replaceExisting = replaceExisting)
+        }
+        if (hasNetworkJobs) {
+            enqueueNetworkProcessing(appContext, replaceExisting = replaceExisting)
+        }
     }
 
     fun enqueueImmediateTryNow(context: Context) {
@@ -118,8 +198,17 @@ object AiImportQueueManager {
             val runnable = runCatching {
                 AppDatabase.getInstance(appContext).aiImportDao().getRunnableJobsSync()
             }.getOrDefault(emptyList())
-            if (runnable.isNotEmpty()) {
-                enqueueProcessing(appContext, replaceExisting = true)
+            val hasNetworkJobs = runnable.any {
+                !AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson)
+            }
+            val hasOfflineNumberJobs = runnable.any {
+                AiQuestionFinder.isNumberOnlyJob(it.promptText, it.promptRequestsJson)
+            }
+            if (hasOfflineNumberJobs) {
+                enqueueOfflineNumberJobs(appContext)
+            }
+            if (hasNetworkJobs) {
+                enqueueNetworkProcessing(appContext, replaceExisting = true)
             }
             val daily = runCatching {
                 AppDatabase.getInstance(appContext).aiImportDao().getDailyPausedJobsSync()
@@ -157,10 +246,7 @@ object AiImportQueueManager {
                 enqueueLocalReadOnly(appContext)
             }
 
-            val runnable = runCatching { dao.getRunnableJobsSync() }.getOrDefault(emptyList())
-            if (runnable.isNotEmpty()) {
-                enqueueProcessing(appContext)
-            }
+            enqueueProcessingSync(appContext, replaceExisting = false)
         }
     }
 }

@@ -10,29 +10,37 @@ import com.example.data.local.dao.QuestionWithTopicInfo
 import com.example.data.local.entity.AiImportJobEntity
 import com.example.data.local.entity.AiImportResultEntity
 import com.example.data.local.entity.NoteAttachment
+import com.example.data.local.entity.NoteBlock
+import com.example.data.local.entity.NoteBlockCodec
 import com.example.data.local.entity.NoteDocumentEntity
 import com.example.data.local.entity.NoteEntity
 import com.example.data.local.entity.NoteFolderEntity
 import com.example.data.local.entity.PaperEntity
 import com.example.data.local.entity.PaperFolderEntity
 import com.example.data.local.entity.QuestionAttemptEntity
+import com.example.data.local.entity.QuestionCompletionEntity
 import com.example.data.local.entity.QuestionEntity
+import com.example.data.local.entity.ReferenceSheetEntity
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.local.entity.TopicEntity
 import com.example.data.util.CompressionQuality
+import com.example.data.util.DoneMarkerDuration
 import com.example.data.util.ImageProcessingUtils
 import com.example.data.util.ImportCacheManager
 import com.example.data.util.ImportSessionManager
 import com.example.data.util.MathTextStrandRenderer
 import com.example.data.util.NoteAttachmentManager
+import com.example.data.util.NotePictureStorage
 import com.example.data.util.PageStitcher
 import com.example.data.util.PdfPrefsManager
 import com.example.data.util.QuestionShareManager
 import com.example.data.util.RecompressionReport
+import com.example.data.util.ReferenceSheetStorage
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSettings
 import com.example.data.util.StorageSummary
 import com.example.data.util.TextNormalizationUtils
+import com.example.data.util.TimerSettings
 import com.example.ui.theme.firstUnusedColor
 import com.example.ui.theme.pickFurthestUnusedColor
 import kotlinx.coroutines.flow.Flow
@@ -84,8 +92,37 @@ data class SubjectStudyMeta(
     val notesPdfCount: Int = 0,
     val writtenNotesCount: Int = 0,
     val favouritesCount: Int = 0,
-    val revisitCount: Int = 0
+    val revisitCount: Int = 0,
+    val referenceSheetCount: Int = 0
 )
+
+data class QuestionCompletionSummary(
+    val validCount: Int = 0,
+    val lastCompletedAt: Long? = null
+)
+
+fun computeQuestionCompletionSummaries(
+    completions: List<QuestionCompletionEntity>,
+    duration: DoneMarkerDuration,
+    nowMs: Long = System.currentTimeMillis()
+): Map<Long, QuestionCompletionSummary> {
+    if (completions.isEmpty()) return emptyMap()
+    val cutoff = duration.cutoffTimestampMs(nowMs)
+    val result = HashMap<Long, QuestionCompletionSummary>()
+    for (c in completions) {
+        if (cutoff != null && c.completedAt < cutoff) continue
+        val prev = result[c.questionId]
+        result[c.questionId] = if (prev == null) {
+            QuestionCompletionSummary(validCount = 1, lastCompletedAt = c.completedAt)
+        } else {
+            QuestionCompletionSummary(
+                validCount = prev.validCount + 1,
+                lastCompletedAt = maxOf(prev.lastCompletedAt ?: 0L, c.completedAt)
+            )
+        }
+    }
+    return result
+}
 
 data class TopicPracticeStats(
     val totalCount: Int = 0,
@@ -226,6 +263,15 @@ sealed interface TrashEntry {
         override val deletedAt: Long get() = job.deletedAt ?: 0L
         override val key: String get() = "ai_job_${job.id}"
     }
+
+    data class ReferenceSheetEntry(
+        val sheet: ReferenceSheetEntity,
+        val imageCount: Int,
+        val topicCount: Int
+    ) : TrashEntry {
+        override val deletedAt: Long get() = sheet.deletedAt ?: 0L
+        override val key: String get() = "ref_sheet_${sheet.id}"
+    }
 }
 
 data class TrashSubjectGroup(
@@ -244,8 +290,10 @@ class StudyVaultRepository(private val database: AppDatabase) {
     private val noteDocumentDao = database.noteDocumentDao()
     private val questionDao = database.questionDao()
     private val questionAttemptDao = database.questionAttemptDao()
+    private val questionCompletionDao = database.questionCompletionDao()
     private val paperDao = database.paperDao()
     private val paperFolderDao = database.paperFolderDao()
+    private val referenceSheetDao = database.referenceSheetDao()
     private val statsDao = database.statsDao()
     private val aiImportDao = database.aiImportDao()
 
@@ -296,6 +344,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
             noteDao.getAllNotesIncludingTrashSync().isNotEmpty() ||
             noteDocumentDao.getAllDocumentsIncludingTrashSync().isNotEmpty() ||
             paperDao.getAllPapersIncludingTrashSync().isNotEmpty() ||
+            referenceSheetDao.getAllSheetsIncludingTrashSync().isNotEmpty() ||
             aiImportDao.getAllJobsIncludingTrashSync().isNotEmpty()
     }
 
@@ -376,6 +425,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
             noteDao.softDeleteNotesForSubject(id, now)
             noteFolderDao.softDeleteFoldersForSubject(id, now)
             noteDocumentDao.softDeleteDocumentsForSubject(id, now)
+            referenceSheetDao.softDeleteSheetsForSubject(id, now)
             aiImportDao.softDeleteJobsForSubject(id, now)
         }
     }
@@ -385,12 +435,57 @@ class StudyVaultRepository(private val database: AppDatabase) {
         subjectDao.updateLastPractisedAt(subjectId, System.currentTimeMillis())
     }
 
+    val allActiveCompletions: Flow<List<QuestionCompletionEntity>> =
+        questionCompletionDao.getAllActiveCompletions()
+
+    suspend fun markQuestionDoneManually(
+        questionId: Long,
+        completedAt: Long = System.currentTimeMillis()
+    ): Long {
+        if (questionId <= 0L) return 0L
+        return database.withTransaction {
+            val insertedId = questionCompletionDao.insertCompletion(
+                QuestionCompletionEntity(
+                    questionId = questionId,
+                    completedAt = completedAt
+                )
+            )
+            questionDao.updateQuestionDone(questionId, true)
+            questionDao.markQuestionPractisedAt(questionId, completedAt)
+            val q = questionDao.getQuestionByIdSync(questionId)
+            val resolvedSubjectId = if (q != null) {
+                if (q.subjectId > 0L) q.subjectId else (topicDao.getTopicByIdSync(q.topicId)?.subjectId ?: 0L)
+            } else 0L
+            if (resolvedSubjectId > 0L) {
+                subjectDao.updateLastPractisedAt(resolvedSubjectId, completedAt)
+            }
+            insertedId
+        }
+    }
+
+    suspend fun undoManualDoneCompletion(questionId: Long, completionId: Long) {
+        if (completionId <= 0L) return
+        database.withTransaction {
+            questionCompletionDao.deleteCompletionById(completionId)
+            if (questionId > 0L) {
+                val remaining = questionCompletionDao.countCompletionsForQuestionSync(questionId)
+                questionDao.updateQuestionDone(questionId, remaining > 0)
+            }
+        }
+    }
+
     suspend fun setQuestionDone(questionId: Long, isDone: Boolean) {
         if (questionId <= 0L) return
         val now = System.currentTimeMillis()
         database.withTransaction {
             questionDao.updateQuestionDone(questionId, isDone)
             if (isDone) {
+                questionCompletionDao.insertCompletion(
+                    QuestionCompletionEntity(
+                        questionId = questionId,
+                        completedAt = now
+                    )
+                )
                 questionDao.markQuestionPractisedAt(questionId, now)
                 val q = questionDao.getQuestionByIdSync(questionId)
                 val resolvedSubjectId = if (q != null) {
@@ -451,9 +546,39 @@ class StudyVaultRepository(private val database: AppDatabase) {
             name = name.trim(),
             color = existingColor,
             deletedAt = existing?.deletedAt,
-            sortOrder = existing?.sortOrder ?: 0
+            sortOrder = existing?.sortOrder ?: 0,
+            lastQuestionId = existing?.lastQuestionId,
+            lastOpenedAt = existing?.lastOpenedAt
         )
         topicDao.updateTopic(topic)
+    }
+
+    suspend fun recordTopicQuestionPosition(
+        topicId: Long,
+        questionId: Long,
+        openedAt: Long = System.currentTimeMillis()
+    ) {
+        if (topicId <= 0L || questionId <= 0L) return
+        topicDao.updateLastOpenedPosition(topicId = topicId, questionId = questionId, openedAt = openedAt)
+    }
+
+    suspend fun dismissTopicFromContinueStudying(topicId: Long) {
+        if (topicId <= 0L) return
+        topicDao.clearFromContinueStudying(topicId)
+    }
+
+    suspend fun migrateLegacyContinueStudyIfNeeded(context: Context) {
+        val existingCount = topicDao.countTopicsWithContinuePositionSync()
+        if (existingCount > 0) return
+        val legacyQuestionId = TimerSettings.getLastOpenedQuestionId(context)
+        if (legacyQuestionId <= 0L) return
+        val q = questionDao.getQuestionByIdSync(legacyQuestionId) ?: return
+        val topic = topicDao.getTopicByIdSync(q.topicId) ?: return
+        topicDao.updateLastOpenedPosition(
+            topicId = topic.id,
+            questionId = q.id,
+            openedAt = System.currentTimeMillis()
+        )
     }
 
     suspend fun reorderTopics(orderedIds: List<Long>) {
@@ -493,12 +618,14 @@ class StudyVaultRepository(private val database: AppDatabase) {
         subjectId: Long,
         title: String,
         body: String,
-        attachmentsJson: String = "[]"
+        attachmentsJson: String = "[]",
+        blocksJson: String = ""
     ): Long {
         val note = NoteEntity(
             subjectId = subjectId,
             title = title.trim(),
             body = body.trim(),
+            blocksJson = blocksJson,
             attachmentsJson = attachmentsJson,
             updatedAt = System.currentTimeMillis()
         )
@@ -511,15 +638,18 @@ class StudyVaultRepository(private val database: AppDatabase) {
         subjectId: Long,
         title: String,
         body: String,
-        attachmentsJson: String? = null
+        attachmentsJson: String? = null,
+        blocksJson: String? = null
     ) {
         val existing = noteDao.getNoteByIdSync(id)
         val resolvedAttachments = attachmentsJson ?: existing?.attachmentsJson ?: "[]"
+        val resolvedBlocks = blocksJson ?: existing?.blocksJson ?: ""
         val note = NoteEntity(
             id = id,
             subjectId = subjectId,
             title = title.trim(),
             body = body.trim(),
+            blocksJson = resolvedBlocks,
             attachmentsJson = resolvedAttachments,
             updatedAt = System.currentTimeMillis(),
             deletedAt = existing?.deletedAt
@@ -534,6 +664,74 @@ class StudyVaultRepository(private val database: AppDatabase) {
                 .filter { it !in newPaths }
             StorageManager.moveDocumentFilesToRecoveredIfUnreferenced(context, database, removedPaths)
         }
+    }
+
+    suspend fun saveNoteWithBlocks(
+        subjectId: Long,
+        noteId: Long?,
+        title: String,
+        blocks: List<NoteBlock>,
+        attachments: List<NoteAttachment>
+    ): Long {
+        val blocksJson = NoteBlockCodec.toJsonString(blocks)
+        val extractedBody = NoteBlockCodec.extractPlainText(blocks)
+        val resolvedTitle = title.trim().ifBlank {
+            attachments.firstOrNull()?.displayName?.removeSuffix(".pdf")
+                ?: extractedBody.lineSequence().firstOrNull { it.isNotBlank() }?.take(48)
+                ?: "Untitled Note"
+        }
+        val attachmentsJson = NoteAttachment.listToJsonString(attachments)
+        val now = System.currentTimeMillis()
+
+        val existing = if (noteId != null && noteId > 0L) {
+            noteDao.getNoteByIdIncludingTrashSync(noteId)
+        } else {
+            null
+        }
+        return if (existing != null) {
+            noteDao.updateNote(
+                existing.copy(
+                    subjectId = subjectId,
+                    title = resolvedTitle,
+                    body = extractedBody,
+                    blocksJson = blocksJson,
+                    attachmentsJson = attachmentsJson,
+                    updatedAt = now
+                )
+            )
+            existing.id
+        } else {
+            noteDao.insertNote(
+                NoteEntity(
+                    subjectId = subjectId,
+                    title = resolvedTitle,
+                    body = extractedBody,
+                    blocksJson = blocksJson,
+                    attachmentsJson = attachmentsJson,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    suspend fun movePictureBlockToTrash(subjectId: Long, pictureBlock: NoteBlock.Picture): Long {
+        val now = System.currentTimeMillis()
+        val trashedNote = NoteEntity(
+            subjectId = subjectId,
+            title = pictureBlock.caption.trim().ifBlank { "Picture from note" },
+            body = pictureBlock.caption.trim(),
+            blocksJson = NoteBlockCodec.toJsonString(listOf(pictureBlock)),
+            attachmentsJson = "[]",
+            updatedAt = now,
+            deletedAt = now
+        )
+        return noteDao.insertNote(trashedNote)
+    }
+
+    suspend fun undoTrashedPicture(trashedNoteId: Long) {
+        if (trashedNoteId <= 0L) return
+        // Removes only the temporary trashed wrapper row; image file stays intact for the restored note block.
+        noteDao.deleteNoteById(trashedNoteId)
     }
 
     /**
@@ -723,12 +921,20 @@ class StudyVaultRepository(private val database: AppDatabase) {
     suspend fun getTopicByIdSync(id: Long): TopicEntity? =
         topicDao.getTopicByIdSync(id)
 
-    fun getTopicPracticeStatsForSubject(subjectId: Long): Flow<Map<Long, TopicPracticeStats>> =
-        questionDao.getQuestionsForSubject(subjectId).map { questions ->
+    fun getTopicPracticeStatsForSubject(
+        subjectId: Long,
+        durationFlow: Flow<DoneMarkerDuration> = flowOf(DoneMarkerDuration.ONE_MONTH)
+    ): Flow<Map<Long, TopicPracticeStats>> =
+        combine(
+            questionDao.getQuestionsForSubject(subjectId),
+            questionCompletionDao.getAllActiveCompletions(),
+            durationFlow
+        ) { questions, completions, duration ->
+            val validSummaries = computeQuestionCompletionSummaries(completions, duration)
             questions.groupBy { it.topicId }.mapValues { (_, list) ->
                 TopicPracticeStats(
                     totalCount = list.size,
-                    practisedCount = list.count { it.practisedAt != null }
+                    practisedCount = list.count { (validSummaries[it.id]?.validCount ?: 0) > 0 }
                 )
             }
         }
@@ -745,9 +951,10 @@ class StudyVaultRepository(private val database: AppDatabase) {
         val countsB = combine(
             noteDao.getNoteCountForSubject(subjectId),
             questionDao.getFavouriteCountForSubject(subjectId),
-            questionDao.getRevisitCountForSubject(subjectId)
-        ) { nCount, favCount, revisitCount ->
-            arrayOf(nCount, favCount, revisitCount)
+            questionDao.getRevisitCountForSubject(subjectId),
+            referenceSheetDao.getSheetCountForSubject(subjectId)
+        ) { nCount, favCount, revisitCount, sheetCount ->
+            arrayOf(nCount, favCount, revisitCount, sheetCount)
         }
         return combine(countsA, countsB) { a, b ->
             SubjectStudyMeta(
@@ -757,9 +964,88 @@ class StudyVaultRepository(private val database: AppDatabase) {
                 notesPdfCount = a[3],
                 writtenNotesCount = b[0],
                 favouritesCount = b[1],
-                revisitCount = b[2]
+                revisitCount = b[2],
+                referenceSheetCount = b[3]
             )
         }
+    }
+
+    // ---------------- Reference Sheets ----------------
+    fun getReferenceSheetsForSubject(subjectId: Long): Flow<List<ReferenceSheetEntity>> =
+        referenceSheetDao.getSheetsForSubject(subjectId)
+
+    fun getReferenceSheetById(sheetId: Long): Flow<ReferenceSheetEntity?> =
+        referenceSheetDao.getSheetById(sheetId)
+
+    suspend fun getReferenceSheetByIdSync(sheetId: Long): ReferenceSheetEntity? =
+        referenceSheetDao.getSheetByIdSync(sheetId)
+
+    suspend fun createReferenceSheet(
+        subjectId: Long,
+        name: String,
+        allTopics: Boolean,
+        topicIds: List<Long>,
+        imageRelativePaths: List<String>
+    ): Long {
+        val cleanName = name.trim().ifBlank { ReferenceSheetEntity.DEFAULT_NAME }
+        val now = System.currentTimeMillis()
+        val sheet = ReferenceSheetEntity(
+            subjectId = subjectId,
+            name = cleanName,
+            allTopics = allTopics,
+            topicIdsJson = ReferenceSheetEntity.encodeTopicIds(topicIds),
+            imagePathsJson = ReferenceSheetEntity.encodeImagePaths(imageRelativePaths),
+            lastViewedIndex = 0,
+            createdAt = now,
+            updatedAt = now
+        )
+        return referenceSheetDao.insertSheet(sheet)
+    }
+
+    suspend fun updateReferenceSheet(
+        context: Context,
+        sheetId: Long,
+        name: String,
+        allTopics: Boolean,
+        topicIds: List<Long>,
+        imageRelativePaths: List<String>
+    ) {
+        val cleanName = name.trim().ifBlank { ReferenceSheetEntity.DEFAULT_NAME }
+        val cleanPaths = imageRelativePaths.map { it.trim() }.filter { it.isNotEmpty() }
+        val existing = referenceSheetDao.getSheetByIdSync(sheetId) ?: return
+        val oldPaths = existing.getImagePaths()
+        val updated = existing.copy(
+            name = cleanName,
+            allTopics = allTopics,
+            topicIdsJson = ReferenceSheetEntity.encodeTopicIds(topicIds),
+            imagePathsJson = ReferenceSheetEntity.encodeImagePaths(cleanPaths),
+            lastViewedIndex = existing.lastViewedIndex.coerceIn(0, (cleanPaths.size - 1).coerceAtLeast(0)),
+            updatedAt = System.currentTimeMillis()
+        )
+        referenceSheetDao.updateSheet(updated)
+
+        val removedAbs = oldPaths.filter { it !in cleanPaths }
+            .mapNotNull { ReferenceSheetStorage.resolveSheetFile(context, it)?.absolutePath }
+        if (removedAbs.isNotEmpty()) {
+            StorageManager.moveDocumentFilesToRecoveredIfUnreferenced(context, database, removedAbs)
+        }
+    }
+
+    suspend fun renameReferenceSheet(sheetId: Long, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isNotBlank()) {
+            referenceSheetDao.renameSheet(sheetId, trimmed, System.currentTimeMillis())
+        }
+    }
+
+    suspend fun updateReferenceSheetLastViewedIndex(sheetId: Long, index: Int) {
+        if (sheetId > 0L) {
+            referenceSheetDao.updateLastViewedIndex(sheetId, index.coerceAtLeast(0))
+        }
+    }
+
+    suspend fun deleteReferenceSheet(sheetId: Long) {
+        referenceSheetDao.softDeleteSheetById(sheetId, System.currentTimeMillis())
     }
 
     // ---------------- Full Papers & Paper Folders ----------------
@@ -1657,9 +1943,10 @@ class StudyVaultRepository(private val database: AppDatabase) {
             noteFolderDao.getDeletedFolders(),
             paperDao.getDeletedPapers(),
             paperFolderDao.getDeletedFolders(),
-            aiImportDao.getDeletedJobs()
-        ) { delFolders, delPapers, delPaperFolders, delAiJobs ->
-            arrayOf<Any>(delFolders, delPapers, delPaperFolders, delAiJobs)
+            aiImportDao.getDeletedJobs(),
+            referenceSheetDao.getDeletedSheets()
+        ) { delFolders, delPapers, delPaperFolders, delAiJobs, delRefSheets ->
+            arrayOf<Any>(delFolders, delPapers, delPaperFolders, delAiJobs, delRefSheets)
         }
         return combine(deletedFlow, extraDeletedFlow) { arr, extraArr ->
             @Suppress("UNCHECKED_CAST")
@@ -1680,6 +1967,8 @@ class StudyVaultRepository(private val database: AppDatabase) {
             val delPaperFolders = extraArr[2] as List<PaperFolderEntity>
             @Suppress("UNCHECKED_CAST")
             val delAiJobs = extraArr[3] as List<AiImportJobEntity>
+            @Suppress("UNCHECKED_CAST")
+            val delRefSheets = extraArr[4] as List<ReferenceSheetEntity>
 
             val allSubjectsMap = subjectDao.getAllSubjectsIncludingTrashSync().associateBy { it.id }
             val allTopicsMap = topicDao.getAllTopicsIncludingTrashSync().associateBy { it.id }
@@ -1798,6 +2087,17 @@ class StudyVaultRepository(private val database: AppDatabase) {
                 )
             }
 
+            // 10. Deleted Reference Sheets under ACTIVE subjects
+            delRefSheets.filter { it.subjectId !in delSubjectIds }.forEach { sheet ->
+                entriesBySubject.getOrPut(sheet.subjectId) { mutableListOf() }.add(
+                    TrashEntry.ReferenceSheetEntry(
+                        sheet = sheet,
+                        imageCount = sheet.getImagePaths().size,
+                        topicCount = if (sheet.allTopics) 0 else sheet.getTopicIds().size
+                    )
+                )
+            }
+
             entriesBySubject.map { (subjectId, entries) ->
                 val subj = allSubjectsMap[subjectId]
                 TrashSubjectGroup(
@@ -1821,7 +2121,19 @@ class StudyVaultRepository(private val database: AppDatabase) {
             noteDao.restoreNotesForSubject(subjectId)
             noteFolderDao.restoreFoldersForSubject(subjectId)
             noteDocumentDao.restoreDocumentsForSubject(subjectId)
+            referenceSheetDao.restoreSheetsForSubject(subjectId)
             aiImportDao.restoreJobsForSubject(subjectId)
+        }
+    }
+
+    suspend fun restoreReferenceSheet(sheetId: Long) {
+        database.withTransaction {
+            val sheet = referenceSheetDao.getSheetByIdIncludingTrashSync(sheetId) ?: return@withTransaction
+            val parentSubject = subjectDao.getSubjectByIdIncludingTrashSync(sheet.subjectId)
+            if (parentSubject?.deletedAt != null) {
+                subjectDao.restoreSubjectById(parentSubject.id)
+            }
+            referenceSheetDao.restoreSheetById(sheetId)
         }
     }
 
@@ -1983,16 +2295,27 @@ class StudyVaultRepository(private val database: AppDatabase) {
             }
         val notes = noteDao.getAllNotesIncludingTrashSync().filter { it.subjectId == subjectId }
         val noteAttPaths = notes.flatMap { it.getAttachments().map { att -> att.filePath } }
+        val notePicPaths = notes.flatMap { note ->
+            note.getPictureRelativePaths().mapNotNull { rel ->
+                NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath
+            }
+        }
         val docs = noteDocumentDao.getAllDocumentsIncludingTrashSync().filter { it.subjectId == subjectId }
         val docPaths = docs.flatMap { listOfNotNull(it.filePath, it.coverPath) }
         val papers = paperDao.getAllPapersIncludingTrashSync().filter { it.subjectId == subjectId }
         val paperPaths = papers.flatMap { listOfNotNull(it.paperPdfPath, it.memoPdfPath, it.coverPath) }
+        val refSheets = referenceSheetDao.getAllSheetsIncludingTrashSync().filter { it.subjectId == subjectId }
+        val refSheetPaths = refSheets.flatMap { sheet ->
+            sheet.getImagePaths().mapNotNull { rel ->
+                ReferenceSheetStorage.resolveSheetFile(context, rel)?.absolutePath
+            }
+        }
         val aiJobs = aiImportDao.getAllJobsIncludingTrashSync().filter { it.subjectId == subjectId }
 
         subjectDao.deleteSubjectById(subjectId)
 
         StorageManager.deletePathsIfUnreferenced(database, candidateQuestionPaths + topicQuestionPaths)
-        StorageManager.deleteDocumentFilesIfUnreferenced(database, noteAttPaths + docPaths + paperPaths)
+        StorageManager.deleteDocumentFilesIfUnreferenced(database, noteAttPaths + notePicPaths + docPaths + paperPaths + refSheetPaths, context)
         aiJobs.forEach { AiImportStorageManager.deleteJobDir(context, it.id) }
         docs.forEach { PdfPrefsManager.deleteDocumentPrefs(context, "doc_${it.id}") }
         notes.forEach { n ->
@@ -2003,20 +2326,32 @@ class StudyVaultRepository(private val database: AppDatabase) {
     suspend fun deleteNoteForever(context: Context, noteId: Long) {
         val note = noteDao.getNoteByIdIncludingTrashSync(noteId) ?: return
         val attPaths = note.getAttachments().map { it.filePath }
+        val picPaths = note.getPictureRelativePaths().mapNotNull { rel ->
+            NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath
+        }
         noteDao.deleteNoteById(noteId)
-        StorageManager.deleteDocumentFilesIfUnreferenced(database, attPaths)
+        StorageManager.deleteDocumentFilesIfUnreferenced(database, attPaths + picPaths, context)
         note.getAttachments().forEach { PdfPrefsManager.deleteDocumentPrefs(context, it.id) }
     }
 
     suspend fun deleteNoteDocumentForever(context: Context, documentId: Long) {
         val doc = noteDocumentDao.getDocumentByIdIncludingTrashSync(documentId) ?: return
         noteDocumentDao.deleteDocumentById(documentId)
-        StorageManager.deleteDocumentFilesIfUnreferenced(database, listOf(doc.filePath, doc.coverPath))
+        StorageManager.deleteDocumentFilesIfUnreferenced(database, listOf(doc.filePath, doc.coverPath), context)
         PdfPrefsManager.deleteDocumentPrefs(context, "doc_$documentId")
     }
 
     suspend fun deleteNoteFolderForever(folderId: Long) {
         noteFolderDao.deleteFolderById(folderId)
+    }
+
+    suspend fun deleteReferenceSheetForever(context: Context, sheetId: Long) {
+        val sheet = referenceSheetDao.getSheetByIdIncludingTrashSync(sheetId) ?: return
+        val candidatePaths = sheet.getImagePaths().mapNotNull { rel ->
+            ReferenceSheetStorage.resolveSheetFile(context, rel)?.absolutePath
+        }
+        referenceSheetDao.deleteSheetById(sheetId)
+        StorageManager.deleteDocumentFilesIfUnreferenced(database, candidatePaths, context)
     }
 
     suspend fun deleteAiJobForever(context: Context, jobId: Long) {
@@ -2029,12 +2364,23 @@ class StudyVaultRepository(private val database: AppDatabase) {
         val trashedNotes = noteDao.getAllNotesIncludingTrashSync().filter { it.deletedAt != null }
         val trashedDocs = noteDocumentDao.getAllDocumentsIncludingTrashSync().filter { it.deletedAt != null }
         val trashedPapers = paperDao.getAllPapersIncludingTrashSync().filter { it.deletedAt != null }
+        val trashedRefSheets = referenceSheetDao.getAllSheetsIncludingTrashSync().filter { it.deletedAt != null }
         val trashedAiJobs = aiImportDao.getAllJobsIncludingTrashSync().filter { it.deletedAt != null }
 
         val qPaths = trashedQuestions.flatMap { listOfNotNull(it.questionImagePath, it.answerImagePath) }
         val docPaths = trashedDocs.flatMap { listOfNotNull(it.filePath, it.coverPath) } +
             trashedNotes.flatMap { it.getAttachments().map { att -> att.filePath } } +
-            trashedPapers.flatMap { listOfNotNull(it.paperPdfPath, it.memoPdfPath, it.coverPath) }
+            trashedNotes.flatMap { n ->
+                n.getPictureRelativePaths().mapNotNull { rel ->
+                    NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath
+                }
+            } +
+            trashedPapers.flatMap { listOfNotNull(it.paperPdfPath, it.memoPdfPath, it.coverPath) } +
+            trashedRefSheets.flatMap { s ->
+                s.getImagePaths().mapNotNull { rel ->
+                    ReferenceSheetStorage.resolveSheetFile(context, rel)?.absolutePath
+                }
+            }
 
         database.withTransaction {
             aiImportDao.deleteAllTrashedJobs()
@@ -2044,12 +2390,13 @@ class StudyVaultRepository(private val database: AppDatabase) {
             noteDocumentDao.deleteAllTrashedDocuments()
             noteFolderDao.deleteAllTrashedFolders()
             noteDao.deleteAllTrashedNotes()
+            referenceSheetDao.deleteAllTrashedSheets()
             topicDao.deleteAllTrashedTopics()
             subjectDao.deleteAllTrashedSubjects()
         }
 
         StorageManager.deletePathsIfUnreferenced(database, qPaths)
-        StorageManager.deleteDocumentFilesIfUnreferenced(database, docPaths)
+        StorageManager.deleteDocumentFilesIfUnreferenced(database, docPaths, context)
         trashedAiJobs.forEach { AiImportStorageManager.deleteJobDir(context, it.id) }
         trashedDocs.forEach { PdfPrefsManager.deleteDocumentPrefs(context, "doc_${it.id}") }
         trashedNotes.forEach { n ->

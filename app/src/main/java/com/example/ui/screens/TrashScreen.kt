@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.repository.TrashEntry
 import com.example.data.repository.TrashSubjectGroup
+import com.example.data.util.ReferenceSheetStorage
 import com.example.data.util.StorageManager
 import com.example.ui.components.EmptyStateView
 import com.example.ui.theme.AppIcons
@@ -80,6 +82,7 @@ fun TrashScreen(
     onRestoreDocument: (Long) -> Unit,
     onRestoreFolder: (Long) -> Unit,
     onRestoreAiJob: (Long) -> Unit = {},
+    onRestoreReferenceSheet: (Long) -> Unit = {},
     onDeleteSubjectForever: (Long) -> Unit,
     onDeleteTopicForever: (Long) -> Unit,
     onDeleteQuestionForever: (Long) -> Unit,
@@ -89,6 +92,7 @@ fun TrashScreen(
     onDeleteDocumentForever: (Long) -> Unit,
     onDeleteFolderForever: (Long) -> Unit,
     onDeleteAiJobForever: (Long) -> Unit = {},
+    onDeleteReferenceSheetForever: (Long) -> Unit = {},
     onEmptyTrash: () -> Unit
 ) {
     BackHandler { onBack() }
@@ -235,6 +239,7 @@ fun TrashScreen(
                                     is TrashEntry.DocumentEntry -> onRestoreDocument(entry.document.id)
                                     is TrashEntry.FolderEntry -> onRestoreFolder(entry.folder.id)
                                     is TrashEntry.AiJobEntry -> onRestoreAiJob(entry.job.id)
+                                    is TrashEntry.ReferenceSheetEntry -> onRestoreReferenceSheet(entry.sheet.id)
                                 }
                             },
                             onDeleteForever = { pendingDeleteForever = entry }
@@ -271,6 +276,7 @@ fun TrashScreen(
                             is TrashEntry.DocumentEntry -> onDeleteDocumentForever(entry.document.id)
                             is TrashEntry.FolderEntry -> onDeleteFolderForever(entry.folder.id)
                             is TrashEntry.AiJobEntry -> onDeleteAiJobForever(entry.job.id)
+                            is TrashEntry.ReferenceSheetEntry -> onDeleteReferenceSheetForever(entry.sheet.id)
                         }
                         pendingDeleteForever = null
                     },
@@ -423,10 +429,14 @@ private fun TrashEntryCard(
 
 @Composable
 private fun TrashThumbnailOrIcon(entry: TrashEntry) {
+    val context = LocalContext.current
     val thumbFile: File? = when (entry) {
         is TrashEntry.QuestionEntry -> entry.question.questionImagePath?.let { File(it) }?.takeIf { it.exists() }
         is TrashEntry.PaperEntry -> entry.paper.coverPath?.let { File(it) }?.takeIf { it.exists() }
         is TrashEntry.DocumentEntry -> entry.document.coverPath?.let { File(it) }?.takeIf { it.exists() }
+        is TrashEntry.ReferenceSheetEntry -> entry.sheet.getImagePaths().firstOrNull()?.let { rel ->
+            ReferenceSheetStorage.resolveSheetFile(context, rel)
+        }?.takeIf { it.exists() }
         else -> null
     }
     if (thumbFile != null) {
@@ -449,6 +459,7 @@ private fun TrashThumbnailOrIcon(entry: TrashEntry) {
             is TrashEntry.DocumentEntry -> Triple(AppIcons.Pdf, DangerRed.copy(alpha = 0.12f), DangerRed)
             is TrashEntry.FolderEntry -> Triple(AppIcons.Folder, WarmAmber.copy(alpha = 0.16f), WarmAmber)
             is TrashEntry.AiJobEntry -> Triple(AppIcons.AiSparkle, TealContainer, DeepTeal)
+            is TrashEntry.ReferenceSheetEntry -> Triple(AppIcons.Functions, TealContainer, DeepTeal)
         }
         Box(
             modifier = Modifier
@@ -472,6 +483,7 @@ private fun describeEntryTitle(entry: TrashEntry): String = when (entry) {
     is TrashEntry.DocumentEntry -> entry.document.displayName
     is TrashEntry.FolderEntry -> "Folder: ${entry.folder.name}"
     is TrashEntry.AiJobEntry -> "AI job: ${entry.job.promptText}"
+    is TrashEntry.ReferenceSheetEntry -> "Reference sheet: ${entry.sheet.name}"
 }
 
 private fun describeEntrySubtitle(entry: TrashEntry): String = when (entry) {
@@ -492,4 +504,6 @@ private fun describeEntrySubtitle(entry: TrashEntry): String = when (entry) {
     is TrashEntry.DocumentEntry -> "${entry.document.pageCount} p · ${StorageManager.formatBytes(entry.document.sizeBytes)}"
     is TrashEntry.FolderEntry -> "Notes folder"
     is TrashEntry.AiJobEntry -> "In ${entry.topicName} · ${entry.paperCount} ${if (entry.paperCount == 1) "paper" else "papers"}"
+    is TrashEntry.ReferenceSheetEntry -> "${entry.imageCount} ${if (entry.imageCount == 1) "image" else "images"} · " +
+        if (entry.sheet.allTopics) "All topics" else "${entry.topicCount} topics"
 }

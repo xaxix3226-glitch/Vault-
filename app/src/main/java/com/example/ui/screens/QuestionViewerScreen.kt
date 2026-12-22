@@ -111,7 +111,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import com.example.data.local.entity.QuestionEntity
+import com.example.data.local.entity.ReferenceSheetEntity
 import com.example.data.local.entity.TopicEntity
+import com.example.data.repository.QuestionCompletionSummary
 import com.example.data.repository.QuestionTrimUndoState
 import com.example.data.util.AppearanceSettings
 import com.example.data.util.DeviceCapabilityUtils
@@ -130,9 +132,13 @@ import com.example.ui.components.EditQuestionLabelAndMarksDialog
 import com.example.ui.components.EditQuestionLabelDialog
 import com.example.ui.components.EditQuestionMarksDialog
 import com.example.ui.components.FloatingExamTimer
+import com.example.ui.components.FloatingReferenceSheetPanel
 import com.example.ui.components.FullScreenZoomViewer
+import com.example.ui.components.MemoMarkDoneFooter
 import com.example.ui.components.MoveQuestionTopicDialog
+import com.example.ui.components.QuestionDoneChip
 import com.example.ui.components.QuestionShareDialog
+import com.example.ui.components.ReferenceSheetPickerDialog
 import com.example.ui.components.StrandImageDisplay
 import com.example.ui.components.TimerResultCardDialog
 import com.example.ui.components.TrimSavedQuestionDialog
@@ -183,6 +189,11 @@ fun QuestionViewerScreen(
     onBack: () -> Unit,
     onToggleFavourite: (QuestionEntity) -> Unit,
     onToggleRevisit: (QuestionEntity) -> Unit = {},
+    completionSummaries: Map<Long, QuestionCompletionSummary> = emptyMap(),
+    onMarkQuestionDone: suspend (Long) -> Long = { -1L },
+    onUndoMarkQuestionDone: (questionId: Long, completionId: Long) -> Unit = { _, _ -> },
+    referenceSheets: List<ReferenceSheetEntity> = emptyList(),
+    onUpdateReferenceSheetIndex: (sheetId: Long, newIndex: Int) -> Unit = { _, _ -> },
     onAttachAnswer: (questionId: Long) -> Unit = {},
     onAttachTextAnswer: (questionId: Long) -> Unit = {},
     onEditTextQuestion: (questionId: Long) -> Unit = {},
@@ -355,7 +366,17 @@ fun QuestionViewerScreen(
     var movingTopic by remember { mutableStateOf(false) }
     var confirmingDelete by remember { mutableStateOf(false) }
     var addingAnswerQuestionId by remember { mutableStateOf<Long?>(null) }
+    var activeReferenceSheetId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showReferenceSheetPicker by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val currentCompletionSummary = completionSummaries[currentQuestion.id] ?: QuestionCompletionSummary()
+    val applicableReferenceSheets = remember(referenceSheets, currentQuestion.topicId) {
+        referenceSheets.filter { it.matchesTopic(currentQuestion.topicId) && it.getImagePaths().isNotEmpty() }
+    }
+    val activeReferenceSheet = remember(referenceSheets, activeReferenceSheetId) {
+        referenceSheets.firstOrNull { it.id == activeReferenceSheetId && it.getImagePaths().isNotEmpty() }
+    }
 
     LaunchedEffect(currentQuestion.id) {
         onQuestionOpened(currentQuestion)
@@ -617,6 +638,23 @@ fun QuestionViewerScreen(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false }
                         ) {
+                            if (applicableReferenceSheets.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Reference sheets") },
+                                    leadingIcon = {
+                                        Icon(AppIcons.Functions, contentDescription = null, tint = DeepTeal)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        if (applicableReferenceSheets.size == 1) {
+                                            activeReferenceSheetId = applicableReferenceSheets.first().id
+                                        } else {
+                                            showReferenceSheetPicker = true
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("viewer_menu_reference_sheets")
+                                )
+                            }
                             currentQuestion.timeTakenSeconds?.let { seconds ->
                                 DropdownMenuItem(
                                     text = {
@@ -942,6 +980,29 @@ fun QuestionViewerScreen(
                             }
                         }
                     }
+
+                    MemoMarkDoneFooter(
+                        questionId = currentQuestion.id,
+                        summary = currentCompletionSummary,
+                        onMarkDoneClick = {
+                            val targetQId = currentQuestion.id
+                            scope.launch {
+                                val newCompletionId = onMarkQuestionDone(targetQId)
+                                if (newCompletionId > 0L) {
+                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                    val action = snackbarHostState.showSnackbar(
+                                        message = "Marked as done",
+                                        actionLabel = "Undo",
+                                        duration = SnackbarDuration.Short
+                                    )
+                                    if (action == SnackbarResult.ActionPerformed) {
+                                        onUndoMarkQuestionDone(targetQId, newCompletionId)
+                                    }
+                                }
+                            }
+                        },
+                        buttonTestTag = "viewer_mark_done_button"
+                    )
                 }
             }
 
@@ -994,6 +1055,21 @@ fun QuestionViewerScreen(
             }
         }
 
+        // Green "Done" chip at the top of the question card when valid marks exist
+        if (currentCompletionSummary.validCount > 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(12.dp)
+            ) {
+                QuestionDoneChip(
+                    summary = currentCompletionSummary,
+                    modifier = Modifier.testTag("viewer_done_chip")
+                )
+            }
+        }
+
         // Floating Exam Timer overlaid above scrolling content (always visible once started)
         if (timerPreferences.showTimerOnQuestions || isTimerActiveOnThisQuestion) {
             FloatingExamTimer(
@@ -1017,12 +1093,32 @@ fun QuestionViewerScreen(
             )
         }
 
+        // Non-modal movable & zoomable Reference Sheet Panel (stays open when stepping between questions)
+        if (activeReferenceSheet != null) {
+            FloatingReferenceSheetPanel(
+                sheet = activeReferenceSheet,
+                onClose = { activeReferenceSheetId = null },
+                onPageChanged = onUpdateReferenceSheetIndex
+            )
+        }
+
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(16.dp)
+        )
+    }
+
+    if (showReferenceSheetPicker && applicableReferenceSheets.isNotEmpty()) {
+        ReferenceSheetPickerDialog(
+            sheets = applicableReferenceSheets,
+            onSelectSheet = { sheet ->
+                showReferenceSheetPicker = false
+                activeReferenceSheetId = sheet.id
+            },
+            onDismiss = { showReferenceSheetPicker = false }
         )
     }
 

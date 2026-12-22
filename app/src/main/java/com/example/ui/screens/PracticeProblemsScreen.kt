@@ -59,7 +59,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.runtime.mutableStateListOf
@@ -174,142 +173,128 @@ fun PracticeProblemsScreen(
             )
         }
     ) { innerPadding ->
-        BoxWithConstraints(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .testTag("topics_list"),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 88.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            val isWideLayout = maxWidth >= 600.dp
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("topics_list"),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 88.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Topics (${topics.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (canDragReorder) {
                         Text(
-                            text = "Topics (${topics.size})",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
+                            text = "Drag handle to reorder",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (canDragReorder) {
-                            Text(
-                                text = "Drag handle to reorder",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                     }
                 }
+            }
 
-                if (topics.isEmpty()) {
-                    item {
-                        EmptyStateView(
-                            icon = Icons.Default.Category,
-                            title = "No Topics Created",
-                            message = "Break down \"$subjectName\" into study units (e.g. chapters, concepts, problem types) to practice questions.",
-                            actionLabel = "Add a topic",
-                            onActionClick = { showAddDialog = true },
-                            secondaryActionLabel = "Import a paper",
-                            onSecondaryActionClick = onImportPaper
-                        )
-                    }
-                } else {
-                    val columnCount = if (isWideLayout) 2 else 1
-                    val rows = orderedTopics.toList().chunked(columnCount)
-                    itemsIndexed(
-                        items = rows,
-                        key = { _, row -> row.joinToString("_") { it.id.toString() } }
-                    ) { _, rowItems ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            rowItems.forEach { topic ->
-                                val isDragging = draggingTopicId == topic.id
-                                val updatedBounds = rememberUpdatedState(cardBoundsMap.toMap())
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .zIndex(if (isDragging) 1f else 0f)
-                                        .graphicsLayer {
-                                            if (isDragging) {
-                                                translationX = dragTranslation.x
-                                                translationY = dragTranslation.y
-                                                scaleX = 1.02f
-                                                scaleY = 1.02f
-                                            }
-                                        }
-                                        .onGloballyPositioned { coords ->
-                                            cardBoundsMap[topic.id] = coords.boundsInParent()
-                                        }
-                                ) {
-                                    TopicCard(
-                                        topic = topic,
-                                        stats = topicPracticeStats[topic.id] ?: TopicPracticeStats(),
-                                        canReorder = canDragReorder,
-                                        isDragging = isDragging,
-                                        dragHandleModifier = if (canDragReorder) {
-                                            Modifier.pointerInput(topic.id) {
-                                                detectDragGestures(
-                                                    onDragStart = {
-                                                        draggingTopicId = topic.id
-                                                        dragTranslation = Offset.Zero
-                                                    },
-                                                    onDragCancel = {
-                                                        draggingTopicId = null
-                                                        dragTranslation = Offset.Zero
-                                                    },
-                                                    onDragEnd = {
-                                                        val finalOrder = orderedTopics.map { it.id }
-                                                        draggingTopicId = null
-                                                        dragTranslation = Offset.Zero
-                                                        if (finalOrder.isNotEmpty()) {
-                                                            onReorderTopics(finalOrder)
-                                                        }
-                                                    },
-                                                    onDrag = { change, dragAmount ->
-                                                        change.consume()
-                                                        dragTranslation += dragAmount
-                                                        val currentIdx = orderedTopics.indexOfFirst { it.id == topic.id }
-                                                        val bounds = updatedBounds.value[topic.id]
-                                                        if (currentIdx >= 0 && bounds != null) {
-                                                            val draggedCenter = bounds.center + dragTranslation
-                                                            val target = updatedBounds.value.entries.firstOrNull { (otherId, otherRect) ->
-                                                                otherId != topic.id && otherRect.contains(draggedCenter)
-                                                            }
-                                                            if (target != null) {
-                                                                val targetIdx = orderedTopics.indexOfFirst { it.id == target.key }
-                                                                if (targetIdx >= 0 && targetIdx != currentIdx) {
-                                                                    val moved = orderedTopics.removeAt(currentIdx)
-                                                                    orderedTopics.add(targetIdx, moved)
-                                                                    dragTranslation -= (target.value.center - bounds.center)
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                )
-                                            }
-                                        } else {
-                                            Modifier
-                                        },
-                                        onClick = { onTopicClick(topic) },
-                                        onEdit = { editingTopic = topic },
-                                        onDelete = { pendingDeleteTopicTarget = topic }
-                                    )
+            if (topics.isEmpty()) {
+                item {
+                    EmptyStateView(
+                        icon = Icons.Default.Category,
+                        title = "No Topics Created",
+                        message = "Break down \"$subjectName\" into study units (e.g. chapters, concepts, problem types) to practice questions.",
+                        actionLabel = "Add a topic",
+                        onActionClick = { showAddDialog = true },
+                        secondaryActionLabel = "Import a paper",
+                        onSecondaryActionClick = onImportPaper
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = orderedTopics.toList(),
+                    key = { _, topic -> topic.id }
+                ) { _, topic ->
+                    val isDragging = draggingTopicId == topic.id
+                    val updatedBounds = rememberUpdatedState(cardBoundsMap.toMap())
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .zIndex(if (isDragging) 1f else 0f)
+                            .graphicsLayer {
+                                if (isDragging) {
+                                    translationY = dragTranslation.y
+                                    scaleX = 1.02f
+                                    scaleY = 1.02f
                                 }
                             }
-                            if (columnCount == 2 && rowItems.size == 1) {
-                                Spacer(modifier = Modifier.weight(1f))
+                            .onGloballyPositioned { coords ->
+                                cardBoundsMap[topic.id] = coords.boundsInParent()
                             }
-                        }
+                    ) {
+                        TopicCard(
+                            topic = topic,
+                            stats = topicPracticeStats[topic.id] ?: TopicPracticeStats(),
+                            canReorder = canDragReorder,
+                            isDragging = isDragging,
+                            dragHandleModifier = if (canDragReorder) {
+                                Modifier.pointerInput(topic.id) {
+                                    detectDragGestures(
+                                        onDragStart = {
+                                            draggingTopicId = topic.id
+                                            dragTranslation = Offset.Zero
+                                        },
+                                        onDragCancel = {
+                                            draggingTopicId = null
+                                            dragTranslation = Offset.Zero
+                                        },
+                                        onDragEnd = {
+                                            val finalOrder = orderedTopics.map { it.id }
+                                            draggingTopicId = null
+                                            dragTranslation = Offset.Zero
+                                            if (finalOrder.isNotEmpty()) {
+                                                onReorderTopics(finalOrder)
+                                            }
+                                        },
+                                        onDrag = { change, dragAmount ->
+                                            change.consume()
+                                            dragTranslation += dragAmount
+                                            val currentIdx = orderedTopics.indexOfFirst { it.id == topic.id }
+                                            val bounds = updatedBounds.value[topic.id]
+                                            if (currentIdx >= 0 && bounds != null) {
+                                                val draggedCenter = Offset(bounds.center.x, bounds.center.y + dragTranslation.y)
+                                                val target = updatedBounds.value.entries.firstOrNull { (otherId, otherRect) ->
+                                                    otherId != topic.id &&
+                                                        otherRect.contains(draggedCenter) &&
+                                                        orderedTopics.any { it.id == otherId }
+                                                }
+                                                if (target != null) {
+                                                    val targetIdx = orderedTopics.indexOfFirst { it.id == target.key }
+                                                    if (targetIdx >= 0 && targetIdx != currentIdx) {
+                                                        val moved = orderedTopics.removeAt(currentIdx)
+                                                        orderedTopics.add(targetIdx, moved)
+                                                        dragTranslation = Offset(
+                                                            dragTranslation.x,
+                                                            dragTranslation.y - (target.value.center.y - bounds.center.y)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            },
+                            onClick = { onTopicClick(topic) },
+                            onEdit = { editingTopic = topic },
+                            onDelete = { pendingDeleteTopicTarget = topic }
+                        )
                     }
                 }
             }
@@ -402,7 +387,7 @@ private fun TopicCard(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 10.dp, vertical = 14.dp),
+                    .padding(start = if (canReorder) 2.dp else 10.dp, end = 8.dp, top = 14.dp, bottom = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (canReorder) {
@@ -419,7 +404,6 @@ private fun TopicCard(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(modifier = Modifier.width(4.dp))
                 }
 
                 Surface(
@@ -439,7 +423,7 @@ private fun TopicCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(10.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -448,7 +432,9 @@ private fun TopicCard(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("topic_name_${topic.id}")
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(

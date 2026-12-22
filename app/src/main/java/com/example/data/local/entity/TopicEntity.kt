@@ -27,5 +27,7 @@ data class TopicEntity(
     val name: String,
     val color: Long = 0xFF0F766E,
     val deletedAt: Long? = null,
-    val sortOrder: Int = 0
+    val sortOrder: Int = 0,
+    val lastQuestionId: Long? = null,
+    val lastOpenedAt: Long? = null
 )

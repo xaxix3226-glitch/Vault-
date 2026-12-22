@@ -17,8 +17,11 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 enum class EnhanceFilter {
@@ -415,66 +418,335 @@ object ImageProcessingUtils {
     }
 
     /**
-     * Auto-trims blank white/near-white margins at top, bottom, left, and right of a bitmap.
-     * Scans every pixel so thin lines/fraction bars at edges are never clipped.
+     * Normalized vertical band [0f..1f] representing a protected text line or visual region.
+     */
+    data class PageBand(
+        val top: Float,
+        val bottom: Float
+    )
+
+    /**
+     * Result of computing outer trim margins for a page or cropped slice via [trimWhiteMargins] / [computeTrimBounds].
+     */
+    data class TrimBounds(
+        val leftPx: Int,
+        val topPx: Int,
+        val rightPx: Int,
+        val bottomPx: Int,
+        val topFraction: Float,
+        val bottomFraction: Float,
+        val isUncertain: Boolean = false,
+        val uncertainReason: String? = null
+    )
+
+    /**
+     * Returns true only for real dark ink (or clearly saturated diagram/annotation color),
+     * ignoring white backgrounds and light-grey watermarks.
+     */
+    fun isDarkInkPixel(
+        px: Int,
+        darkThreshold: Int = 175,
+        chromaThreshold: Int = 45
+    ): Boolean {
+        val a = (px ushr 24) and 0xFF
+        if (a <= 40) return false
+        val r = (px ushr 16) and 0xFF
+        val g = (px ushr 8) and 0xFF
+        val b = px and 0xFF
+        val lum = (r * 299 + g * 587 + b * 114) / 1000
+        if (lum <= darkThreshold) return true
+        val cMax = max(r, max(g, b))
+        val cMin = min(r, min(g, b))
+        return (cMax - cMin) >= chromaThreshold && lum < 225
+    }
+
+    /**
+     * Computes outer trim bounds using dark-pixel ink detection (ignoring light grey watermarks),
+     * known line/visual-region positions ([protectedBands]), optional start/end limits, and
+     * header/footer exclusion bands. Never trims internal gaps.
+     *
+     * When [enforceSafetyCheck] is true and trimming would cut into protected content, remove
+     * more than a small fraction of non-junk ink inside the allowed question window, or produce
+     * an implausibly small region, returns untrimmed bounds with `isUncertain = true` and
+     * `uncertainReason = "Check trim"`.
+     */
+    fun computeTrimBounds(
+        source: Bitmap,
+        whiteThreshold: Int = 242,
+        paddingPx: Int = 12,
+        darkThreshold: Int = 175,
+        minAllowedTopFraction: Float = 0f,
+        maxAllowedBottomFraction: Float = 1f,
+        excludedHeaderBottomFraction: Float = 0f,
+        excludedFooterTopFraction: Float = 1f,
+        protectedBands: List<PageBand> = emptyList(),
+        enforceSafetyCheck: Boolean = false
+    ): TrimBounds {
+        val w = source.width
+        val h = source.height
+        val fullBounds = TrimBounds(0, 0, w, h, 0f, 1f)
+        if (w < 24 || h < 24) return fullBounds
+
+        val safeDarkThreshold = min(darkThreshold, whiteThreshold - 1).coerceIn(60, 235)
+        val safePadding = paddingPx.coerceAtLeast(0)
+
+        return try {
+            val pixels = IntArray(w * h)
+            source.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            val rowInkCounts = IntArray(h)
+            val rowMinX = IntArray(h) { w }
+            val rowMaxX = IntArray(h) { -1 }
+
+            var y = 0
+            while (y < h) {
+                val rowOffset = y * w
+                var count = 0
+                var rMinX = w
+                var rMaxX = -1
+                var x = 0
+                while (x < w) {
+                    val px = pixels[rowOffset + x]
+                    if (isDarkInkPixel(px, darkThreshold = safeDarkThreshold)) {
+                        count++
+                        if (x < rMinX) rMinX = x
+                        if (x > rMaxX) rMaxX = x
+                    }
+                    x++
+                }
+                rowInkCounts[y] = count
+                rowMinX[y] = rMinX
+                rowMaxX[y] = rMaxX
+                y++
+            }
+
+            // Use small minimum dark-pixel count per row for full-width scans to skip single-pixel specks,
+            // while still preserving thin fraction bars, diagram borders, and "[10]" marks.
+            val minInkPerRow = if (w >= 300) 2 else 1
+
+            val effectiveMinTopFrac = max(minAllowedTopFraction.coerceIn(0f, 1f), excludedHeaderBottomFraction.coerceIn(0f, 1f))
+            val effectiveMaxBottomFrac = min(maxAllowedBottomFraction.coerceIn(0f, 1f), excludedFooterTopFraction.coerceIn(0f, 1f))
+            val hasWindowConstraint = effectiveMinTopFrac > 0.001f || effectiveMaxBottomFrac < 0.999f
+
+            val searchTopPx = floor(effectiveMinTopFrac * h).toInt().coerceIn(0, h - 1)
+            val searchBottomPx = (ceil(effectiveMaxBottomFrac * h).toInt() - 1).coerceIn(0, h - 1)
+
+            if (hasWindowConstraint && searchBottomPx <= searchTopPx + 12) {
+                return if (enforceSafetyCheck) {
+                    TrimBounds(0, 0, w, h, 0f, 1f, isUncertain = true, uncertainReason = "Check trim")
+                } else {
+                    fullBounds
+                }
+            }
+
+            // Find outer dark-ink rows inside the allowed window (never removes internal gaps)
+            val rowHasContent = BooleanArray(h)
+            var minInkY = -1
+            var maxInkY = -1
+            var minX = w
+            var maxX = -1
+            var totalWindowInk = 0L
+
+            for (row in searchTopPx..searchBottomPx) {
+                val c = rowInkCounts[row]
+                val hasContent = c >= minInkPerRow || (c >= 1 && (
+                    (row > searchTopPx && rowInkCounts[row - 1] >= minInkPerRow) ||
+                        (row < searchBottomPx && rowInkCounts[row + 1] >= minInkPerRow)
+                    ))
+                rowHasContent[row] = hasContent
+                if (hasContent) {
+                    totalWindowInk += c.toLong()
+                    if (minInkY == -1) minInkY = row
+                    maxInkY = row
+                    if (rowMinX[row] < minX) minX = rowMinX[row]
+                    if (rowMaxX[row] > maxX) maxX = rowMaxX[row]
+                }
+            }
+
+            // Incorporate protected PDF/OCR line boxes and visual regions (diagrams, tables, "[10]" marks)
+            val validProtected = protectedBands
+                .filter { it.bottom > it.top && it.bottom > 0f && it.top < 1f }
+            val protectedTopPx = if (validProtected.isNotEmpty()) {
+                validProtected.minOf { floor(it.top.coerceIn(0f, 1f) * h).toInt() }.coerceIn(0, h - 1)
+            } else -1
+            val protectedBottomPx = if (validProtected.isNotEmpty()) {
+                validProtected.maxOf { ceil(it.bottom.coerceIn(0f, 1f) * h).toInt() - 1 }.coerceIn(0, h - 1)
+            } else -1
+
+            if (minInkY == -1 || maxInkY == -1) {
+                if (validProtected.isNotEmpty() || hasWindowConstraint) {
+                    val safeTopPx = when {
+                        protectedTopPx >= 0 -> (min(protectedTopPx, searchBottomPx) - safePadding)
+                            .coerceAtLeast(floor(excludedHeaderBottomFraction.coerceIn(0f, 1f) * h).toInt())
+                            .coerceIn(0, h - 1)
+                        else -> searchTopPx
+                    }
+                    val safeBottomPx = when {
+                        protectedBottomPx >= 0 -> (max(protectedBottomPx, searchTopPx) + safePadding + 1)
+                            .coerceAtMost(ceil(excludedFooterTopFraction.coerceIn(0f, 1f) * h).toInt())
+                            .coerceIn(safeTopPx + 1, h)
+                        else -> (searchBottomPx + 1).coerceIn(safeTopPx + 1, h)
+                    }
+                    val fallbackTopFrac = (safeTopPx.toFloat() / h.toFloat()).coerceIn(0f, 0.985f)
+                    val fallbackBottomFrac = (safeBottomPx.toFloat() / h.toFloat()).coerceIn((fallbackTopFrac + 0.01f).coerceAtMost(1f), 1f)
+                    return TrimBounds(
+                        leftPx = 0,
+                        topPx = safeTopPx,
+                        rightPx = w,
+                        bottomPx = safeBottomPx,
+                        topFraction = fallbackTopFrac,
+                        bottomFraction = fallbackBottomFrac,
+                        isUncertain = false,
+                        uncertainReason = null
+                    )
+                }
+                // Truly blank/unreadable scan with no PDF/OCR line positions
+                return if (enforceSafetyCheck) {
+                    TrimBounds(0, 0, w, h, 0f, 1f, isUncertain = true, uncertainReason = "Check trim")
+                } else {
+                    fullBounds
+                }
+            }
+
+            val excludedHeaderPx = floor(excludedHeaderBottomFraction.coerceIn(0f, 1f) * h).toInt().coerceIn(0, h - 1)
+            val excludedFooterPx = (ceil(excludedFooterTopFraction.coerceIn(0f, 1f) * h).toInt() - 1).coerceIn(0, h - 1)
+
+            var contentTopPx = minInkY
+            var contentBottomPx = maxInkY
+            if (protectedTopPx >= 0 && protectedBottomPx >= protectedTopPx) {
+                // Never clip protected question lines / diagrams / marks outside repeating header/footer junk
+                val clampedProtTop = protectedTopPx.coerceAtLeast(excludedHeaderPx)
+                val clampedProtBottom = protectedBottomPx.coerceAtMost(excludedFooterPx)
+                if (clampedProtBottom >= clampedProtTop) {
+                    contentTopPx = min(contentTopPx, clampedProtTop)
+                    contentBottomPx = max(contentBottomPx, clampedProtBottom)
+                }
+            }
+
+            val lowerTopFloor = if (minAllowedTopFraction > 0.001f) {
+                max(0, floor(effectiveMinTopFrac * h).toInt() - safePadding)
+            } else 0
+            val upperBottomCap = if (maxAllowedBottomFraction < 0.999f) {
+                min(h, ceil(effectiveMaxBottomFrac * h).toInt() + safePadding)
+            } else h
+
+            val top = (contentTopPx - safePadding).coerceIn(lowerTopFloor, h - 1)
+            val bottom = (contentBottomPx + safePadding + 1).coerceIn(top + 1, upperBottomCap.coerceAtLeast(top + 1))
+            val left = (minX - safePadding).coerceIn(0, w - 1)
+            val right = (maxX + safePadding + 1).coerceIn(left + 1, w)
+
+            if (enforceSafetyCheck) {
+                // 1. Check if trimmed-out content rows INSIDE the allowed non-junk window still have meaningful dark ink
+                var trimmedOutWindowInk = 0L
+                val topLimit = min(top, searchBottomPx + 1)
+                for (row in searchTopPx until topLimit) {
+                    if (rowHasContent[row]) {
+                        trimmedOutWindowInk += rowInkCounts[row].toLong()
+                    }
+                }
+                val botStart = max(bottom, searchTopPx)
+                for (row in botStart..searchBottomPx) {
+                    if (rowHasContent[row]) {
+                        trimmedOutWindowInk += rowInkCounts[row].toLong()
+                    }
+                }
+                val cutInkFraction = if (totalWindowInk > 0L) {
+                    trimmedOutWindowInk.toFloat() / totalWindowInk.toFloat()
+                } else 0f
+
+                // 2. Check if any protected question line/diagram/table outside repeating header/footer junk would be clipped
+                val clipsProtectedTop = protectedTopPx >= 0 &&
+                    protectedTopPx >= excludedHeaderPx &&
+                    top > protectedTopPx + 2
+                val clipsProtectedBottom = protectedBottomPx >= 0 &&
+                    protectedBottomPx <= excludedFooterPx &&
+                    bottom < protectedBottomPx - 2
+
+                // 3. Check if the trimmed height collapsed into a tiny sliver (do NOT flag valid 1-2 line cuts)
+                val protectedSpanPx = if (protectedTopPx >= 0 && protectedBottomPx >= protectedTopPx) {
+                    protectedBottomPx - protectedTopPx + 1
+                } else 0
+                val collapsed = (bottom - top) < 18 && (validProtected.isNotEmpty() || totalWindowInk > w.toLong()) ||
+                    (protectedSpanPx >= 36 && (bottom - top) < (protectedSpanPx * 0.6f).toInt())
+
+                if (cutInkFraction > 0.03f || clipsProtectedTop || clipsProtectedBottom || collapsed) {
+                    return TrimBounds(
+                        leftPx = 0,
+                        topPx = 0,
+                        rightPx = w,
+                        bottomPx = h,
+                        topFraction = 0f,
+                        bottomFraction = 1f,
+                        isUncertain = true,
+                        uncertainReason = "Check trim"
+                    )
+                }
+            }
+
+            val topFrac = (top.toFloat() / h.toFloat()).coerceIn(0f, 0.985f)
+            val bottomFrac = (bottom.toFloat() / h.toFloat()).coerceIn((topFrac + 0.01f).coerceAtMost(1f), 1f)
+            TrimBounds(
+                leftPx = left,
+                topPx = top,
+                rightPx = right,
+                bottomPx = bottom,
+                topFraction = topFrac,
+                bottomFraction = bottomFrac,
+                isUncertain = false,
+                uncertainReason = null
+            )
+        } catch (_: Exception) {
+            if (enforceSafetyCheck) {
+                TrimBounds(0, 0, w, h, 0f, 1f, isUncertain = true, uncertainReason = "Check trim")
+            } else {
+                fullBounds
+            }
+        }
+    }
+
+    /**
+     * Auto-trims blank margins (ignoring light grey watermarks) at top, bottom, left, and right
+     * of a bitmap while preserving a ~12px safety margin around dark ink and never removing
+     * internal gaps.
      */
     fun trimWhiteMargins(
         source: Bitmap,
         whiteThreshold: Int = 242,
-        paddingPx: Int = 10
+        paddingPx: Int = 12,
+        darkThreshold: Int = 175,
+        minAllowedTopFraction: Float = 0f,
+        maxAllowedBottomFraction: Float = 1f,
+        excludedHeaderBottomFraction: Float = 0f,
+        excludedFooterTopFraction: Float = 1f,
+        protectedBands: List<PageBand> = emptyList()
     ): Bitmap {
         val w = source.width
         val h = source.height
         if (w < 24 || h < 24) return source
 
         return try {
-            val pixels = IntArray(w * h)
-            source.getPixels(pixels, 0, w, 0, 0, w, h)
+            val bounds = computeTrimBounds(
+                source = source,
+                whiteThreshold = whiteThreshold,
+                paddingPx = paddingPx,
+                darkThreshold = darkThreshold,
+                minAllowedTopFraction = minAllowedTopFraction,
+                maxAllowedBottomFraction = maxAllowedBottomFraction,
+                excludedHeaderBottomFraction = excludedHeaderBottomFraction,
+                excludedFooterTopFraction = excludedFooterTopFraction,
+                protectedBands = protectedBands,
+                enforceSafetyCheck = false
+            )
 
-            var minX = w
-            var minY = h
-            var maxX = -1
-            var maxY = -1
-
-            var y = 0
-            while (y < h) {
-                val rowOffset = y * w
-                var x = 0
-                while (x < w) {
-                    val px = pixels[rowOffset + x]
-                    val a = (px ushr 24) and 0xFF
-                    if (a > 20) {
-                        val r = (px ushr 16) and 0xFF
-                        val g = (px ushr 8) and 0xFF
-                        val b = px and 0xFF
-                        if (r < whiteThreshold || g < whiteThreshold || b < whiteThreshold) {
-                            if (x < minX) minX = x
-                            if (x > maxX) maxX = x
-                            if (y < minY) minY = y
-                            if (y > maxY) maxY = y
-                        }
-                    }
-                    x++
-                }
-                y++
-            }
-
-            if (maxX < minX || maxY < minY) {
+            val cropW = bounds.rightPx - bounds.leftPx
+            val cropH = bounds.bottomPx - bounds.topPx
+            if (cropW < 16 || cropH < 16 ||
+                (bounds.leftPx == 0 && bounds.topPx == 0 && cropW == w && cropH == h)
+            ) {
                 return source
             }
 
-            val left = (minX - paddingPx).coerceIn(0, w - 1)
-            val top = (minY - paddingPx).coerceIn(0, h - 1)
-            val right = (maxX + paddingPx + 1).coerceIn(left + 1, w)
-            val bottom = (maxY + paddingPx + 1).coerceIn(top + 1, h)
-
-            val cropW = right - left
-            val cropH = bottom - top
-            if (cropW < 16 || cropH < 16 || (left == 0 && top == 0 && cropW == w && cropH == h)) {
-                return source
-            }
-
-            Bitmap.createBitmap(source, left, top, cropW, cropH)
+            Bitmap.createBitmap(source, bounds.leftPx, bounds.topPx, cropW, cropH)
         } catch (_: Exception) {
             source
         }

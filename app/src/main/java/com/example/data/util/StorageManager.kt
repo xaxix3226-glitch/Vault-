@@ -81,6 +81,8 @@ object StorageManager {
     private const val PAPERS_DIR_NAME = "papers"
     private const val PAPER_COVERS_DIR_NAME = "paper_covers"
     private const val NOTES_DIR_NAME = "note_attachments"
+    private const val NOTE_PICTURES_DIR_NAME = NotePictureStorage.NOTE_PICTURES_DIR
+    private const val REFERENCE_SHEETS_DIR_NAME = ReferenceSheetStorage.REFERENCE_SHEETS_DIR
     private const val COVERS_DIR_NAME = "note_covers"
     private const val RECOVERED_DIR_NAME = "recovered"
 
@@ -264,12 +266,14 @@ object StorageManager {
             folderSize(File(context.filesDir, EMBEDDED_MEDIA_DIR_NAME))
         val papersBytes = folderSize(File(context.filesDir, PAPERS_DIR_NAME)) +
             folderSize(File(context.filesDir, PAPER_COVERS_DIR_NAME))
-        val notesBytes = folderSize(File(context.filesDir, NOTES_DIR_NAME))
+        val notesBytes = folderSize(File(context.filesDir, NOTES_DIR_NAME)) +
+            folderSize(File(context.filesDir, NOTE_PICTURES_DIR_NAME))
+        val refSheetsBytes = folderSize(File(context.filesDir, REFERENCE_SHEETS_DIR_NAME))
         val coversBytes = folderSize(File(context.filesDir, COVERS_DIR_NAME))
         val dbFile = context.getDatabasePath("study_vault.db")
         val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
             File(dbFile.parentFile, "study_vault.db-wal").let { if (it.exists()) it.length() else 0L }
-        return (vaultBytes + papersBytes + notesBytes + coversBytes + dbBytes).coerceAtLeast(1024L * 1024L)
+        return (vaultBytes + papersBytes + notesBytes + refSheetsBytes + coversBytes + dbBytes).coerceAtLeast(1024L * 1024L)
     }
 
     suspend fun estimateCompressionWorkBytes(context: Context, db: AppDatabase): Long =
@@ -342,7 +346,11 @@ object StorageManager {
      * Permanently deletes PDF or cover files ONLY IF no remaining NoteDocumentEntity or NoteEntity
      * (including items in Trash) references them. Used only on explicit Delete Forever / Empty Trash.
      */
-    suspend fun deleteDocumentFilesIfUnreferenced(db: AppDatabase, candidatePaths: Collection<String?>) {
+    suspend fun deleteDocumentFilesIfUnreferenced(
+        db: AppDatabase,
+        candidatePaths: Collection<String?>,
+        context: Context? = null
+    ) {
         val cleanCandidates = candidatePaths.filterNotNull().filter { it.isNotBlank() }
         if (cleanCandidates.isEmpty()) return
 
@@ -355,11 +363,37 @@ object StorageManager {
             note.getAttachments().forEach { att ->
                 if (att.filePath.isNotBlank()) referenced.add(att.filePath)
             }
+            note.getPictureRelativePaths().forEach { rel ->
+                referenced.add(rel)
+                if (context != null) {
+                    NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath?.let {
+                        referenced.add(it)
+                    }
+                }
+            }
+        }
+        if (context != null) {
+            NoteDraftManager.listAllDraftPictureRelativePaths(context).forEach { rel ->
+                referenced.add(rel)
+                NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath?.let {
+                    referenced.add(it)
+                }
+            }
         }
         db.paperDao().getAllPapersIncludingTrashSync().forEach { paper ->
             if (paper.paperPdfPath.isNotBlank()) referenced.add(paper.paperPdfPath)
             paper.memoPdfPath?.let { if (it.isNotBlank()) referenced.add(it) }
             paper.coverPath?.let { if (it.isNotBlank()) referenced.add(it) }
+        }
+        db.referenceSheetDao().getAllSheetsIncludingTrashSync().forEach { sheet ->
+            sheet.getImagePaths().forEach { rel ->
+                referenced.add(rel)
+                if (context != null) {
+                    ReferenceSheetStorage.resolveSheetFile(context, rel)?.absolutePath?.let {
+                        referenced.add(it)
+                    }
+                }
+            }
         }
 
         cleanCandidates.forEach { path ->
@@ -451,11 +485,31 @@ object StorageManager {
             note.getAttachments().forEach { att ->
                 if (att.filePath.isNotBlank()) referenced.add(att.filePath)
             }
+            note.getPictureRelativePaths().forEach { rel ->
+                referenced.add(rel)
+                NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath?.let {
+                    referenced.add(it)
+                }
+            }
+        }
+        NoteDraftManager.listAllDraftPictureRelativePaths(context).forEach { rel ->
+            referenced.add(rel)
+            NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath?.let {
+                referenced.add(it)
+            }
         }
         db.paperDao().getAllPapersIncludingTrashSync().forEach { paper ->
             if (paper.paperPdfPath.isNotBlank()) referenced.add(paper.paperPdfPath)
             paper.memoPdfPath?.let { if (it.isNotBlank()) referenced.add(it) }
             paper.coverPath?.let { if (it.isNotBlank()) referenced.add(it) }
+        }
+        db.referenceSheetDao().getAllSheetsIncludingTrashSync().forEach { sheet ->
+            sheet.getImagePaths().forEach { rel ->
+                referenced.add(rel)
+                ReferenceSheetStorage.resolveSheetFile(context, rel)?.absolutePath?.let {
+                    referenced.add(it)
+                }
+            }
         }
         var moved = 0
         clean.forEach { path ->
@@ -492,11 +546,22 @@ object StorageManager {
         }
 
         val referencedNotePaths = HashSet<String>()
+        val referencedNotePicturePaths = HashSet<String>()
         val referencedCoverPaths = HashSet<String>()
 
         db.noteDao().getAllNotesIncludingTrashSync().forEach { note ->
             note.getAttachments().forEach { att ->
                 if (att.filePath.isNotBlank()) referencedNotePaths.add(att.filePath)
+            }
+            note.getPictureRelativePaths().forEach { rel ->
+                NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath?.let {
+                    referencedNotePicturePaths.add(it)
+                }
+            }
+        }
+        NoteDraftManager.listAllDraftPictureRelativePaths(context).forEach { rel ->
+            NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath?.let {
+                referencedNotePicturePaths.add(it)
             }
         }
         db.noteDocumentDao().getAllDocumentsIncludingTrashSync().forEach { doc ->
@@ -508,6 +573,17 @@ object StorageManager {
         if (notesDir.exists() && notesDir.isDirectory) {
             notesDir.listFiles()?.forEach { file ->
                 if (file.isFile && file.absolutePath !in referencedNotePaths) {
+                    if (moveFileToRecovered(context, file.absolutePath) != null) {
+                        movedCount++
+                    }
+                }
+            }
+        }
+
+        val notePicturesDir = File(context.filesDir, NOTE_PICTURES_DIR_NAME)
+        if (notePicturesDir.exists() && notePicturesDir.isDirectory) {
+            notePicturesDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.absolutePath !in referencedNotePicturePaths) {
                     if (moveFileToRecovered(context, file.absolutePath) != null) {
                         movedCount++
                     }
@@ -549,6 +625,25 @@ object StorageManager {
         if (paperCoversDir.exists() && paperCoversDir.isDirectory) {
             paperCoversDir.listFiles()?.forEach { file ->
                 if (file.isFile && file.absolutePath !in referencedPaperCoverPaths) {
+                    if (moveFileToRecovered(context, file.absolutePath) != null) {
+                        movedCount++
+                    }
+                }
+            }
+        }
+
+        val referencedRefSheetPaths = HashSet<String>()
+        db.referenceSheetDao().getAllSheetsIncludingTrashSync().forEach { sheet ->
+            sheet.getImagePaths().forEach { rel ->
+                ReferenceSheetStorage.resolveSheetFile(context, rel)?.absolutePath?.let {
+                    referencedRefSheetPaths.add(it)
+                }
+            }
+        }
+        val refSheetsDir = File(context.filesDir, REFERENCE_SHEETS_DIR_NAME)
+        if (refSheetsDir.exists() && refSheetsDir.isDirectory) {
+            refSheetsDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.absolutePath !in referencedRefSheetPaths) {
                     if (moveFileToRecovered(context, file.absolutePath) != null) {
                         movedCount++
                     }
@@ -611,15 +706,17 @@ object StorageManager {
             val papersDir = File(context.filesDir, PAPERS_DIR_NAME)
             val paperCoversDir = File(context.filesDir, PAPER_COVERS_DIR_NAME)
             val notesDir = File(context.filesDir, NOTES_DIR_NAME)
+            val notePicturesDir = File(context.filesDir, NOTE_PICTURES_DIR_NAME)
+            val refSheetsDir = File(context.filesDir, REFERENCE_SHEETS_DIR_NAME)
             val coversDir = File(context.filesDir, COVERS_DIR_NAME)
             val recoveredDir = getRecoveredDir(context)
             val dbFile = context.getDatabasePath("study_vault.db")
             val walFile = File(dbFile.parentFile, "study_vault.db-wal")
             val shmFile = File(dbFile.parentFile, "study_vault.db-shm")
 
-            val vaultBytes = folderSize(vaultDir)
+            val vaultBytes = folderSize(vaultDir) + folderSize(refSheetsDir)
             val papersBytes = folderSize(papersDir) + folderSize(paperCoversDir)
-            val notesBytes = folderSize(notesDir) + folderSize(coversDir)
+            val notesBytes = folderSize(notesDir) + folderSize(notePicturesDir) + folderSize(coversDir)
             val recoveredBytes = folderSize(recoveredDir)
             val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
                 (if (walFile.exists()) walFile.length() else 0L) +
@@ -634,6 +731,9 @@ object StorageManager {
 
             val allDocs = db.noteDocumentDao().getAllDocumentsSync()
             val docsBySubject = allDocs.groupBy { it.subjectId }
+
+            val allNotes = db.noteDao().getAllNotesSync()
+            val notesBySubject = allNotes.groupBy { it.subjectId }
 
             val allPapers = db.paperDao().getAllActivePapersSync()
             val papersBySubject = allPapers.groupBy { it.subjectId }
@@ -656,9 +756,21 @@ object StorageManager {
                     if (d.filePath.isNotBlank()) uniqueDocPaths.add(d.filePath)
                     d.coverPath?.let { if (it.isNotBlank()) uniqueDocPaths.add(it) }
                 }
+                val noteList = notesBySubject[subject.id].orEmpty()
+                val uniqueNotePicPaths = HashSet<String>()
+                noteList.forEach { n ->
+                    n.getPictureRelativePaths().forEach { rel ->
+                        NotePictureStorage.resolvePictureFile(context, rel)?.absolutePath?.let {
+                            uniqueNotePicPaths.add(it)
+                        }
+                    }
+                }
                 val docBytes = uniqueDocPaths.sumOf { path ->
                     val f = File(path)
                     if (f.exists() && f.isFile) f.length() else dSizeFallback(docs, path)
+                } + uniqueNotePicPaths.sumOf { path ->
+                    val f = File(path)
+                    if (f.exists() && f.isFile) f.length() else 0L
                 }
 
                 val subjPapers = papersBySubject[subject.id].orEmpty()

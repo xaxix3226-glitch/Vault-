@@ -13,9 +13,11 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -60,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -129,9 +132,12 @@ fun MainHomeScreen(
     hasAnyData: Boolean = subjects.isNotEmpty(),
     activeImportSession: SavedImportSession? = null,
     continueStudyItem: ContinueStudyInfo? = null,
+    continueStudyItems: List<ContinueStudyInfo> = emptyList(),
     onResumeImportSession: (SavedImportSession) -> Unit = {},
     onDiscardImportSession: () -> Unit = {},
     onContinueStudyClick: (ContinueStudyInfo) -> Unit = {},
+    onContinueStudyStartAgain: (ContinueStudyInfo) -> Unit = onContinueStudyClick,
+    onDismissContinueStudyItem: (Long) -> Unit = {},
     onGetSubjectDeleteImpact: suspend (Long) -> SubjectDeleteImpact = { SubjectDeleteImpact() },
     onSubjectClick: (SubjectEntity) -> Unit,
     onAddSubject: (name: String, color: Long) -> Unit,
@@ -359,12 +365,25 @@ fun MainHomeScreen(
                 }
             }
 
-            // Continue where I left off card
-            continueStudyItem?.let { item ->
-                item(key = "continue_study_card") {
-                    ContinueStudyCard(
-                        info = item,
-                        onClick = { onContinueStudyClick(item) }
+            // Continue studying list (up to 5 most recent, newest first, never expiring)
+            val resolvedContinueItems = if (continueStudyItems.isNotEmpty()) {
+                continueStudyItems
+            } else {
+                listOfNotNull(continueStudyItem)
+            }
+            if (resolvedContinueItems.isNotEmpty()) {
+                item(key = "continue_studying_section") {
+                    ContinueStudyingSection(
+                        items = resolvedContinueItems,
+                        onOpen = { info ->
+                            if (info.isCompleted) {
+                                onContinueStudyStartAgain(info)
+                            } else {
+                                onContinueStudyClick(info)
+                            }
+                        },
+                        onStartAgain = onContinueStudyStartAgain,
+                        onDismiss = { info -> onDismissContinueStudyItem(info.topicId) }
                     )
                 }
             }
@@ -924,103 +943,140 @@ private fun ResumeImportCard(
 }
 
 @Composable
+private fun ContinueStudyingSection(
+    items: List<ContinueStudyInfo>,
+    onOpen: (ContinueStudyInfo) -> Unit,
+    onStartAgain: (ContinueStudyInfo) -> Unit,
+    onDismiss: (ContinueStudyInfo) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("continue_studying_section"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Continue studying",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        items.forEach { info ->
+            ContinueStudyCard(
+                info = info,
+                onClick = { onOpen(info) },
+                onStartAgain = { onStartAgain(info) },
+                onDismiss = { onDismiss(info) }
+            )
+        }
+    }
+}
+
+@Composable
 private fun ContinueStudyCard(
     info: ContinueStudyInfo,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onStartAgain: () -> Unit,
+    onDismiss: () -> Unit
 ) {
-    val thumbPath = info.question.questionImagePath
-    val thumbnail by produceState<Bitmap?>(initialValue = null, key1 = thumbPath) {
-        value = if (!thumbPath.isNullOrBlank()) {
-            withContext(Dispatchers.IO) {
-                val file = File(thumbPath)
-                if (!file.exists()) return@withContext null
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > 260) {
-                    sample *= 2
-                }
-                BitmapFactory.decodeFile(
-                    file.absolutePath,
-                    BitmapFactory.Options().apply { inSampleSize = sample }
-                )
-            }
-        } else null
-    }
-    val subjectColor = Color(info.subjectColor)
-
+    val barColor = Color(info.topicColor)
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .testTag("continue_study_card"),
-        shape = RoundedCornerShape(16.dp),
+            .testTag("continue_study_card_${info.topicId}"),
+        shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.5.dp, subjectColor.copy(alpha = 0.45f)),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .height(IntrinsicSize.Min),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .size(58.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer)
-                    .border(1.dp, subjectColor.copy(alpha = 0.4f), RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center
+                    .width(6.dp)
+                    .fillMaxHeight()
+                    .background(barColor)
+                    .testTag("continue_study_color_bar_${info.topicId}")
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                val bmp = thumbnail
-                if (bmp != null && !bmp.isRecycled) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = info.question.label ?: "Last question preview",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.AutoStories,
-                        contentDescription = null,
-                        tint = subjectColor,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Continue where you left off",
+                    text = info.subjectName,
                     style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${info.subjectName} > ${info.topicName}",
-                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = info.question.label ?: "Practice question #${info.question.id}",
+                    text = info.topicName,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (info.isCompleted) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 2.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "Done",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .testTag("continue_study_done_${info.topicId}")
+                            )
+                        }
+                        Text(
+                            text = "Start again",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable(onClick = onStartAgain)
+                                .testTag("continue_study_start_again_${info.topicId}")
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Question ${info.questionNumber} of ${info.totalQuestions}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("continue_study_position_${info.topicId}")
+                    )
+                }
             }
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = "Continue question",
-                tint = MaterialTheme.colorScheme.primary
-            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("continue_study_dismiss_${info.topicId}")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Clear,
+                    contentDescription = "Remove ${info.topicName} from Continue studying",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }

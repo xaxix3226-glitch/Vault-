@@ -76,4 +76,13 @@ interface TopicDao {
 
     @Query("SELECT COUNT(*) FROM topics WHERE subjectId = :subjectId AND deletedAt IS NULL")
     suspend fun getTopicCountForSubjectSync(subjectId: Long): Int
+
+    @Query("UPDATE topics SET lastQuestionId = :questionId, lastOpenedAt = :openedAt WHERE id = :topicId")
+    suspend fun updateLastOpenedPosition(topicId: Long, questionId: Long, openedAt: Long)
+
+    @Query("UPDATE topics SET lastOpenedAt = NULL WHERE id = :topicId")
+    suspend fun clearFromContinueStudying(topicId: Long)
+
+    @Query("SELECT COUNT(*) FROM topics WHERE deletedAt IS NULL AND lastOpenedAt IS NOT NULL AND lastQuestionId IS NOT NULL")
+    suspend fun countTopicsWithContinuePositionSync(): Int
 }

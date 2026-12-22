@@ -92,6 +92,7 @@ import com.example.data.util.BackupPrefsState
 import com.example.data.util.BackupRestoreMode
 import com.example.data.util.CompressionQuality
 import com.example.data.util.CrashRecoveryManager
+import com.example.data.util.DoneMarkerDuration
 import com.example.data.util.PaperDisplayMode
 import com.example.data.util.StorageManager
 import com.example.data.util.StorageSummary
@@ -103,6 +104,9 @@ import com.example.ui.components.BackupDialog
 import com.example.ui.components.rememberBackupRestoreController
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
@@ -130,6 +134,7 @@ fun SettingsScreen(
     onSetTimerSound: (Boolean) -> Unit = {},
     onSetTimerVibration: (Boolean) -> Unit = {},
     onSetShowTimerOnQuestions: (Boolean) -> Unit = {},
+    onSelectDoneMarkerDuration: (DoneMarkerDuration) -> Unit = {},
     onRefreshStorage: () -> Unit,
     onBack: () -> Unit,
     onOpenStorageSettings: () -> Unit,
@@ -154,6 +159,7 @@ fun SettingsScreen(
     onSelectAiModel: (GeminiModelOption) -> Unit = {},
     onToggleAiWifiOnly: (Boolean) -> Unit = {},
     onToggleAiCutAutomatically: (Boolean) -> Unit = {},
+    onToggleAiTrimEmptySpaceAutomatically: (Boolean) -> Unit = {},
     tesseractState: TesseractDownloadUiState = TesseractDownloadUiState(),
     onSelectAiReaderMode: (ScannedPageReaderMode) -> Unit = {},
     onDownloadTesseractLang: (TesseractLanguage) -> Unit = {},
@@ -188,6 +194,7 @@ fun SettingsScreen(
     }
 
     var showBackupDialog by remember { mutableStateOf(false) }
+    var showDoneDurationDialog by remember { mutableStateOf(false) }
     var isBackingUpOrRestoring by remember { mutableStateOf(false) }
     var backupFeedback by remember { mutableStateOf<String?>(null) }
 
@@ -282,6 +289,7 @@ fun SettingsScreen(
                     onSelectModel = onSelectAiModel,
                     onToggleWifiOnly = onToggleAiWifiOnly,
                     onToggleCutAutomatically = onToggleAiCutAutomatically,
+                    onToggleTrimEmptySpaceAutomatically = onToggleAiTrimEmptySpaceAutomatically,
                     onSelectReaderMode = onSelectAiReaderMode,
                     onDownloadTesseractLang = onDownloadTesseractLang,
                     onCancelTesseractDownload = onCancelTesseractDownload,
@@ -851,6 +859,104 @@ fun SettingsScreen(
                 }
             }
 
+            // Practice Settings Card (Settings > Practice)
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_practice_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(TealContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.CheckCircle,
+                                    contentDescription = null,
+                                    tint = DeepTeal
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column {
+                                Text(
+                                    text = "Practice",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Topic question progress and Done markers",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { showDoneDurationDialog = true }
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                .testTag("settings_done_duration_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Done marker lasts",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Older marks stop counting without being deleted",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = LightTeal
+                                ) {
+                                    Text(
+                                        text = timerPreferences.doneMarkerDuration.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = DeepTeal,
+                                        modifier = Modifier
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                            .testTag("settings_done_duration_value")
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Choose how long Done markers last",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Timer Settings Card (Settings > Timer)
             item {
                 Card(
@@ -1175,6 +1281,70 @@ fun SettingsScreen(
             onSelectBackupFolder = onSelectBackupFolder,
             onRunBackupToFolder = onRunBackupToFolder,
             onMarkUninstallWarningShown = onMarkUninstallWarningShown
+        )
+    }
+
+    if (showDoneDurationDialog) {
+        AlertDialog(
+            onDismissRequest = { showDoneDurationDialog = false },
+            title = {
+                Text(
+                    text = "Done marker lasts",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Marks older than this pause counting towards Done chips and topic totals. Nothing is deleted.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    DoneMarkerDuration.entries.forEach { option ->
+                        val selected = timerPreferences.doneMarkerDuration == option
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSelectDoneMarkerDuration(option)
+                                    showDoneDurationDialog = false
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                .testTag("done_duration_option_${option.name}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    onSelectDoneMarkerDuration(option)
+                                    showDoneDurationDialog = false
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = DeepTeal)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showDoneDurationDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Close", color = DeepTeal, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.testTag("done_duration_picker_dialog")
         )
     }
 }
