@@ -112,7 +112,8 @@ fun PapersScreen(
     onRenamePaper: (PaperEntity, String) -> Unit,
     onMovePaperToFolder: (PaperEntity, Long) -> Unit,
     onReplaceMemo: (paperId: Long, memoUri: Uri, onResult: (Result<Unit>) -> Unit) -> Unit,
-    onDeletePaper: (PaperEntity) -> Unit
+    onDeletePaper: (PaperEntity) -> Unit,
+    onFindQuestions: (PaperEntity) -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -497,6 +498,7 @@ fun PapersScreen(
                                         pendingRenamePaper = paper
                                         renamePaperInput = paper.name
                                     },
+                                    onFindQuestions = { onFindQuestions(paper) },
                                     onMoveToFolder = {
                                         pendingMovePaper = paper
                                     },
@@ -994,7 +996,8 @@ private fun PaperBannerRow(
     onMoveToFolder: () -> Unit,
     onReplaceMemo: () -> Unit,
     onShare: () -> Unit,
-    onMoveToTrash: () -> Unit
+    onMoveToTrash: () -> Unit,
+    onFindQuestions: () -> Unit
 ) {
     var showMenu by remember { mutableStateOf(false) }
     val hasMemo = paper.hasMemo()
@@ -1081,6 +1084,15 @@ private fun PaperBannerRow(
                     expanded = showMenu,
                     onDismissRequest = { showMenu = false }
                 ) {
+                    DropdownMenuItem(
+                        text = { Text("Find questions with AI") },
+                        leadingIcon = { Icon(AppIcons.Topic, contentDescription = null, tint = DeepTeal) },
+                        onClick = {
+                            showMenu = false
+                            onFindQuestions()
+                        },
+                        modifier = Modifier.testTag("paper_menu_find_questions_${paper.id}")
+                    )
                     DropdownMenuItem(
                         text = { Text("Rename") },
                         leadingIcon = { Icon(AppIcons.Edit, contentDescription = null, tint = DeepTeal) },

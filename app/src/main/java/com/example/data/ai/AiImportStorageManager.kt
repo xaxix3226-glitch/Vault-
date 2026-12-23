@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import com.example.data.local.dao.AiImportDao
+import com.example.data.local.entity.PaperEntity
 import com.example.data.util.StorageManager
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -241,6 +242,40 @@ object AiImportStorageManager {
             copiedFiles.forEach { runCatching { it.second.delete() } }
             Result.failure(t)
         }
+    }
+
+    /**
+     * Copies a paper already kept in Papers (and its memo) into the draft folder, so AI import
+     * works on its own copy and the saved paper is never moved or changed.
+     */
+    fun stageLibraryPaper(
+        context: Context,
+        draftId: String,
+        paper: PaperEntity
+    ): Result<Pair<StagedAiDocument, StagedAiDocument?>> = runCatching {
+        fun stage(path: String, name: String, pages: Int): StagedAiDocument {
+            val source = File(path)
+            if (!source.exists() || source.length() <= 0L) {
+                throw IllegalStateException("The saved file for \"$name\" is missing.")
+            }
+            val isPdf = source.extension.lowercase() !in setOf("jpg", "jpeg", "png", "webp")
+            val copy = copyUriToPrivateFile(
+                context, Uri.fromFile(source), getDraftDir(context, draftId),
+                forcePdf = isPdf, suggestedName = source.name
+            )
+            return StagedAiDocument(
+                displayName = name,
+                filePaths = listOf(copy.absolutePath),
+                isPdf = isPdf,
+                pageCount = pages.coerceAtLeast(1),
+                totalBytes = copy.length(),
+                sha256Hash = AiPdfCutLocator.computeDocumentHash(listOf(copy), isPdf)
+            )
+        }
+        val question = stage(paper.paperPdfPath, paper.name, paper.pageCount)
+        val memo = paper.memoPdfPath?.takeIf { it.isNotBlank() && File(it).exists() }
+            ?.let { stage(it, "${paper.name} memo", paper.memoPageCount) }
+        question to memo
     }
 
     fun moveStagedPathsIntoJobDir(

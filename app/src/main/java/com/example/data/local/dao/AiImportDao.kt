@@ -241,6 +241,12 @@ interface AiImportDao {
         savedFullPaperId: Long?
     )
 
+    @Query(
+        "UPDATE ai_import_papers SET saveAsFullPaper = 1, saveFolderId = :folderId, " +
+            "fullPaperSaveStatus = 'PENDING' WHERE id = :paperId"
+    )
+    suspend fun requestFullPaperSave(paperId: Long, folderId: Long)
+
     @Query("UPDATE ai_import_papers SET retryCount = :retryCount WHERE id = :paperId")
     suspend fun updatePaperRetryCount(paperId: Long, retryCount: Int)
 

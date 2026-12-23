@@ -2066,6 +2066,22 @@ class StudyVaultViewModel(
         }
     }
 
+    fun saveAiJobPapersAsFullPapers(
+        jobId: Long,
+        paperIds: List<Long>,
+        folderId: Long,
+        onDone: (Int) -> Unit
+    ) {
+        viewModelScope.launch {
+            val saved = aiRepository.saveJobPapersAsFullPapers(jobId, paperIds, folderId)
+            if (saved > 0) {
+                _hasAnyData.value = true
+                refreshStorageStats()
+            }
+            onDone(saved)
+        }
+    }
+
     fun pauseAiJob(jobId: Long) {
         viewModelScope.launch {
             aiRepository.pauseJob(jobId)

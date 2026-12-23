@@ -96,6 +96,7 @@ import com.example.ui.screens.AddPaperScreen
 import com.example.ui.screens.AiImportFlowScreen
 import com.example.ui.screens.AiImportInboxScreen
 import com.example.ui.screens.AiJobsScreen
+import com.example.ui.screens.FullPaperSavePrompt
 import com.example.ui.screens.AiReviewInitData
 import com.example.ui.screens.ArchivedSubjectsScreen
 import com.example.ui.screens.DocumentViewerScreen
@@ -1223,6 +1224,14 @@ private fun StudyVaultAppContent(
                     },
                     onDeletePaper = { paper ->
                         viewModel.deletePaper(paper.id)
+                    },
+                    onFindQuestions = { paper ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.AiImportSetup(
+                                subjectId = screen.subjectId,
+                                libraryPaperId = paper.id
+                            )
+                        )
                     }
                 )
             }
@@ -2074,6 +2083,8 @@ private fun StudyVaultAppContent(
                 val paperFolders by viewModel.getPaperFoldersForSubject(screen.subjectId)
                     .collectAsStateWithLifecycle(initialValue = emptyList())
                 val activeAiQueueCount by viewModel.activeAiQueueCount.collectAsStateWithLifecycle()
+                val libraryPapers by viewModel.getPapersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
 
                 AiImportFlowScreen(
                     subjectId = screen.subjectId,
@@ -2084,6 +2095,8 @@ private fun StudyVaultAppContent(
                     tesseractState = tesseractState,
                     activeQueueCount = activeAiQueueCount,
                     paperFolders = paperFolders,
+                    libraryPapers = libraryPapers,
+                    initialLibraryPaperId = screen.libraryPaperId,
                     initialPaperFolderId = selectedPaperFolders[screen.subjectId],
                     onCreatePaperFolder = { name, onCreated ->
                         viewModel.createPaperFolder(
@@ -2194,6 +2207,22 @@ private fun StudyVaultAppContent(
                     onStopAndClearJob = { viewModel.clearAiJobToTrash(it, stopRunning = true) },
                     onClearAllFinished = { viewModel.clearFinishedAiJobsToTrash(screen.subjectId) }
                 )
+
+                val promptFolders by viewModel.getPaperFoldersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                FullPaperSavePrompt(
+                    jobs = jobs,
+                    papers = papersForSubject,
+                    results = allResultsForSubject,
+                    folders = promptFolders,
+                    busy = acceptProgress.isRunning,
+                    onCreateFolder = { name, onCreated ->
+                        viewModel.createPaperFolder(screen.subjectId, name, false, onCreated)
+                    },
+                    onSave = { jobId, paperIds, folderId, onDone ->
+                        viewModel.saveAiJobPapersAsFullPapers(jobId, paperIds, folderId, onDone)
+                    }
+                )
             }
 
             is StudyVaultScreen.AiImportInbox -> {
@@ -2294,6 +2323,26 @@ private fun StudyVaultAppContent(
                     onRestoreResult = { viewModel.restoreAiResult(it) },
                     onDeleteDismissedForever = { viewModel.deleteDismissedAiResult(it) },
                     onClearAllDismissed = { viewModel.clearAllDismissedAiResults(screen.subjectId, targetJobId) }
+                )
+
+                val promptJobs by viewModel.getAiJobsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val promptResults by viewModel.getAiAllResultsForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val promptFolders by viewModel.getPaperFoldersForSubject(screen.subjectId)
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                FullPaperSavePrompt(
+                    jobs = promptJobs.filter { targetJobId == null || it.id == targetJobId },
+                    papers = papersList,
+                    results = promptResults,
+                    folders = promptFolders,
+                    busy = acceptProgress.isRunning,
+                    onCreateFolder = { name, onCreated ->
+                        viewModel.createPaperFolder(screen.subjectId, name, false, onCreated)
+                    },
+                    onSave = { jobId, paperIds, folderId, onDone ->
+                        viewModel.saveAiJobPapersAsFullPapers(jobId, paperIds, folderId, onDone)
+                    }
                 )
             }
                 }

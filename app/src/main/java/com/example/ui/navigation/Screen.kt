@@ -61,7 +61,8 @@ sealed interface StudyVaultScreen {
     ) : StudyVaultScreen
     data class AiImportSetup(
         val subjectId: Long,
-        val targetTopicId: Long? = null
+        val targetTopicId: Long? = null,
+        val libraryPaperId: Long? = null
     ) : StudyVaultScreen
     data class AiJobs(
         val subjectId: Long
@@ -178,6 +179,7 @@ sealed interface StudyVaultScreen {
                     put("type", "AiImportSetup")
                     put("subjectId", subjectId)
                     if (targetTopicId != null) put("targetTopicId", targetTopicId)
+                    if (libraryPaperId != null) put("libraryPaperId", libraryPaperId)
                 }
                 is AiJobs -> {
                     put("type", "AiJobs")
@@ -303,7 +305,8 @@ sealed interface StudyVaultScreen {
                 )
                 "AiImportSetup" -> AiImportSetup(
                     subjectId = obj.getLong("subjectId"),
-                    targetTopicId = if (obj.has("targetTopicId")) obj.getLong("targetTopicId") else null
+                    targetTopicId = if (obj.has("targetTopicId")) obj.getLong("targetTopicId") else null,
+                    libraryPaperId = if (obj.has("libraryPaperId")) obj.getLong("libraryPaperId") else null
                 )
                 "AiJobs" -> AiJobs(
                     subjectId = obj.getLong("subjectId")

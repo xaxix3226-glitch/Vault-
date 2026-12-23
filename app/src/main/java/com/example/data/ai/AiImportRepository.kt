@@ -45,7 +45,9 @@ data class StagedPaperDraftInput(
     val memoDoc: StagedAiDocument? = null,
     val saveAsFullPaper: Boolean = false,
     val customPaperName: String? = null,
-    val paperYear: Int? = null
+    val paperYear: Int? = null,
+    /** Set when the source was picked from Papers, so it is never saved there twice. */
+    val libraryPaperId: Long? = null
 )
 
 data class AiAcceptProgress(
@@ -397,11 +399,12 @@ class AiImportRepository(
                         saveAsFullPaper = pair.saveAsFullPaper,
                         saveFolderId = if (pair.saveAsFullPaper) fullPaperFolderId?.takeIf { it > 0L } else null,
                         customPaperName = customName,
-                        fullPaperSaveStatus = if (pair.saveAsFullPaper) {
-                            AiImportPaperEntity.SAVE_STATUS_PENDING
-                        } else {
-                            null
-                        }
+                        fullPaperSaveStatus = when {
+                            pair.libraryPaperId != null -> AiImportPaperEntity.SAVE_STATUS_ALREADY_IN_PAPERS
+                            pair.saveAsFullPaper -> AiImportPaperEntity.SAVE_STATUS_PENDING
+                            else -> null
+                        },
+                        savedFullPaperId = pair.libraryPaperId
                     )
                 }
                 aiImportDao.insertPapers(paperEntities)
@@ -551,6 +554,16 @@ class AiImportRepository(
             )
         }
     }
+
+    /** Keeps papers from an existing job in Papers; returns how many were newly saved. */
+    suspend fun saveJobPapersAsFullPapers(jobId: Long, paperIds: List<Long>, folderId: Long): Int =
+        withContext(Dispatchers.IO) {
+            paperIds.forEach { aiImportDao.requestFullPaperSave(it, folderId) }
+            saveSelectedFullPapersForJob(jobId)
+            aiImportDao.getPapersForJobSync(jobId).count {
+                it.id in paperIds && it.fullPaperSaveStatus == AiImportPaperEntity.SAVE_STATUS_SAVED
+            }
+        }
 
     suspend fun savePendingFullPapersAcrossJobs() = withContext(Dispatchers.IO) {
         val jobIds = aiImportDao.getJobIdsWithPendingFullPaperSavesSync()

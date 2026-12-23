@@ -90,6 +90,7 @@ import com.example.ui.theme.AppIcons
 import com.example.ui.theme.CardSurface
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DarkTeal
+import com.example.data.local.entity.PaperEntity
 import com.example.ui.theme.DeepTeal
 import com.example.ui.theme.InkText
 import com.example.ui.theme.LightAmber
@@ -113,7 +114,8 @@ private data class DraftPaperPairRow(
     val isMemoConfirmed: Boolean = false,
     val isAutoSuggested: Boolean = false,
     val saveAsFullPaper: Boolean = false,
-    val customPaperName: String = ""
+    val customPaperName: String = "",
+    val libraryPaperId: Long? = null
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -131,6 +133,8 @@ fun AiImportFlowScreen(
     paperFolders: List<PaperFolderEntity> = emptyList(),
     initialPaperFolderId: Long? = null,
     onCreatePaperFolder: (name: String, onCreated: (Long) -> Unit) -> Unit = { _, _ -> },
+    libraryPapers: List<PaperEntity> = emptyList(),
+    initialLibraryPaperId: Long? = null,
     onBack: () -> Unit,
     onAddNewTopic: (subjectId: Long, name: String, onAdded: (Long) -> Unit) -> Unit,
     onAcceptPrivacyConsent: () -> Unit,
@@ -210,7 +214,8 @@ fun AiImportFlowScreen(
                     isMemoConfirmed = draft.memoDoc != null,
                     isAutoSuggested = false,
                     saveAsFullPaper = draft.saveAsFullPaper,
-                    customPaperName = draft.customPaperName.orEmpty()
+                    customPaperName = draft.customPaperName.orEmpty(),
+                    libraryPaperId = draft.libraryPaperId
                 )
             }
         )
@@ -304,6 +309,48 @@ fun AiImportFlowScreen(
         }
         val remaining = availableMemos.filterIndexed { idx, _ -> idx !in usedIndices }
         return updatedRows to remaining
+    }
+
+    var showPapersChooser by remember { mutableStateOf(false) }
+
+    fun addFromPapers(chosen: List<PaperEntity>) {
+        stagingError = null
+        val alreadyAdded = paperRows.mapNotNull { it.libraryPaperId }.toSet()
+        val wanted = chosen.filter { it.id !in alreadyAdded }
+            .take((50 - paperRows.size).coerceAtLeast(0))
+        if (wanted.isEmpty()) return
+        isStagingFiles = true
+        scope.launch {
+            val staged = withContext(Dispatchers.IO) {
+                wanted.map { paper ->
+                    paper to AiImportStorageManager.stageLibraryPaper(context, draftId, paper)
+                }
+            }
+            isStagingFiles = false
+            paperRows = paperRows + staged.mapNotNull { (paper, docs) ->
+                docs.getOrNull()?.let { (question, memo) ->
+                    DraftPaperPairRow(
+                        questionDoc = question,
+                        memoDoc = memo,
+                        isMemoConfirmed = memo != null,
+                        libraryPaperId = paper.id
+                    )
+                }
+            }
+            val failed = staged.filter { it.second.isFailure }.map { it.first.name }
+            if (failed.isNotEmpty()) {
+                stagingError = "Couldn't open: ${failed.joinToString(", ")}"
+            }
+        }
+    }
+
+    // "Find questions with AI" from a paper's menu: add that paper once it has loaded.
+    var initialPaperAdded by remember { mutableStateOf(false) }
+    LaunchedEffect(libraryPapers, initialLibraryPaperId) {
+        if (initialPaperAdded || initialLibraryPaperId == null) return@LaunchedEffect
+        val paper = libraryPapers.firstOrNull { it.id == initialLibraryPaperId } ?: return@LaunchedEffect
+        initialPaperAdded = true
+        addFromPapers(listOf(paper))
     }
 
     // Launchers
@@ -554,6 +601,7 @@ fun AiImportFlowScreen(
     val totalMemosCount = attachedMemoCount + unattachedMemoPool.size
     val unconfirmedSuggestionsCount = paperRows.count { it.memoDoc != null && !it.isMemoConfirmed }
     val saveAsFullPaperCount = paperRows.count { it.saveAsFullPaper }
+    val savablePaperCount = paperRows.count { it.libraryPaperId == null }
 
     fun addCurrentRequestChip() {
         val trimmed = requestText.trim()
@@ -577,7 +625,8 @@ fun AiImportFlowScreen(
                 memoDoc = row.memoDoc,
                 saveAsFullPaper = row.saveAsFullPaper,
                 customPaperName = if (row.saveAsFullPaper) cleanedName else null,
-                paperYear = if (row.saveAsFullPaper) parsedYear else null
+                paperYear = if (row.saveAsFullPaper) parsedYear else null,
+                libraryPaperId = row.libraryPaperId
             )
         }
         val pendingTrimmed = requestText.trim()
@@ -768,7 +817,7 @@ fun AiImportFlowScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Keep in Papers ($saveAsFullPaperCount of ${paperRows.size})",
+                                text = "Keep in Papers ($saveAsFullPaperCount of $savablePaperCount)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -777,7 +826,7 @@ fun AiImportFlowScreen(
                                 OutlinedButton(
                                     onClick = {
                                         paperRows = paperRows.map { r ->
-                                            r.copy(
+                                            if (r.libraryPaperId != null) r else r.copy(
                                                 saveAsFullPaper = true,
                                                 customPaperName = r.customPaperName.ifBlank {
                                                     MemoPairingMatcher.cleanPaperTitle(r.questionDoc.displayName)
@@ -785,7 +834,7 @@ fun AiImportFlowScreen(
                                             )
                                         }
                                     },
-                                    enabled = saveAsFullPaperCount < paperRows.size,
+                                    enabled = saveAsFullPaperCount < savablePaperCount,
                                     border = BorderStroke(1.dp, DeepTeal.copy(alpha = 0.5f)),
                                     shape = RoundedCornerShape(999.dp),
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
@@ -978,50 +1027,58 @@ fun AiImportFlowScreen(
                                     }
                                 }
 
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+                                if (row.libraryPaperId != null) {
+                                    Text(
+                                        text = "From Papers · already saved",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
 
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Also save as a full paper",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                        Text(
-                                            text = if (row.memoDoc != null) {
-                                                "Keeps paper with memo attached in Papers"
-                                            } else {
-                                                "Keeps paper without a memo in Papers"
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Also save as a full paper",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = if (row.memoDoc != null) {
+                                                    "Keeps paper with memo attached in Papers"
+                                                } else {
+                                                    "Keeps paper without a memo in Papers"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Switch(
+                                            checked = row.saveAsFullPaper,
+                                            onCheckedChange = { checked ->
+                                                paperRows = paperRows.map { r ->
+                                                    if (r.rowId == row.rowId) {
+                                                        r.copy(
+                                                            saveAsFullPaper = checked,
+                                                            customPaperName = if (checked && r.customPaperName.isBlank()) {
+                                                                MemoPairingMatcher.cleanPaperTitle(r.questionDoc.displayName)
+                                                            } else {
+                                                                r.customPaperName
+                                                            }
+                                                        )
+                                                    } else r
+                                                }
                                             },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            colors = SwitchDefaults.colors(checkedTrackColor = DeepTeal),
+                                            modifier = Modifier.testTag("ai_save_full_paper_switch_$idx")
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Switch(
-                                        checked = row.saveAsFullPaper,
-                                        onCheckedChange = { checked ->
-                                            paperRows = paperRows.map { r ->
-                                                if (r.rowId == row.rowId) {
-                                                    r.copy(
-                                                        saveAsFullPaper = checked,
-                                                        customPaperName = if (checked && r.customPaperName.isBlank()) {
-                                                            MemoPairingMatcher.cleanPaperTitle(r.questionDoc.displayName)
-                                                        } else {
-                                                            r.customPaperName
-                                                        }
-                                                    )
-                                                } else r
-                                            }
-                                        },
-                                        colors = SwitchDefaults.colors(checkedTrackColor = DeepTeal),
-                                        modifier = Modifier.testTag("ai_save_full_paper_switch_$idx")
-                                    )
                                 }
 
                                 if (row.saveAsFullPaper) {
@@ -2021,9 +2078,35 @@ fun AiImportFlowScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Choose images", color = DeepTeal, fontWeight = FontWeight.Bold)
                 }
+                OutlinedButton(
+                    onClick = {
+                        showAddPapersSheet = false
+                        showPapersChooser = true
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .testTag("ai_pick_from_papers_button")
+                ) {
+                    Icon(AppIcons.Document, contentDescription = null, tint = DeepTeal, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Choose from Papers", color = DeepTeal, fontWeight = FontWeight.Bold)
+                }
                 Spacer(modifier = Modifier.height(12.dp))
             }
         }
+    }
+
+    if (showPapersChooser) {
+        ChooseFromPapersDialog(
+            papers = libraryPapers.filter { p -> paperRows.none { it.libraryPaperId == p.id } },
+            onDismiss = { showPapersChooser = false },
+            onChosen = { chosen ->
+                showPapersChooser = false
+                addFromPapers(chosen)
+            }
+        )
     }
 
     // Add Memos picker sheet
