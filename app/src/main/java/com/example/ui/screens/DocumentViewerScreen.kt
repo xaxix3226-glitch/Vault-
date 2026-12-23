@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.foundation.horizontalScroll
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
@@ -2077,6 +2082,13 @@ fun DocumentViewerScreen(
                                 ReviewPreviewSkeleton(label = "Question", accentColor = DeepTeal)
                             }
                             qFile != null && qFile.exists() -> {
+                                CutOverview(
+                                    renderer = paperRenderer,
+                                    fragments = questionFragments,
+                                    trimTop = qTrimTop,
+                                    trimBottom = qTrimBottom,
+                                    accentColor = DeepTeal
+                                )
                                 VerticalTrimPreview(
                                     previewFile = qFile,
                                     title = "Question Cut (${questionFragments.size} page${if (questionFragments.size == 1) "" else "s"})",
@@ -2110,6 +2122,13 @@ fun DocumentViewerScreen(
                                 ReviewPreviewSkeleton(label = "Answer Memo", accentColor = WarmAmber)
                             }
                             aFile != null && aFile.exists() -> {
+                                CutOverview(
+                                    renderer = if (hasSeparateMemo) memoRenderer else paperRenderer,
+                                    fragments = answerFragments,
+                                    trimTop = aTrimTop,
+                                    trimBottom = aTrimBottom,
+                                    accentColor = WarmAmber
+                                )
                                 VerticalTrimPreview(
                                     previewFile = aFile,
                                     title = "Memo Cut (${answerFragments.size} page${if (answerFragments.size == 1) "" else "s"})",
@@ -3551,3 +3570,81 @@ private fun ReviewNumberingNoticeBanner(notice: String) {
     }
 }
 
+
+/**
+ * The original pages with the kept area boxed and everything that was cut off darkened.
+ * [trimTop] and [trimBottom] are fractions of all the pieces stacked together.
+ */
+@Composable
+private fun CutOverview(
+    renderer: DocumentRenderer,
+    fragments: List<CropFragment>,
+    trimTop: Float,
+    trimBottom: Float,
+    accentColor: Color
+) {
+    var pages by remember(renderer, fragments) { mutableStateOf<List<Pair<CropFragment, Bitmap>>>(emptyList()) }
+    LaunchedEffect(renderer, fragments) {
+        pages = withContext(Dispatchers.IO) {
+            fragments.mapNotNull { f -> renderer.renderThumbnail(f.pageIndex, 520)?.let { f to it } }
+        }
+    }
+    if (pages.isEmpty()) return
+
+    // Height of each piece relative to the page width, to map the strand trim onto pages.
+    val heights = pages.map { (f, b) ->
+        (f.bottom - f.top) * b.height / b.width / (f.right - f.left).coerceAtLeast(0.01f)
+    }
+    val total = heights.sum().coerceAtLeast(0.001f)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(12.dp)
+            .testTag("cut_overview"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("Where it was cut", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            var offset = 0f
+            pages.forEachIndexed { index, (f, bmp) ->
+                val start = offset / total
+                val span = (heights[index] / total).coerceAtLeast(0.001f)
+                offset += heights[index]
+                val from = ((trimTop - start) / span).coerceIn(0f, 1f)
+                val to = ((trimBottom - start) / span).coerceIn(0f, 1f)
+                val keptTop = f.top + (f.bottom - f.top) * from
+                val keptBottom = f.top + (f.bottom - f.top) * to
+                Column {
+                    Text("Page ${f.pageIndex + 1}", style = MaterialTheme.typography.labelSmall)
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Cut on page ${f.pageIndex + 1}",
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier
+                            .width(220.dp)
+                            .aspectRatio(bmp.width.toFloat() / bmp.height.toFloat())
+                            .drawWithContent {
+                                drawContent()
+                                val scrim = Color.Black.copy(alpha = 0.55f)
+                                val l = f.left * size.width
+                                val r = f.right * size.width
+                                val t = keptTop * size.height
+                                val b = keptBottom.coerceAtLeast(keptTop) * size.height
+                                drawRect(scrim, Offset.Zero, Size(size.width, t))
+                                drawRect(scrim, Offset(0f, b), Size(size.width, size.height - b))
+                                drawRect(scrim, Offset(0f, t), Size(l, b - t))
+                                drawRect(scrim, Offset(r, t), Size(size.width - r, b - t))
+                                drawRect(accentColor, Offset(l, t), Size(r - l, b - t), style = Stroke(3.dp.toPx()))
+                            }
+                    )
+                }
+            }
+        }
+    }
+}

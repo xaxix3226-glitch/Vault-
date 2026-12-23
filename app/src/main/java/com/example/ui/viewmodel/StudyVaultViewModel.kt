@@ -2178,12 +2178,14 @@ class StudyVaultViewModel(
     fun saveAllAiResultsToTopics(
         jobId: Long,
         topicByLabel: Map<String, Long>,
+        joinSameTopic: Boolean,
         onReport: (BulkAcceptReport) -> Unit
     ) {
         viewModelScope.launch {
             val report = aiRepository.saveAllPendingToTopics(
                 jobId = jobId,
                 topicByLabel = topicByLabel,
+                joinSameTopic = joinSameTopic,
                 onProgress = { _aiAcceptProgress.value = it }
             )
             if (report.acceptedCount > 0) {

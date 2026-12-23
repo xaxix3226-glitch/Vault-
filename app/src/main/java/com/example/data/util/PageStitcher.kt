@@ -458,6 +458,45 @@ object PageStitcher {
     }
 
     /**
+     * Joins already cut strands top to bottom into one, without blank space between them.
+     */
+    fun joinSavedStrands(
+        paths: List<String>,
+        targetDir: File,
+        prefix: String,
+        quality: Int
+    ): StitchOutcome {
+        val pieces = mutableListOf<Bitmap>()
+        var joined: Bitmap? = null
+        var compact: Bitmap? = null
+        return try {
+            for (path in paths) {
+                val bmp = android.graphics.BitmapFactory.decodeFile(path)
+                    ?: return StitchOutcome(errorReason = "Could not read a cut question.")
+                val trimmed = ImageProcessingUtils.trimWhiteMargins(bmp)
+                if (trimmed !== bmp) bmp.recycle()
+                pieces.add(trimmed)
+            }
+            val strand = stitchBitmaps(bitmaps = pieces, gapPx = 0)
+                ?: return StitchOutcome(errorReason = "Could not join the questions.")
+            joined = strand
+            val tight = collapseBlankRuns(strand)
+            compact = tight
+            saveStrandToWebPOutcome(
+                targetDir = targetDir,
+                bitmap = tight,
+                prefix = prefix,
+                quality = quality,
+                deduplicateExisting = true
+            )
+        } catch (_: OutOfMemoryError) {
+            StitchOutcome(errorReason = "Not enough memory to join these questions.")
+        } finally {
+            (pieces + listOfNotNull(joined, compact)).forEach { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    /**
      * Shrinks tall empty bands (inside the strand or at its ends) to a small gap.
      * Rows with any ink are always kept. Returns [source] when there is nothing to remove
      * or on any failure.

@@ -3188,6 +3188,7 @@ class AiImportRepository(
     suspend fun saveAllPendingToTopics(
         jobId: Long,
         topicByLabel: Map<String, Long>,
+        joinSameTopic: Boolean,
         onProgress: ((AiAcceptProgress) -> Unit)? = null
     ): BulkAcceptReport = withContext(Dispatchers.IO) {
         val pending = aiImportDao.getPendingResultsForJobSync(jobId)
@@ -3197,26 +3198,44 @@ class AiImportRepository(
         var needsCheck = 0
         var failed = 0
 
-        pending.forEachIndexed { index, item ->
+        val ready = pending.filter { !it.needsCheck && !it.hasPageError }
+        needsCheck = pending.size - ready.size
+        ready.forEach { item ->
+            topicByLabel[item.questionLabel]?.let { aiImportDao.updateResultTopic(item.id, it) }
+        }
+
+        // Only questions from the same paper bound for the same topic can share a card.
+        val groups: List<List<AiImportResultEntity>> = if (joinSameTopic) {
+            ready.groupBy { it.paperItemId to (topicByLabel[it.questionLabel] ?: it.topicId) }
+                .values.map { group ->
+                    group.sortedWith(compareBy({ it.qFromPage }, { it.qStartYFraction }, { it.questionLabel }))
+                }
+        } else {
+            ready.map { listOf(it) }
+        }
+
+        var done = 0
+        for (group in groups) {
             onProgress?.invoke(
                 AiAcceptProgress(
                     isRunning = true,
-                    processed = index,
+                    processed = done,
                     total = total,
-                    currentLabel = "Saving ${index + 1} of $total (${item.questionLabel})"
+                    currentLabel = "Saving ${group.joinToString { it.questionLabel }}"
                 )
             )
-            if (item.needsCheck || item.hasPageError) {
-                needsCheck++
+            val outcome = if (group.size == 1) {
+                acceptResult(group.first().id, allowDuplicate = false)
             } else {
-                topicByLabel[item.questionLabel]?.let { aiImportDao.updateResultTopic(item.id, it) }
-                when (acceptResult(item.id, allowDuplicate = false)) {
-                    is AcceptAiResultOutcome.Saved -> accepted++
-                    is AcceptAiResultOutcome.DuplicateDetected -> duplicates++
-                    is AcceptAiResultOutcome.NeedsCheckBlocked -> needsCheck++
-                    is AcceptAiResultOutcome.Failed -> failed++
-                }
+                acceptJoined(group.map { it.id })
             }
+            when (outcome) {
+                is AcceptAiResultOutcome.Saved -> accepted += group.size
+                is AcceptAiResultOutcome.DuplicateDetected -> duplicates += group.size
+                is AcceptAiResultOutcome.NeedsCheckBlocked -> needsCheck += group.size
+                is AcceptAiResultOutcome.Failed -> failed += group.size
+            }
+            done += group.size
         }
         onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = total, total = total, currentLabel = "Saved $accepted questions"))
         BulkAcceptReport(
@@ -3225,6 +3244,98 @@ class AiImportRepository(
             skippedNeedsCheckCount = needsCheck,
             failedCount = failed
         )
+    }
+
+    /** Saves several results of one paper as a single question card, in the order given. */
+    private suspend fun acceptJoined(resultIds: List<Long>): AcceptAiResultOutcome = acceptMutex.withLock {
+        val results = resultIds.mapNotNull { aiImportDao.getResultByIdSync(it) }
+        val first = results.firstOrNull()
+            ?: return@withLock AcceptAiResultOutcome.Failed("Result no longer exists.")
+        val paper = aiImportDao.getPaperByIdSync(first.paperItemId)
+            ?: return@withLock AcceptAiResultOutcome.Failed("Source paper files could not be found.")
+        val hasMemo = paper.memoPageCount > 0 && paper.getMemoPaths().isNotEmpty()
+        val vaultDir = StorageManager.getVaultDir(context)
+        val quality = StorageSettings.getQuality(context).webpQuality
+        val tempDir = File(context.cacheDir, "ai_join_${first.id}").apply { mkdirs() }
+
+        try {
+            val questionParts = mutableListOf<String>()
+            val memoParts = mutableListOf<String>()
+            for (result in results) {
+                val question = stitchFromCutOrTrim(
+                    paths = paper.getQuestionPaths(),
+                    isPdf = paper.questionIsPdf,
+                    fromPage = result.qFromPage,
+                    toPage = result.qToPage,
+                    startYFraction = result.qStartYFraction,
+                    endYFraction = result.qEndYFraction,
+                    trimTop = result.trimTop,
+                    trimBottom = result.trimBottom,
+                    targetDir = tempDir,
+                    prefix = "q${result.id}",
+                    quality = quality,
+                    deduplicateExisting = false,
+                    extraPages = result.getExtraQuestionPages()
+                )
+                questionParts.add(
+                    question.result?.filePath
+                        ?: return@withLock AcceptAiResultOutcome.Failed(
+                            question.errorReason ?: "Could not cut question pages."
+                        )
+                )
+                val memoFrom = result.memoFromPage
+                val memoTo = result.memoToPage
+                if (hasMemo && memoFrom != null && memoTo != null) {
+                    val memo = stitchFromCutOrTrim(
+                        paths = paper.getMemoPaths(),
+                        isPdf = paper.memoIsPdf,
+                        fromPage = memoFrom,
+                        toPage = memoTo,
+                        startYFraction = result.memoStartYFraction,
+                        endYFraction = result.memoEndYFraction,
+                        trimTop = result.memoTrimTop,
+                        trimBottom = result.memoTrimBottom,
+                        targetDir = tempDir,
+                        prefix = "a${result.id}",
+                        quality = quality,
+                        deduplicateExisting = false
+                    )
+                    memo.result?.filePath?.let { memoParts.add(it) }
+                }
+            }
+
+            val joined = PageStitcher.joinSavedStrands(questionParts, vaultDir, "q", quality)
+            val saved = joined.result
+                ?: return@withLock AcceptAiResultOutcome.Failed(joined.errorReason ?: "Could not join the questions.")
+            vaultRepository.findDuplicateQuestionInTopic(topicId = first.topicId, candidateHash = saved.sha256Hash)
+                ?.let { return@withLock AcceptAiResultOutcome.DuplicateDetected(it) }
+            val memoPath = if (memoParts.isEmpty()) {
+                null
+            } else {
+                PageStitcher.joinSavedStrands(memoParts, vaultDir, "a", quality).result?.filePath
+                    ?: return@withLock AcceptAiResultOutcome.Failed("Could not join the memos.")
+            }
+
+            val savedId = runCatching {
+                vaultRepository.insertQuestion(
+                    topicId = first.topicId,
+                    questionImagePath = saved.filePath,
+                    answerImagePath = memoPath,
+                    label = null,
+                    isFavourite = false,
+                    subjectId = first.subjectId,
+                    marks = null,
+                    paperYear = null,
+                    paperType = null
+                )
+            }.getOrElse { err ->
+                return@withLock AcceptAiResultOutcome.Failed(err.localizedMessage ?: "Could not save question to topic.")
+            }
+            results.forEach { aiImportDao.markResultAccepted(it.id, savedId) }
+            AcceptAiResultOutcome.Saved(savedId)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     suspend fun dismissResult(resultId: Long) = withContext(Dispatchers.IO) {

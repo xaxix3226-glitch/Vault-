@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -118,8 +119,9 @@ fun AiJobsScreen(
     onSaveAllToTopics: (
         jobId: Long,
         topicByLabel: Map<String, Long>,
+        joinSameTopic: Boolean,
         onReport: (BulkAcceptReport) -> Unit
-    ) -> Unit = { _, _, onReport -> onReport(BulkAcceptReport(0, 0, 0, 0)) },
+    ) -> Unit = { _, _, _, onReport -> onReport(BulkAcceptReport(0, 0, 0, 0)) },
     onAcceptAllHighConfidenceQuestion: (
         jobId: Long,
         questionLabel: String,
@@ -476,9 +478,9 @@ fun AiJobsScreen(
                         },
                         isBulkAcceptBusy = isBulkAcceptBusy || acceptProgress.isRunning,
                         topics = topics,
-                        onSaveAll = { topicByLabel ->
+                        onSaveAll = { topicByLabel, join ->
                             isBulkAcceptBusy = true
-                            onSaveAllToTopics(onlyJob.id, topicByLabel) { report ->
+                            onSaveAllToTopics(onlyJob.id, topicByLabel, join) { report ->
                                 isBulkAcceptBusy = false
                                 Toast.makeText(context, buildBulkAcceptToastMessage(report), Toast.LENGTH_LONG).show()
                             }
@@ -541,9 +543,9 @@ fun AiJobsScreen(
                             },
                             isBulkAcceptBusy = isBulkAcceptBusy || acceptProgress.isRunning,
                             topics = topics,
-                            onSaveAll = { topicByLabel ->
+                            onSaveAll = { topicByLabel, join ->
                                 isBulkAcceptBusy = true
-                                onSaveAllToTopics(job.id, topicByLabel) { report ->
+                                onSaveAllToTopics(job.id, topicByLabel, join) { report ->
                                     isBulkAcceptBusy = false
                                     Toast.makeText(context, buildBulkAcceptToastMessage(report), Toast.LENGTH_LONG).show()
                                 }
@@ -1017,7 +1019,7 @@ private fun AiJobSelectedPageContent(
     isBulkAcceptBusy: Boolean,
     onAcceptAllHighConfidenceQuestion: (String) -> Unit,
     topics: List<TopicEntity>,
-    onSaveAll: (Map<String, Long>) -> Unit,
+    onSaveAll: (Map<String, Long>, Boolean) -> Unit,
     onRetryPaper: (Long) -> Unit,
     onOpenFailedPaperPages: (AiImportPaperEntity) -> Unit,
     onRequestClear: (pendingCount: Int) -> Unit,
@@ -2334,9 +2336,10 @@ private fun SaveAllButton(
     results: List<AiImportResultEntity>,
     topics: List<TopicEntity>,
     enabled: Boolean,
-    onSaveAll: (Map<String, Long>) -> Unit
+    onSaveAll: (Map<String, Long>, Boolean) -> Unit
 ) {
     var showDialog by remember { mutableStateOf(false) }
+    var joinSameTopic by remember { mutableStateOf(false) }
     val chosen = remember { mutableStateMapOf<String, Long>() }
     val byLabel = results.groupBy { it.questionLabel }.toSortedMap()
 
@@ -2365,6 +2368,17 @@ private fun SaveAllButton(
                             "Includes results marked \"Check cut\".",
                             style = MaterialTheme.typography.bodySmall
                         )
+                    }
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { joinSameTopic = !joinSameTopic },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = joinSameTopic, onCheckedChange = { joinSameTopic = it })
+                            Text("Join questions with the same topic into one card")
+                        }
                     }
                     byLabel.forEach { (label, items) ->
                         item(key = label) {
@@ -2399,7 +2413,10 @@ private fun SaveAllButton(
                 TextButton(
                     onClick = {
                         showDialog = false
-                        onSaveAll(byLabel.mapValues { (label, items) -> chosen[label] ?: items.first().topicId })
+                        onSaveAll(
+                            byLabel.mapValues { (label, items) -> chosen[label] ?: items.first().topicId },
+                            joinSameTopic
+                        )
                     }
                 ) { Text("Save all") }
             },

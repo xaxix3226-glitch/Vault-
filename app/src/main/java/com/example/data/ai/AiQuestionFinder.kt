@@ -843,6 +843,25 @@ object AiQuestionFinder {
         return null
     }
 
+    /**
+     * True when line [index] is the first sub-question of question [mainN] + 1, for papers where
+     * the next "QUESTION" heading was not read. Requires that [mainN]'s own numbering was seen
+     * before it and does not appear again after it.
+     */
+    private fun startsNextQuestionNumbering(
+        allLines: List<PaperTextLine>,
+        index: Int,
+        headingIndex: Int,
+        mainN: Int
+    ): Boolean {
+        if (!lineStartsWithN1(allLines[index], mainN + 1)) return false
+        val ownNumber = Regex("""^$mainN\.\d""")
+        fun isOwn(line: PaperTextLine) =
+            ownNumber.containsMatchIn(line.text.trimStart { !it.isLetterOrDigit() })
+        return (headingIndex until index).any { isOwn(allLines[it]) } &&
+            (index + 1 until allLines.size).none { isOwn(allLines[it]) }
+    }
+
     private fun locateQuestionSpanForHeading(
         allLines: List<PaperTextLine>,
         pages: List<PaperPageText>,
@@ -863,7 +882,7 @@ object AiQuestionFinder {
         for (i in (headingIndex + 1) until allLines.size) {
             val line = allLines[i]
             val foreignN = detectAnyOtherMainHeadingAt(allLines, i, mainN, foreignHeadingByLineIdx)
-            if (foreignN != null || isStopLine(line.text)) {
+            if (foreignN != null || isStopLine(line.text) || startsNextQuestionNumbering(allLines, i, headingIndex, mainN)) {
                 nextLineOfMain = line
                 endIdxOfMain = (i - 1).coerceAtLeast(headingIndex)
                 break
