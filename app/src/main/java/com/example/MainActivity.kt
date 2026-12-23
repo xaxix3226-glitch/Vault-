@@ -276,7 +276,6 @@ fun StudyVaultApp(
     }
 
     LaunchedEffect(isFreshStart, retryMigrationTrigger) {
-        if (!isFreshStart) return@LaunchedEffect
         startupTimedOut = false
         delay(MainActivity.STARTUP_TIMEOUT_MS)
         startupTimedOut = true
@@ -402,6 +401,7 @@ fun StudyVaultApp(
                 StudyVaultAppContent(
                     app = app,
                     isStartupVisible = !allowShowContent,
+                    startupTimedOut = startupTimedOut,
                     onInitialDataReady = { firstScreenReady = true },
                     sharedUris = sharedUris,
                     onSharedUrisHandled = onSharedUrisHandled,
@@ -422,6 +422,7 @@ fun StudyVaultApp(
 private fun StudyVaultAppContent(
     app: Application,
     isStartupVisible: Boolean = false,
+    startupTimedOut: Boolean = false,
     onInitialDataReady: () -> Unit = {},
     sharedUris: List<Uri>?,
     onSharedUrisHandled: () -> Unit,
@@ -445,6 +446,13 @@ private fun StudyVaultAppContent(
     if (isStartupVisible) {
         // Hold off composing the first screen until DB data + settings are ready
         // so it renders completely on its very first frame with no layout jump.
+        return
+    }
+
+    // A reopened app can reuse the process (no cold start) but still build a new ViewModel,
+    // so wait for its data too instead of flashing the empty home screen.
+    if (!isInitialDataLoaded && !startupTimedOut) {
+        StartupLoadingScreen(isUpdatingDatabase = false)
         return
     }
 

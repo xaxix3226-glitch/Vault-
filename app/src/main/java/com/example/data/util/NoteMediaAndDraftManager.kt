@@ -83,9 +83,10 @@ object NotePictureStorage {
             val picturesDir = getPicturesDir(context)
 
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(sourceUri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: throw IllegalStateException("Could not open selected picture.")
+            val boundsStream = context.contentResolver.openInputStream(sourceUri)
+                ?: throw IllegalStateException("Could not open selected picture.")
+            // Returns null by design when only measuring, so the result is ignored.
+            boundsStream.use { BitmapFactory.decodeStream(it, null, bounds) }
 
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                 throw IllegalArgumentException("Could not decode selected picture.")
