@@ -440,18 +440,84 @@ object PageStitcher {
             errorReason = "Could not render selected page(s) from ${renderer.documentTitle}."
         )
 
+        val compact = collapseBlankRuns(stitched)
         return try {
             saveStrandToWebPOutcome(
                 targetDir = targetDir,
-                bitmap = stitched,
+                bitmap = compact,
                 prefix = prefix,
                 quality = quality,
                 deduplicateExisting = deduplicateExisting
             )
         } finally {
+            if (compact !== stitched && !compact.isRecycled) compact.recycle()
             if (!stitched.isRecycled) {
                 stitched.recycle()
             }
+        }
+    }
+
+    /**
+     * Shrinks tall empty bands (inside the strand or at its ends) to a small gap.
+     * Rows with any ink are always kept. Returns [source] when there is nothing to remove
+     * or on any failure.
+     */
+    fun collapseBlankRuns(source: Bitmap): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w < 24 || h < 24) return source
+        return try {
+            val minRun = maxOf(80, (w * 0.07f).toInt())
+            val keep = 24 // blank rows left on each side of the content
+            val row = IntArray(w)
+            val hasInk = BooleanArray(h) { y ->
+                source.getPixels(row, 0, w, 0, y, w, 1)
+                row.count { ImageProcessingUtils.isDarkInkPixel(it, darkThreshold = 210) } >= 2
+            }
+            if (hasInk.none { it }) return source
+
+            // Ranges of rows to keep, as (start, endExclusive)
+            val kept = mutableListOf<Pair<Int, Int>>()
+            var start = 0
+            var y = 0
+            while (y < h) {
+                if (hasInk[y]) {
+                    y++
+                    continue
+                }
+                var end = y
+                while (end < h && !hasInk[end]) end++
+                if (end - y >= minRun) {
+                    val cutFrom = if (y == 0) 0 else y + keep
+                    val cutTo = if (end == h) h else end - keep
+                    if (cutFrom > start) kept.add(start to cutFrom)
+                    start = cutTo
+                }
+                y = end
+            }
+            if (start < h) kept.add(start to h)
+
+            val outH = kept.sumOf { it.second - it.first }
+            if (outH <= 0 || outH == h) return source
+
+            val out = Bitmap.createBitmap(w, outH, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(out)
+            var dstY = 0
+            for ((from, to) in kept) {
+                val sliceH = to - from
+                canvas.drawBitmap(
+                    source,
+                    android.graphics.Rect(0, from, w, to),
+                    android.graphics.Rect(0, dstY, w, dstY + sliceH),
+                    null
+                )
+                dstY += sliceH
+            }
+            out
+        } catch (_: OutOfMemoryError) {
+            source
+        } catch (_: Exception) {
+            source
         }
     }
 

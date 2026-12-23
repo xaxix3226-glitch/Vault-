@@ -3181,6 +3181,52 @@ class AiImportRepository(
         )
     }
 
+    /**
+     * Saves every pending result of a job in one go, each into the topic chosen for its
+     * question label. Results that still need a page check are skipped.
+     */
+    suspend fun saveAllPendingToTopics(
+        jobId: Long,
+        topicByLabel: Map<String, Long>,
+        onProgress: ((AiAcceptProgress) -> Unit)? = null
+    ): BulkAcceptReport = withContext(Dispatchers.IO) {
+        val pending = aiImportDao.getPendingResultsForJobSync(jobId)
+        val total = pending.size
+        var accepted = 0
+        var duplicates = 0
+        var needsCheck = 0
+        var failed = 0
+
+        pending.forEachIndexed { index, item ->
+            onProgress?.invoke(
+                AiAcceptProgress(
+                    isRunning = true,
+                    processed = index,
+                    total = total,
+                    currentLabel = "Saving ${index + 1} of $total (${item.questionLabel})"
+                )
+            )
+            if (item.needsCheck || item.hasPageError) {
+                needsCheck++
+            } else {
+                topicByLabel[item.questionLabel]?.let { aiImportDao.updateResultTopic(item.id, it) }
+                when (acceptResult(item.id, allowDuplicate = false)) {
+                    is AcceptAiResultOutcome.Saved -> accepted++
+                    is AcceptAiResultOutcome.DuplicateDetected -> duplicates++
+                    is AcceptAiResultOutcome.NeedsCheckBlocked -> needsCheck++
+                    is AcceptAiResultOutcome.Failed -> failed++
+                }
+            }
+        }
+        onProgress?.invoke(AiAcceptProgress(isRunning = false, processed = total, total = total, currentLabel = "Saved $accepted questions"))
+        BulkAcceptReport(
+            acceptedCount = accepted,
+            skippedDuplicateCount = duplicates,
+            skippedNeedsCheckCount = needsCheck,
+            failedCount = failed
+        )
+    }
+
     suspend fun dismissResult(resultId: Long) = withContext(Dispatchers.IO) {
         aiImportDao.markResultDismissed(resultId)
     }

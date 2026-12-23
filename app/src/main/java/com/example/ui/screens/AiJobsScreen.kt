@@ -115,6 +115,11 @@ fun AiJobsScreen(
     onReviewQuestionResults: (jobId: Long, questionLabel: String) -> Unit = { jobId, _ ->
         onReviewJobResults(jobId)
     },
+    onSaveAllToTopics: (
+        jobId: Long,
+        topicByLabel: Map<String, Long>,
+        onReport: (BulkAcceptReport) -> Unit
+    ) -> Unit = { _, _, onReport -> onReport(BulkAcceptReport(0, 0, 0, 0)) },
     onAcceptAllHighConfidenceQuestion: (
         jobId: Long,
         questionLabel: String,
@@ -470,6 +475,14 @@ fun AiJobsScreen(
                             onReviewQuestionResults(onlyJob.id, qLabel)
                         },
                         isBulkAcceptBusy = isBulkAcceptBusy || acceptProgress.isRunning,
+                        topics = topics,
+                        onSaveAll = { topicByLabel ->
+                            isBulkAcceptBusy = true
+                            onSaveAllToTopics(onlyJob.id, topicByLabel) { report ->
+                                isBulkAcceptBusy = false
+                                Toast.makeText(context, buildBulkAcceptToastMessage(report), Toast.LENGTH_LONG).show()
+                            }
+                        },
                         onAcceptAllHighConfidenceQuestion = { qLabel ->
                             isBulkAcceptBusy = true
                             onAcceptAllHighConfidenceQuestion(onlyJob.id, qLabel) { report ->
@@ -527,6 +540,14 @@ fun AiJobsScreen(
                                 onReviewQuestionResults(job.id, qLabel)
                             },
                             isBulkAcceptBusy = isBulkAcceptBusy || acceptProgress.isRunning,
+                            topics = topics,
+                            onSaveAll = { topicByLabel ->
+                                isBulkAcceptBusy = true
+                                onSaveAllToTopics(job.id, topicByLabel) { report ->
+                                    isBulkAcceptBusy = false
+                                    Toast.makeText(context, buildBulkAcceptToastMessage(report), Toast.LENGTH_LONG).show()
+                                }
+                            },
                             onAcceptAllHighConfidenceQuestion = { qLabel ->
                                 isBulkAcceptBusy = true
                                 onAcceptAllHighConfidenceQuestion(job.id, qLabel) { report ->
@@ -995,6 +1016,8 @@ private fun AiJobSelectedPageContent(
     onReviewQuestionResults: (String) -> Unit,
     isBulkAcceptBusy: Boolean,
     onAcceptAllHighConfidenceQuestion: (String) -> Unit,
+    topics: List<TopicEntity>,
+    onSaveAll: (Map<String, Long>) -> Unit,
     onRetryPaper: (Long) -> Unit,
     onOpenFailedPaperPages: (AiImportPaperEntity) -> Unit,
     onRequestClear: (pendingCount: Int) -> Unit,
@@ -1082,6 +1105,20 @@ private fun AiJobSelectedPageContent(
                 onOpenFailedPaperPages = onOpenFailedPaperPages,
                 onRequestClear = { onRequestClear(totalPendingCount) }
             )
+        }
+
+        val saveable = results.filter {
+            it.status == AiImportResultEntity.STATUS_PENDING && !it.hasPageError && !it.needsCheck
+        }
+        if (saveable.isNotEmpty()) {
+            item(key = "save_all_${job.id}") {
+                SaveAllButton(
+                    results = saveable,
+                    topics = topics,
+                    enabled = !isBulkAcceptBusy,
+                    onSaveAll = onSaveAll
+                )
+            }
         }
 
         if (isDailyOrQuota) {
@@ -2288,5 +2325,87 @@ private fun AiJobPaperRow(
                 }
             }
         }
+    }
+}
+
+/** "Save all" button plus a dialog to pick the topic each question is saved to. */
+@Composable
+private fun SaveAllButton(
+    results: List<AiImportResultEntity>,
+    topics: List<TopicEntity>,
+    enabled: Boolean,
+    onSaveAll: (Map<String, Long>) -> Unit
+) {
+    var showDialog by remember { mutableStateOf(false) }
+    val chosen = remember { mutableStateMapOf<String, Long>() }
+    val byLabel = results.groupBy { it.questionLabel }.toSortedMap()
+
+    Button(
+        onClick = { showDialog = true },
+        enabled = enabled,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .testTag("ai_jobs_save_all")
+    ) {
+        Text("Save all (${results.size})", fontWeight = FontWeight.Bold)
+    }
+
+    if (showDialog) {
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            title = { Text("Save each question to") },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        Text(
+                            "Includes results marked \"Check cut\".",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    byLabel.forEach { (label, items) ->
+                        item(key = label) {
+                            var expanded by remember { mutableStateOf(false) }
+                            val topicId = chosen[label] ?: items.first().topicId
+                            val topicName = topics.firstOrNull { it.id == topicId }?.name ?: "Choose topic"
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("$label (${items.size})", modifier = Modifier.weight(1f))
+                                Box {
+                                    OutlinedButton(onClick = { expanded = true }) { Text(topicName) }
+                                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                        topics.forEach { topic ->
+                                            DropdownMenuItem(
+                                                text = { Text(topic.name) },
+                                                onClick = {
+                                                    chosen[label] = topic.id
+                                                    expanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDialog = false
+                        onSaveAll(byLabel.mapValues { (label, items) -> chosen[label] ?: items.first().topicId })
+                    }
+                ) { Text("Save all") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }

@@ -2175,6 +2175,26 @@ class StudyVaultViewModel(
         }
     }
 
+    fun saveAllAiResultsToTopics(
+        jobId: Long,
+        topicByLabel: Map<String, Long>,
+        onReport: (BulkAcceptReport) -> Unit
+    ) {
+        viewModelScope.launch {
+            val report = aiRepository.saveAllPendingToTopics(
+                jobId = jobId,
+                topicByLabel = topicByLabel,
+                onProgress = { _aiAcceptProgress.value = it }
+            )
+            if (report.acceptedCount > 0) {
+                _hasAnyData.value = true
+                _backupPrefs.value = BackupPreferences.recordQuestionAdded(app)
+                refreshStorageStats()
+            }
+            onReport(report)
+        }
+    }
+
     suspend fun ensureAiResultLowResPreview(resultId: Long, forMemo: Boolean): String? {
         return aiRepository.ensureLowResCutPreviewCached(resultId, forMemo)
     }

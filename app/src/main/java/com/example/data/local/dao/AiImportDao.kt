@@ -387,6 +387,9 @@ interface AiImportDao {
         suggestedRefPage: Int?
     )
 
+    @Query("UPDATE ai_import_results SET topicId = :topicId WHERE id = :resultId")
+    suspend fun updateResultTopic(resultId: Long, topicId: Long)
+
     @Query("UPDATE ai_import_results SET status = 'ACCEPTED', savedQuestionId = :savedQuestionId WHERE id = :resultId")
     suspend fun markResultAccepted(resultId: Long, savedQuestionId: Long)
 

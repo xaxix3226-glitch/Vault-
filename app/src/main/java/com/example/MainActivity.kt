@@ -2167,6 +2167,9 @@ private fun StudyVaultAppContent(
                             )
                         )
                     },
+                    onSaveAllToTopics = { targetJobId, topicByLabel, onReport ->
+                        viewModel.saveAllAiResultsToTopics(targetJobId, topicByLabel, onReport)
+                    },
                     onAcceptAllHighConfidenceQuestion = { targetJobId, questionLabel, onReport ->
                         viewModel.acceptAllHighConfidenceAiResults(
                             subjectId = screen.subjectId,
