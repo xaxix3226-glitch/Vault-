@@ -97,7 +97,8 @@ object PageStitcher {
         return try {
             for ((fragIdx, fragment) in validFragments.withIndex()) {
                 val basePage = renderedPagesCache[fragment.pageIndex] ?: run {
-                    val bmp = renderer.renderPageForStitching(fragment.pageIndex)
+                    val rendered = renderer.renderPageForStitching(fragment.pageIndex)
+                    val bmp = if (renderer.isPdf && rendered != null) eraseHeaderFooter(rendered) else rendered
                     if (bmp != null) {
                         renderedPagesCache[fragment.pageIndex] = bmp
                     }
@@ -454,6 +455,77 @@ object PageStitcher {
             if (!stitched.isRecycled) {
                 stitched.recycle()
             }
+        }
+    }
+
+    /**
+     * Paints the running header and footer of a full PDF page white: the download banner,
+     * page number and "Copyright reserved" line. The page keeps its size, so cut positions
+     * still line up. Returns [page] itself on any failure.
+     */
+    fun eraseHeaderFooter(page: Bitmap): Bitmap {
+        val w = page.width
+        val h = page.height
+        if (w < 200 || h < 200) return page
+        return try {
+            val out = if (page.isMutable) page else page.copy(Bitmap.Config.ARGB_8888, true) ?: return page
+            val row = IntArray(w)
+
+            // Blocks of inked rows as [top, bottom, leftmost x]
+            val blocks = mutableListOf<IntArray>()
+            val joinGap = maxOf(2, (h * 0.006f).toInt())
+            for (y in 0 until h) {
+                out.getPixels(row, 0, w, 0, y, w, 1)
+                var count = 0
+                var left = w
+                for (x in 0 until w) {
+                    if (ImageProcessingUtils.isDarkInkPixel(row[x], darkThreshold = 210)) {
+                        count++
+                        if (x < left) left = x
+                    }
+                }
+                if (count < 2) continue
+                val last = blocks.lastOrNull()
+                if (last != null && y - last[1] <= joinGap) {
+                    last[1] = y
+                    last[2] = minOf(last[2], left)
+                } else {
+                    blocks.add(intArrayOf(y, y, left))
+                }
+            }
+
+            var headerEnd = 0
+            var footerStart = h
+            for ((top, bottom, left) in blocks) {
+                if (bottom <= h * 0.075f) headerEnd = bottom + 1
+                // A block only at the right edge is a mark total such as [21], so it stays.
+                if (top >= h * 0.92f && left < w * 0.7f) footerStart = minOf(footerStart, top)
+            }
+
+            val canvas = android.graphics.Canvas(out)
+            val white = android.graphics.Paint().apply { color = android.graphics.Color.WHITE }
+            if (headerEnd > 0) canvas.drawRect(0f, 0f, w.toFloat(), headerEnd.toFloat(), white)
+            if (footerStart < h) canvas.drawRect(0f, footerStart.toFloat(), w.toFloat(), h.toFloat(), white)
+
+            // Coloured banner text overlapping a table that starts at the top of the page.
+            for (y in headerEnd until (h * 0.05f).toInt()) {
+                out.getPixels(row, 0, w, 0, y, w, 1)
+                for (x in 0 until w) {
+                    val px = row[x]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    if (maxOf(r, g, b) - minOf(r, g, b) >= 45) row[x] = android.graphics.Color.WHITE
+                }
+                out.setPixels(row, 0, w, 0, y, w, 1)
+            }
+
+            if (out !== page) page.recycle()
+            out
+        } catch (_: OutOfMemoryError) {
+            page
+        } catch (_: Exception) {
+            page
         }
     }
 

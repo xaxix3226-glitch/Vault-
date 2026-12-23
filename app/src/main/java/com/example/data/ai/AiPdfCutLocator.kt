@@ -431,7 +431,11 @@ object AiPdfCutLocator {
                     decoded.pages.any { it.ocrEngine == OCR_ENGINE_TESSERACT }
                 ScannedPageReaderMode.ML_KIT_THEN_TESSERACT -> false
             }
-            if (decoded != null && !cacheEngineMismatch) {
+            // Text cached before scrambled fonts were detected must be read again.
+            val cachedTextGarbled = decoded != null && decoded.pages.any { page ->
+                !page.usedOcr && looksGarbled(page.lines.map { it.text })
+            }
+            if (decoded != null && !cacheEngineMismatch && !cachedTextGarbled) {
                 _cacheHitCount.incrementAndGet()
                 return decoded
             }
@@ -459,6 +463,24 @@ object AiPdfCutLocator {
             )
         }
         return extracted
+    }
+
+    /**
+     * True when a PDF's stored text is unreadable (fonts without a text mapping), so the page
+     * must be read from its picture instead.
+     */
+    fun looksGarbled(lines: List<String>): Boolean {
+        val text = lines.joinToString(" ")
+        val visible = text.count { !it.isWhitespace() }
+        if (visible < MIN_NON_JUNK_PDF_CHARS) return false
+        val broken = text.count {
+            (it.isISOControl() && !it.isWhitespace()) || it == '\uFFFD' || it in '\uE000'..'\uF8FF'
+        }
+        if (broken > visible * 0.05) return true
+        val inWords = Regex("""\p{L}{3,}""").findAll(text)
+            .filter { match -> match.value.any { it.lowercaseChar() in "aeiouy\u00ea\u00eb\u00e9\u00f4\u0161" } }
+            .sumOf { it.value.length }
+        return inWords < visible * 0.12
     }
 
     private data class DocumentExtractionResult(
@@ -622,7 +644,8 @@ object AiPdfCutLocator {
                             // Delete junk lines from the page after watermark filtering
                             val nonJunkSegments = segments.filter { !AiQuestionFinder.isJunkLine(it.text) }
                             val nonJunkCharCount = nonJunkSegments.sumOf { it.text.trim().length }
-                            val pageScanned = nonJunkCharCount < MIN_NON_JUNK_PDF_CHARS
+                            val pageScanned = nonJunkCharCount < MIN_NON_JUNK_PDF_CHARS ||
+                                looksGarbled(nonJunkSegments.map { it.text })
                             val visualRegions = detectPageVisualRegions(pageObj)
 
                             if (!pageScanned) {
