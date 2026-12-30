@@ -301,6 +301,14 @@ class StudyVaultViewModel(
             initialValue = StudyVaultStats()
         )
 
+    val subjectCardCounts = repository.subjectCardCounts
+        .map { list -> list.associateBy { it.subjectId } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyMap()
+        )
+
     val subjects: StateFlow<List<SubjectEntity>> = repository.allSubjects
         .onEach { _subjectsLoaded.value = true }
         .stateIn(

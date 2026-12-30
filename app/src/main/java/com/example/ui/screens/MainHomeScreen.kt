@@ -1,45 +1,49 @@
 package com.example.ui.screens
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animate
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AutoStories
-import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
@@ -50,58 +54,47 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.DragHandle
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInParent
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.example.data.local.dao.SubjectCardCounts
 import com.example.data.local.entity.SubjectEntity
 import com.example.data.repository.StudyVaultStats
 import com.example.data.repository.SubjectDeleteImpact
@@ -109,21 +102,26 @@ import com.example.data.util.BackupPreferences
 import com.example.data.util.BackupPrefsState
 import com.example.data.util.BackupRestoreMode
 import com.example.data.util.SavedImportSession
+import com.example.data.util.SubjectPins
 import com.example.data.util.TimerSettings
 import com.example.ui.components.AddEditSubjectDialog
 import com.example.ui.components.BackupDialog
 import com.example.ui.components.DeleteSubjectConfirmDialog
-import com.example.ui.components.StatsStrip
 import com.example.ui.components.rememberBackupRestoreController
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepTeal
 import com.example.ui.theme.WarmAmber
 import com.example.ui.viewmodel.ContinueStudyInfo
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.File
+import kotlin.math.abs
+import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** Search only shows once the list is long enough to need it. */
+private const val SEARCH_THRESHOLD = 6
+
+/** How much of each card sits under the card below it. */
+private val CardOverlap = 80.dp
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MainHomeScreen(
     stats: StudyVaultStats,
@@ -156,7 +154,9 @@ fun MainHomeScreen(
     onRunBackupToFolder: ((Result<Int>) -> Unit) -> Unit = {},
     onDismissBackupReminder: () -> Unit = {},
     onMarkUninstallWarningShown: () -> Unit = {},
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    cardCounts: Map<Long, SubjectCardCounts> = emptyMap(),
+    listState: LazyListState = rememberLazyListState()
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -164,27 +164,118 @@ fun MainHomeScreen(
     var deletingSubject by remember { mutableStateOf<Pair<SubjectEntity, SubjectDeleteImpact>?>(null) }
     var subjectSearchQuery by remember { mutableStateOf("") }
 
-    val orderedSubjects = remember { mutableStateListOf<SubjectEntity>() }
-    var draggingSubjectId by remember { mutableStateOf<Long?>(null) }
-    var dragTranslation by remember { mutableStateOf(Offset.Zero) }
-    val cardBoundsMap = remember { mutableStateMapOf<Long, Rect>() }
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(subjects, draggingSubjectId) {
-        if (draggingSubjectId == null) {
-            orderedSubjects.clear()
-            orderedSubjects.addAll(subjects)
+    var pinnedIds by remember { mutableStateOf(SubjectPins.load(context)) }
+    fun pinnedFirst(list: List<SubjectEntity>) = list.sortedByDescending { it.id in pinnedIds }
+
+    val orderedSubjects = remember {
+        mutableStateListOf<SubjectEntity>().apply { addAll(pinnedFirst(subjects)) }
+    }
+    var draggingId by remember { mutableStateOf<Long?>(null) }
+    var draggedTop by remember { mutableFloatStateOf(0f) }
+    var dragTotal by remember { mutableFloatStateOf(0f) }
+    var dragFurthest by remember { mutableFloatStateOf(0f) }
+    var settlingId by remember { mutableStateOf<Long?>(null) }
+    var settleOffset by remember { mutableFloatStateOf(0f) }
+    var menuSubjectId by remember { mutableStateOf<Long?>(null) }
+
+    // The gesture handlers outlive a recomposition, so they read the list through this.
+    val latestSubjects by rememberUpdatedState(subjects)
+    fun resetOrder() {
+        orderedSubjects.clear()
+        orderedSubjects.addAll(pinnedFirst(latestSubjects))
+    }
+    // Not keyed on the drag itself: resetting on drop would flash the old order before the save lands.
+    LaunchedEffect(subjects, pinnedIds) {
+        if (draggingId == null) resetOrder()
+    }
+
+    val showSearch = subjects.size > SEARCH_THRESHOLD
+    val query = if (showSearch) subjectSearchQuery.trim() else ""
+    val shownSubjects = if (query.isBlank()) {
+        orderedSubjects.toList()
+    } else {
+        orderedSubjects.filter { it.name.contains(query, ignoreCase = true) }
+    }
+    val canDrag by rememberUpdatedState(query.isBlank() && orderedSubjects.size > 1)
+
+    fun itemInfo(id: Long) = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
+
+    fun moveIfPassed(id: Long) {
+        val dragged = itemInfo(id) ?: return
+        val center = draggedTop + dragged.size / 2f
+        val from = orderedSubjects.indexOfFirst { it.id == id }
+        if (from < 0) return
+        val target = listState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+            val otherId = info.key as? Long
+            otherId != null && otherId != id &&
+                (otherId in pinnedIds) == (id in pinnedIds) &&
+                center >= info.offset && center <= info.offset + info.size
+        } ?: return
+        val to = orderedSubjects.indexOfFirst { it.id == target.key }
+        if (to < 0) return
+        val middle = target.offset + target.size / 2f
+        if ((to > from && center > middle) || (to < from && center < middle)) {
+            // Hold the scroll position still, otherwise the list follows a moved first item.
+            listState.requestScrollToItem(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset
+            )
+            orderedSubjects.add(to, orderedSubjects.removeAt(from))
         }
     }
 
-    val filteredSubjects = remember(orderedSubjects.toList(), subjectSearchQuery) {
-        val q = subjectSearchQuery.trim()
-        if (q.isBlank()) {
-            orderedSubjects.toList()
-        } else {
-            orderedSubjects.filter { it.name.contains(q, ignoreCase = true) }
+    fun startDrag(id: Long) {
+        val info = itemInfo(id) ?: return
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        draggedTop = info.offset.toFloat()
+        dragTotal = 0f
+        dragFurthest = 0f
+        settlingId = null
+        draggingId = id
+    }
+
+    fun endDrag(cancelled: Boolean) {
+        val id = draggingId ?: return
+        val offset = itemInfo(id)?.let { draggedTop - it.offset } ?: 0f
+        val moved = dragFurthest > with(density) { 12.dp.toPx() }
+        settlingId = id
+        settleOffset = offset
+        draggingId = null
+        when {
+            cancelled -> resetOrder()
+            !moved -> menuSubjectId = id
+            canDrag -> onReorderSubjects(orderedSubjects.map { it.id })
+        }
+        scope.launch {
+            animate(offset, 0f) { value, _ -> if (settlingId == id) settleOffset = value }
+            if (settlingId == id) settlingId = null
         }
     }
-    val canDragReorder = subjectSearchQuery.isBlank() && orderedSubjects.size > 1
+
+    // Scroll the list while a card is held against the top or bottom edge.
+    LaunchedEffect(draggingId) {
+        val id = draggingId ?: return@LaunchedEffect
+        val slop = with(density) { 24.dp.toPx() }
+        while (draggingId == id) {
+            val info = itemInfo(id)
+            if (info != null) {
+                val below = draggedTop + info.size - listState.layoutInfo.viewportEndOffset
+                val above = draggedTop - listState.layoutInfo.viewportStartOffset
+                val step = when {
+                    dragTotal > slop && below > 0f -> (below * 0.2f).coerceAtMost(28f)
+                    dragTotal < -slop && above < 0f -> (above * 0.2f).coerceAtLeast(-28f)
+                    else -> 0f
+                }
+                if (step != 0f && listState.scrollBy(step) != 0f) moveIfPassed(id)
+            }
+            withFrameNanos { }
+        }
+    }
 
     val emptyHomeRestoreController = rememberBackupRestoreController(
         defaultMode = BackupRestoreMode.ADD_TO_EXISTING,
@@ -209,92 +300,60 @@ fun MainHomeScreen(
         pendingDeleteTarget = null
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(DeepTeal),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = "StudyVault",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Offline Knowledge Repository",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { showBackupDialog = true },
-                        modifier = Modifier.testTag("backup_menu_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FolderZip,
-                            contentDescription = "Backup & Restore",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.testTag("settings_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Settings",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ),
-                modifier = Modifier.testTag("main_top_bar")
-            )
-        },
-        floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { showAddDialog = true },
-                containerColor = DeepTeal,
-                contentColor = Color.White,
-                icon = { Icon(Icons.Default.Add, contentDescription = "Add Subject") },
-                text = { Text("Add Subject", fontWeight = FontWeight.SemiBold) },
-                modifier = Modifier.testTag("add_subject_fab")
-            )
-        }
-    ) { innerPadding ->
-        LazyColumn(
+    val resolvedContinueItems = if (continueStudyItems.isNotEmpty()) {
+        continueStudyItems
+    } else {
+        listOfNotNull(continueStudyItem)
+    }
+
+    VaultTheme {
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .testTag("main_content_list"),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 88.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .background(VaultColors.Background)
+                .statusBarsPadding()
+                .navigationBarsPadding()
         ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("main_content_list"),
+                contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 32.dp, bottom = 20.dp)
+            ) {
+                item(key = "header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 24.dp)
+                            .testTag("main_top_bar"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Your subjects",
+                            fontSize = 40.sp,
+                            lineHeight = 46.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-1.5).sp,
+                            color = VaultColors.Ink,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(shape = CircleShape, color = Color.White, shadowElevation = 2.dp) {
+                            IconButton(
+                                onClick = onOpenSettings,
+                                modifier = Modifier.size(52.dp).testTag("settings_button")
+                            ) {
+                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = VaultColors.Ink)
+                            }
+                        }
+                    }
+                }
+
             // Gentle 14-day no-backup reminder banner
             if (showFourteenDayReminder) {
                 item(key = "backup_reminder_banner") {
+                    Box(Modifier.padding(bottom = 16.dp)) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = WarmAmber.copy(alpha = 0.14f),
@@ -351,227 +410,161 @@ fun MainHomeScreen(
                             }
                         }
                     }
+                    }
                 }
             }
 
             // Interrupted import resume banner
             activeImportSession?.let { session ->
                 item(key = "resume_import_banner") {
-                    ResumeImportCard(
-                        session = session,
-                        onResume = { onResumeImportSession(session) },
-                        onDiscard = onDiscardImportSession
-                    )
-                }
-            }
-
-            // Continue studying list (up to 5 most recent, newest first, never expiring)
-            val resolvedContinueItems = if (continueStudyItems.isNotEmpty()) {
-                continueStudyItems
-            } else {
-                listOfNotNull(continueStudyItem)
-            }
-            if (resolvedContinueItems.isNotEmpty()) {
-                item(key = "continue_studying_section") {
-                    ContinueStudyingSection(
-                        items = resolvedContinueItems,
-                        onOpen = { info ->
-                            if (info.isCompleted) {
-                                onContinueStudyStartAgain(info)
-                            } else {
-                                onContinueStudyClick(info)
-                            }
-                        },
-                        onStartAgain = onContinueStudyStartAgain,
-                        onDismiss = { info -> onDismissContinueStudyItem(info.topicId) }
-                    )
-                }
-            }
-
-            // Stats Strip (Live from DB)
-            item {
-                StatsStrip(stats = stats)
-            }
-
-            // Section Header + Subject Search
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "My Subjects",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
+                    Box(Modifier.padding(bottom = 16.dp)) {
+                        ResumeImportCard(
+                            session = session,
+                            onResume = { onResumeImportSession(session) },
+                            onDiscard = onDiscardImportSession
                         )
-                        if (subjects.isNotEmpty()) {
-                            Text(
-                                text = if (canDragReorder) "${subjects.size} enrolled • Drag handle to reorder" else "${subjects.size} enrolled",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                     }
+                }
+            }
 
-                    if (subjects.isNotEmpty()) {
+                if (showSearch) {
+                    item(key = "subject_search") {
                         OutlinedTextField(
                             value = subjectSearchQuery,
                             onValueChange = { subjectSearchQuery = it },
-                            placeholder = { Text("Search subjects...") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.Search,
-                                    contentDescription = "Search subjects",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            },
+                            placeholder = { Text("Search subjects") },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                             trailingIcon = {
                                 if (subjectSearchQuery.isNotEmpty()) {
                                     IconButton(
                                         onClick = { subjectSearchQuery = "" },
                                         modifier = Modifier.testTag("clear_subject_search_button")
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Clear,
-                                            contentDescription = "Clear subject search"
-                                        )
+                                        Icon(Icons.Default.Clear, contentDescription = "Clear subject search")
                                     }
                                 }
                             },
                             singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = MaterialTheme.colorScheme.surface,
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
-                            ),
+                            shape = RoundedCornerShape(20.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .padding(bottom = 16.dp)
                                 .testTag("subject_search_input")
                         )
                     }
                 }
-            }
 
-            // Empty State, Search Empty State, or Full-Width Subject Cards (1 per row)
-            if (subjects.isEmpty()) {
-                item(key = "empty_home_hero") {
-                    EmptyHomeHeroCard(
-                        onCreateFirstSubject = { showAddDialog = true },
-                        onRestoreFromBackup = { emptyHomeRestoreController.launchRestorePicker() },
-                        onPopulateSampleData = onPopulateSampleData
-                    )
-                }
-            } else if (filteredSubjects.isEmpty()) {
-                item(key = "empty_subject_search") {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = "No subjects match \"$subjectSearchQuery\"",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            TextButton(onClick = { subjectSearchQuery = "" }) {
-                                Text("Clear search")
-                            }
-                        }
+                if (subjects.isEmpty()) {
+                    item(key = "empty_home_hero") {
+                        EmptyHomeHeroCard(
+                            onCreateFirstSubject = { showAddDialog = true },
+                            onRestoreFromBackup = { emptyHomeRestoreController.launchRestorePicker() },
+                            onPopulateSampleData = onPopulateSampleData
+                        )
                     }
-                }
-            } else {
-                items(
-                    items = filteredSubjects,
-                    key = { it.id }
-                ) { subject ->
-                    val isDragging = draggingSubjectId == subject.id
-                    val updatedBounds = rememberUpdatedState(cardBoundsMap.toMap())
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .zIndex(if (isDragging) 1f else 0f)
-                            .graphicsLayer {
-                                if (isDragging) {
-                                    translationY = dragTranslation.y
-                                    scaleX = 1.02f
-                                    scaleY = 1.02f
+                } else if (shownSubjects.isEmpty() && query.isNotBlank()) {
+                    item(key = "empty_subject_search") {
+                        Text(
+                            text = "No subjects match \"$query\"",
+                            color = VaultColors.Muted,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(24.dp)
+                        )
+                    }
+                } else {
+                    items(items = shownSubjects, key = { it.id }) { subject ->
+                        val id = subject.id
+                        val isDragging = draggingId == id
+                        val isSettling = settlingId == id
+                        val index = shownSubjects.indexOfFirst { it.id == id }
+                        // Colour follows the saved order, so it doesn't change under the finger.
+                        val styleIndex = pinnedFirst(subjects).indexOfFirst { it.id == id }.coerceAtLeast(0)
+                        Box(
+                            modifier = Modifier
+                                .then(if (isDragging || isSettling) Modifier else Modifier.animateItem())
+                                .fillMaxWidth()
+                                .zIndex(if (isDragging || isSettling) 1f else 0f)
+                                .graphicsLayer {
+                                    if (draggingId == id) {
+                                        translationY = itemInfo(id)?.let { draggedTop - it.offset } ?: 0f
+                                        scaleX = 1.03f
+                                        scaleY = 1.03f
+                                    } else if (settlingId == id) {
+                                        translationY = settleOffset
+                                    }
                                 }
-                            }
-                            .onGloballyPositioned { coords ->
-                                cardBoundsMap[subject.id] = coords.boundsInParent()
-                            }
-                    ) {
-                        SubjectCard(
-                            subject = subject,
-                            canReorder = canDragReorder,
-                            isDragging = isDragging,
-                            dragHandleModifier = if (canDragReorder) {
-                                Modifier.pointerInput(subject.id) {
-                                    detectDragGestures(
-                                        onDragStart = {
-                                            draggingSubjectId = subject.id
-                                            dragTranslation = Offset.Zero
-                                        },
-                                        onDragCancel = {
-                                            draggingSubjectId = null
-                                            dragTranslation = Offset.Zero
-                                        },
-                                        onDragEnd = {
-                                            val finalOrder = orderedSubjects.map { it.id }
-                                            draggingSubjectId = null
-                                            dragTranslation = Offset.Zero
-                                            if (finalOrder.isNotEmpty()) {
-                                                onReorderSubjects(finalOrder)
-                                            }
-                                        },
-                                        onDrag = { change, dragAmount ->
+                                .overlapNext(if (index == shownSubjects.lastIndex) 0.dp else CardOverlap)
+                        ) {
+                            StackCard(
+                                subject = subject,
+                                counts = cardCounts[id],
+                                styleIndex = styleIndex,
+                                height = if (index == 0) 250.dp else 220.dp,
+                                isPinned = id in pinnedIds,
+                                isDragging = isDragging,
+                                menuExpanded = menuSubjectId == id,
+                                onMenuChange = { open -> menuSubjectId = if (open) id else null },
+                                dragModifier = Modifier.pointerInput(id) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = { startDrag(id) },
+                                        onDragEnd = { endDrag(cancelled = false) },
+                                        onDragCancel = { endDrag(cancelled = true) },
+                                        onDrag = { change, amount ->
                                             change.consume()
-                                            dragTranslation += dragAmount
-                                            val currentIdx = orderedSubjects.indexOfFirst { it.id == subject.id }
-                                            val bounds = updatedBounds.value[subject.id]
-                                            if (currentIdx >= 0 && bounds != null) {
-                                                val draggedCenter = Offset(bounds.center.x, bounds.center.y + dragTranslation.y)
-                                                val target = updatedBounds.value.entries.firstOrNull { (otherId, otherRect) ->
-                                                    otherId != subject.id &&
-                                                        otherRect.contains(draggedCenter) &&
-                                                        orderedSubjects.any { it.id == otherId }
-                                                }
-                                                if (target != null) {
-                                                    val targetIdx = orderedSubjects.indexOfFirst { it.id == target.key }
-                                                    if (targetIdx >= 0 && targetIdx != currentIdx) {
-                                                        val moved = orderedSubjects.removeAt(currentIdx)
-                                                        orderedSubjects.add(targetIdx, moved)
-                                                        dragTranslation = Offset(
-                                                            dragTranslation.x,
-                                                            dragTranslation.y - (target.value.center.y - bounds.center.y)
-                                                        )
-                                                    }
-                                                }
+                                            dragTotal += amount.y
+                                            dragFurthest = maxOf(dragFurthest, abs(dragTotal))
+                                            if (canDrag && draggingId == id) {
+                                                draggedTop += amount.y
+                                                moveIfPassed(id)
                                             }
                                         }
                                     )
-                                }
-                            } else {
-                                Modifier
-                            },
-                            onClick = { onSubjectClick(subject) },
-                            onRename = { editingSubject = subject },
-                            onArchive = { onArchiveSubject(subject) },
-                            onDelete = { pendingDeleteTarget = subject }
+                                },
+                                onClick = { onSubjectClick(subject) },
+                                onTogglePin = {
+                                    val updated = if (id in pinnedIds) pinnedIds - id else pinnedIds + id
+                                    SubjectPins.save(context, updated)
+                                    pinnedIds = updated
+                                },
+                                onRename = { editingSubject = subject },
+                                onArchive = { onArchiveSubject(subject) },
+                                onDelete = { pendingDeleteTarget = subject }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 28.dp, end = 28.dp, top = 8.dp, bottom = 20.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val latest = resolvedContinueItems.firstOrNull()
+                if (latest != null) {
+                    ContinuePill(
+                        info = latest,
+                        onOpen = {
+                            if (latest.isCompleted) onContinueStudyStartAgain(latest) else onContinueStudyClick(latest)
+                        },
+                        onDismiss = { onDismissContinueStudyItem(latest.topicId) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(14.dp))
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                Surface(shape = CircleShape, color = Color.White, shadowElevation = 6.dp) {
+                    IconButton(
+                        onClick = { showAddDialog = true },
+                        modifier = Modifier.size(72.dp).testTag("add_subject_fab")
+                    ) {
+                        Icon(
+                            Icons.Default.Add,
+                            contentDescription = "Add Subject",
+                            tint = VaultColors.Violet,
+                            modifier = Modifier.size(32.dp)
                         )
                     }
                 }
@@ -682,172 +675,184 @@ fun MainHomeScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** Takes up less height than it draws, so the next card in the list sits on top of its bottom edge. */
+private fun Modifier.overlapNext(overlap: Dp): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    val height = (placeable.height - overlap.roundToPx()).coerceAtLeast(0)
+    layout(placeable.width, height) { placeable.place(0, 0) }
+}
+
 @Composable
-private fun SubjectCard(
+private fun StackCard(
     subject: SubjectEntity,
-    canReorder: Boolean = false,
-    isDragging: Boolean = false,
-    dragHandleModifier: Modifier = Modifier,
+    counts: SubjectCardCounts?,
+    styleIndex: Int,
+    height: Dp,
+    isPinned: Boolean,
+    isDragging: Boolean,
+    menuExpanded: Boolean,
+    onMenuChange: (Boolean) -> Unit,
+    dragModifier: Modifier,
     onClick: () -> Unit,
+    onTogglePin: () -> Unit,
     onRename: () -> Unit,
     onArchive: () -> Unit,
     onDelete: () -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    val subjectColor = Color(subject.color)
+    val style = styleIndex % 3
+    val top by animateColorAsState(
+        when (style) { 0 -> VaultColors.Violet; 1 -> VaultColors.Night; else -> Color.White },
+        label = "cardTop"
+    )
+    val bottom by animateColorAsState(
+        when (style) { 0 -> VaultColors.Indigo; 1 -> VaultColors.Night; else -> Color.White },
+        label = "cardBottom"
+    )
+    val content by animateColorAsState(if (style == 2) VaultColors.Ink else Color.White, label = "cardText")
+    val secondary = when (style) {
+        0 -> Color.White.copy(alpha = 0.9f)
+        1 -> VaultColors.NightMuted
+        else -> VaultColors.Muted
+    }
+    val shape = RoundedCornerShape(36.dp)
 
-    Card(
+    val parts = buildList {
+        if (counts != null) {
+            add("${counts.questionCount} ${if (counts.questionCount == 1) "question" else "questions"}")
+            if (counts.paperCount > 0) {
+                add("${counts.paperCount} ${if (counts.paperCount == 1) "paper" else "papers"}")
+            }
+        }
+        TimerSettings.formatLastPractisedAgo(subject.lastPractisedAt)
+            ?.let { add("Practised " + it.removePrefix("Last practised: ").lowercase()) }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = { menuExpanded = true }
-            )
-            .testTag("subject_card_${subject.id}"),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = if (isDragging) 8.dp else 2.dp),
-        border = BorderStroke(
-            width = if (isDragging) 1.5.dp else 1.dp,
-            color = if (isDragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-        )
+            .height(height)
+            .shadow(if (isDragging) 28.dp else 14.dp, shape)
+            .clip(shape)
+            .background(Brush.linearGradient(listOf(top, bottom)))
+            .clickable(onClick = onClick)
+            // After clickable, so a long press is consumed here and never also counts as a tap.
+            .then(dragModifier)
+            .testTag("subject_card_${subject.id}")
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 20.dp),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth().padding(start = 30.dp, end = 14.dp, top = 26.dp),
+            verticalAlignment = Alignment.Top
         ) {
-            if (canReorder) {
-                Box(
-                    modifier = dragHandleModifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .testTag("subject_drag_handle_${subject.id}"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DragHandle,
-                        contentDescription = "Drag to reorder ${subject.name}",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(subjectColor.copy(alpha = 0.15f))
-                    .border(2.dp, subjectColor, RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Folder,
-                    contentDescription = null,
-                    tint = subjectColor,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.width(10.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f).padding(top = 2.dp)) {
                 Text(
                     text = subject.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
+                    fontSize = 34.sp,
+                    lineHeight = 42.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = content,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                val lastPractisedText = remember(subject.lastPractisedAt) {
-                    TimerSettings.formatLastPractisedAgo(subject.lastPractisedAt)
-                }
-                val subtitleText = lastPractisedText ?: "Tap to open • Long press for options"
-                var subtitleFontSize by remember(subtitleText) {
-                    mutableStateOf(if (lastPractisedText != null) 13.sp else 12.sp)
-                }
                 Text(
-                    text = subtitleText,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = subtitleFontSize),
-                    color = if (lastPractisedText != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (lastPractisedText != null) FontWeight.Medium else FontWeight.Normal,
-                    maxLines = 1,
-                    softWrap = false,
+                    text = parts.joinToString(" · ").ifBlank { "Nothing added yet" },
+                    fontSize = 16.sp,
+                    color = secondary,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    onTextLayout = { result ->
-                        if (result.didOverflowWidth && subtitleFontSize > 9.sp) {
-                            subtitleFontSize = (subtitleFontSize.value - 0.5f).sp
-                        }
-                    },
                     modifier = Modifier.testTag("subject_last_practised_${subject.id}")
                 )
             }
-
+            if (isPinned) {
+                Icon(
+                    Icons.Default.PushPin,
+                    contentDescription = "Pinned",
+                    tint = content,
+                    modifier = Modifier.padding(top = 14.dp).size(20.dp)
+                )
+            }
             Box {
                 IconButton(
-                    onClick = { menuExpanded = true },
+                    onClick = { onMenuChange(true) },
                     modifier = Modifier.testTag("subject_options_${subject.id}")
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Subject options",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Icon(Icons.Default.MoreVert, contentDescription = "Subject options", tint = content)
                 }
-
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
-                ) {
+                DropdownMenu(expanded = menuExpanded, onDismissRequest = { onMenuChange(false) }) {
+                    DropdownMenuItem(
+                        text = { Text(if (isPinned) "Unpin" else "Pin to top") },
+                        leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null) },
+                        onClick = { onMenuChange(false); onTogglePin() },
+                        modifier = Modifier.testTag("menu_pin_subject_${subject.id}")
+                    )
                     DropdownMenuItem(
                         text = { Text("Rename Subject") },
-                        leadingIcon = {
-                            Icon(Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onRename()
-                        },
+                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                        onClick = { onMenuChange(false); onRename() },
                         modifier = Modifier.testTag("menu_rename_subject_${subject.id}")
                     )
                     DropdownMenuItem(
                         text = { Text("Archive subject") },
-                        leadingIcon = {
-                            Icon(Icons.Default.Archive, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onArchive()
-                        },
+                        leadingIcon = { Icon(Icons.Default.Archive, contentDescription = null) },
+                        onClick = { onMenuChange(false); onArchive() },
                         modifier = Modifier.testTag("menu_archive_subject_${subject.id}")
                     )
                     DropdownMenuItem(
                         text = { Text("Delete Subject", color = DangerRed) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        },
+                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed) },
+                        onClick = { onMenuChange(false); onDelete() },
                         modifier = Modifier.testTag("menu_delete_subject_${subject.id}")
                     )
                 }
             }
+        }
+    }
+}
 
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.outlineVariant,
-                modifier = Modifier.size(18.dp)
+@Composable
+private fun ContinuePill(
+    info: ContinueStudyInfo,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = VaultColors.Ink,
+        shadowElevation = 6.dp,
+        modifier = modifier.testTag("continue_studying_section")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOpen)
+                .heightIn(min = 72.dp)
+                .padding(start = 28.dp, end = 8.dp)
+                .testTag("continue_study_card_${info.topicId}"),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (info.isCompleted) {
+                    "${info.topicName} done · Start again"
+                } else {
+                    "Continue ${info.topicName} · ${info.questionNumber} of ${info.totalQuestions}"
+                },
+                color = Color.White,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("continue_study_dismiss_${info.topicId}")
+            ) {
+                Icon(
+                    Icons.Default.Clear,
+                    contentDescription = "Remove ${info.topicName} from Continue studying",
+                    tint = VaultColors.NightMuted
+                )
+            }
         }
     }
 }
@@ -937,145 +942,6 @@ private fun ResumeImportCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Resume", fontWeight = FontWeight.Bold)
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ContinueStudyingSection(
-    items: List<ContinueStudyInfo>,
-    onOpen: (ContinueStudyInfo) -> Unit,
-    onStartAgain: (ContinueStudyInfo) -> Unit,
-    onDismiss: (ContinueStudyInfo) -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("continue_studying_section"),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = "Continue studying",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        items.forEach { info ->
-            ContinueStudyCard(
-                info = info,
-                onClick = { onOpen(info) },
-                onStartAgain = { onStartAgain(info) },
-                onDismiss = { onDismiss(info) }
-            )
-        }
-    }
-}
-
-@Composable
-private fun ContinueStudyCard(
-    info: ContinueStudyInfo,
-    onClick: () -> Unit,
-    onStartAgain: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val barColor = Color(info.topicColor)
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .testTag("continue_study_card_${info.topicId}"),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(IntrinsicSize.Min),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(6.dp)
-                    .fillMaxHeight()
-                    .background(barColor)
-                    .testTag("continue_study_color_bar_${info.topicId}")
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = info.subjectName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = info.topicName,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (info.isCompleted) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 2.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer
-                        ) {
-                            Text(
-                                text = "Done",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                                    .testTag("continue_study_done_${info.topicId}")
-                            )
-                        }
-                        Text(
-                            text = "Start again",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clickable(onClick = onStartAgain)
-                                .testTag("continue_study_start_again_${info.topicId}")
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "Question ${info.questionNumber} of ${info.totalQuestions}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.testTag("continue_study_position_${info.topicId}")
-                    )
-                }
-            }
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.testTag("continue_study_dismiss_${info.topicId}")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Clear,
-                    contentDescription = "Remove ${info.topicName} from Continue studying",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
             }
         }
     }

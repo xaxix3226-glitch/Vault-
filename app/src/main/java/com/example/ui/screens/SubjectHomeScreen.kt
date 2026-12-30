@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,30 +18,29 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.layout.windowInsetsTopHeight
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,31 +49,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.local.entity.SubjectEntity
+import com.example.data.local.entity.TopicEntity
 import com.example.data.repository.SubjectStudyMeta
+import com.example.data.repository.TopicPracticeStats
 import com.example.ui.theme.AppIcons
-import com.example.ui.theme.DarkTeal
 import com.example.ui.theme.DeepTeal
-import com.example.ui.theme.LightAmber
 import com.example.ui.theme.LightTeal
-import com.example.ui.theme.OnAmberText
-import com.example.ui.theme.WarmAmber
-
-private data class SubjectGridItem(
-    val id: String,
-    val title: String,
-    val subtitle: String,
-    val icon: ImageVector,
-    val iconTint: Color,
-    val bgTint: Color,
-    val onClick: () -> Unit
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,616 +91,126 @@ fun SubjectHomeScreen(
     onNavigateToSearch: () -> Unit = {},
     onNavigateToRevisit: () -> Unit = {},
     onNavigateToExportPdf: () -> Unit = {},
-    onNavigateToReferenceSheets: () -> Unit = {}
+    onNavigateToReferenceSheets: () -> Unit = {},
+    topics: List<TopicEntity> = emptyList(),
+    topicStats: Map<Long, TopicPracticeStats> = emptyMap(),
+    onTopicClick: (TopicEntity) -> Unit = {},
+    onPractiseAll: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState()
 ) {
     BackHandler { onBack() }
     var showMissingKeySheet by remember { mutableStateOf(false) }
+    var showAddSheet by remember { mutableStateOf(false) }
+    var showMoreSheet by remember { mutableStateOf(false) }
 
     val subjectName = subject?.name ?: "Subject"
-    val subjectColor = subject?.let { Color(it.color) } ?: DeepTeal
 
-    val gridItems = listOf(
-        SubjectGridItem(
-            id = "practice_problems",
-            title = "Practice Problems",
-            subtitle = "${studyMeta.topicCount} ${if (studyMeta.topicCount == 1) "topic" else "topics"} · ${studyMeta.questionCount} Qs",
-            icon = AppIcons.ListBullets,
-            iconTint = DeepTeal,
-            bgTint = DeepTeal.copy(alpha = 0.12f),
-            onClick = onNavigateToPractice
-        ),
-        SubjectGridItem(
-            id = "papers",
-            title = "Papers",
-            subtitle = "${studyMeta.paperCount} full ${if (studyMeta.paperCount == 1) "paper" else "papers"}",
-            icon = AppIcons.Pdf,
-            iconTint = Color(0xFF059669),
-            bgTint = Color(0xFF059669).copy(alpha = 0.12f),
-            onClick = onNavigateToPapers
-        ),
-        SubjectGridItem(
-            id = "notes",
-            title = "Notes",
-            subtitle = "${studyMeta.notesPdfCount + studyMeta.writtenNotesCount} items",
-            icon = AppIcons.Book,
-            iconTint = Color(0xFF2563EB),
-            bgTint = Color(0xFF2563EB).copy(alpha = 0.12f),
-            onClick = onNavigateToNotes
-        ),
-        SubjectGridItem(
-            id = "favourites",
-            title = "Favourites",
-            subtitle = "${studyMeta.favouritesCount} starred",
-            icon = AppIcons.FavouriteFilled,
-            iconTint = WarmAmber,
-            bgTint = WarmAmber.copy(alpha = 0.15f),
-            onClick = onNavigateToFavourites
-        )
-    )
-
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(12.dp)
-                                .clip(CircleShape)
-                                .background(subjectColor)
-                        )
-                        Spacer(modifier = Modifier.size(10.dp))
-                        Text(
-                            text = subjectName,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.testTag("subject_home_back_button")
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Back,
-                            contentDescription = "Back to home"
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = onNavigateToExportPdf,
-                        modifier = Modifier.testTag("subject_export_pdf_top_button")
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.ExportFile,
-                            contentDescription = "Export as PDF",
-                            tint = DeepTeal
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ),
-                modifier = Modifier.testTag("subject_home_top_bar")
+    VaultTheme {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(VaultColors.Background)
+        ) {
+            // Stays put while the rest scrolls, so the status bar icons always have a dark backing.
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .windowInsetsTopHeight(WindowInsets.statusBars)
+                    .background(VaultColors.Violet)
             )
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("subject_grid"),
-            contentPadding = PaddingValues(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // Subject Banner Header with Live Questions + Papers Count
-            item(span = { GridItemSpan(2) }) {
-                SubjectBanner(
-                    subjectName = subjectName,
-                    subjectColor = subjectColor,
-                    studyMeta = studyMeta
-                )
-            }
 
-            // Subject-wide Search Bar Trigger
-            item(span = { GridItemSpan(2) }) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onNavigateToSearch() }
-                        .testTag("subject_search_card")
-                ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("subject_grid"),
+                contentPadding = PaddingValues(bottom = 16.dp)
+            ) {
+                item(key = "header") {
+                    SheetHeader(
+                        subjectName = subjectName,
+                        paperCount = studyMeta.paperCount,
+                        canPractise = studyMeta.questionCount > 0,
+                        onBack = onBack,
+                        onSearch = onNavigateToSearch,
+                        onMore = { showMoreSheet = true },
+                        onPractiseAll = onPractiseAll,
+                        onPapers = onNavigateToPapers
+                    )
+                }
+
+                item(key = "topics_title") {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = AppIcons.Search,
-                            contentDescription = "Search questions",
-                            tint = DeepTeal,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "Search all questions in $subjectName...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            // Friendly next-step prompt when subject has no topics or no questions yet
-            if (studyMeta.topicCount == 0 || studyMeta.questionCount == 0) {
-                item(span = { GridItemSpan(2) }) {
-                    val needsTopic = studyMeta.topicCount == 0
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, subjectColor.copy(alpha = 0.35f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("subject_next_step_card")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (needsTopic) "Next step: Add a topic" else "Next step: Import a paper",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = if (needsTopic) {
-                                        "Create a topic so you can organize past questions."
-                                    } else {
-                                        "Crop your first past-paper question & memo."
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Button(
-                                onClick = if (needsTopic) onAddTopicClick else onNavigateToImportPaper,
-                                colors = ButtonDefaults.buttonColors(containerColor = DeepTeal),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.testTag(
-                                    if (needsTopic) "subject_next_step_add_topic_button"
-                                    else "subject_next_step_import_button"
-                                )
-                            ) {
-                                Icon(
-                                    imageVector = if (needsTopic) AppIcons.Add else AppIcons.ImportFile,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (needsTopic) "Add a topic" else "Import a paper", fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2x2 Grid Cards: Practice Problems, Papers, Notes, Favourites
-            items(gridItems, key = { it.id }) { item ->
-                SubjectOptionCard(item = item)
-            }
-
-            // Import Paper & Import with AI full-width cards (stacked, distinct flows)
-            item(span = { GridItemSpan(2) }) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = DeepTeal,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 72.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { onNavigateToImportPaper() }
-                            .testTag("grid_card_import_paper")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Color.White.copy(alpha = 0.16f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = AppIcons.ImportFile,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Import Paper",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "Add questions and memos to a topic",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.85f)
-                                )
-                            }
-                            Icon(
-                                imageVector = AppIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.85f)
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = DarkTeal,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 72.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable {
-                                if (!hasAiApiKey) {
-                                    showMissingKeySheet = true
-                                } else {
-                                    onNavigateToAiImport()
-                                }
-                            }
-                            .testTag("grid_card_import_ai")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Color.White.copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = AppIcons.AiSparkle,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Import with AI",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "Find questions in your papers",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.85f)
-                                )
-                            }
-                            Icon(
-                                imageVector = AppIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.85f)
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (showAiJobsRow) {
-                item(span = { GridItemSpan(2) }) {
-                    val summaryLine = aiJobsSummary?.takeIf { it.isNotBlank() }
-                        ?: if (pendingAiInboxCount > 0) {
-                            "$pendingAiInboxCount ${if (pendingAiInboxCount == 1) "result" else "results"} to review"
-                        } else {
-                            "Active or waiting AI import work"
-                        }
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.5.dp, WarmAmber),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 68.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable { onNavigateToAiJobs() }
-                                .testTag("subject_ai_jobs_row")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(LightAmber),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = AppIcons.Schedule,
-                                        contentDescription = null,
-                                        tint = OnAmberText,
-                                        modifier = Modifier.size(21.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "AI jobs",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = summaryLine,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (pendingAiInboxCount > 0) LightAmber else MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier.testTag("ai_jobs_waiting_badge")
-                                ) {
-                                    Text(
-                                        text = if (pendingAiInboxCount > 99) "99+" else pendingAiInboxCount.toString(),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (pendingAiInboxCount > 0) OnAmberText else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Icon(
-                                    imageVector = AppIcons.ChevronRight,
-                                    contentDescription = "Open AI jobs",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        Text(
-                            text = "The AI jobs row only appears while there is work running or waiting.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        )
-                    }
-                }
-            }
-
-            // Questions to revisit card
-            if (studyMeta.revisitCount > 0) {
-                item(span = { GridItemSpan(2) }) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = LightAmber,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { onNavigateToRevisit() }
-                            .testTag("subject_revisit_card")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = AppIcons.FlagFilled,
-                                    contentDescription = null,
-                                    tint = OnAmberText,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column {
-                                    Text(
-                                        text = "${studyMeta.revisitCount} ${if (studyMeta.revisitCount == 1) "question" else "questions"} to revisit",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = OnAmberText
-                                    )
-                                    Text(
-                                        text = "Tap to review flagged questions",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = OnAmberText.copy(alpha = 0.85f)
-                                    )
-                                }
-                            }
-                            Icon(
-                                imageVector = AppIcons.ChevronRight,
-                                contentDescription = "Open revisit questions",
-                                tint = OnAmberText
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Reference sheets row card
-            item(span = { GridItemSpan(2) }) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .clickable { onNavigateToReferenceSheets() }
-                        .testTag("subject_reference_sheets_row")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                            text = "Topics",
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = VaultColors.Ink,
                             modifier = Modifier.weight(1f)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = LightTeal,
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = AppIcons.Functions,
-                                        contentDescription = null,
-                                        tint = DeepTeal,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    text = "Reference sheets",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = if (studyMeta.referenceSheetCount > 0) {
-                                        "${studyMeta.referenceSheetCount} ${if (studyMeta.referenceSheetCount == 1) "sheet" else "sheets"} · Formula sheets & summaries"
-                                    } else {
-                                        "Formula sheets & summaries for practice"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        Icon(
-                            imageVector = AppIcons.ChevronRight,
-                            contentDescription = "Open Reference sheets",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        TextButton(
+                            onClick = onNavigateToPractice,
+                            modifier = Modifier.testTag("grid_card_practice_problems")
+                        ) {
+                            Text("Manage", color = VaultColors.Violet, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        }
                     }
                 }
-            }
 
-            // Export as PDF row card
-            if (studyMeta.questionCount > 0 || studyMeta.paperCount > 0) {
-                item(span = { GridItemSpan(2) }) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { onNavigateToExportPdf() }
-                            .testTag("subject_export_pdf_card")
-                    ) {
-                        Row(
+                items(items = topics, key = { it.id }) { topic ->
+                    val stats = topicStats[topic.id] ?: TopicPracticeStats()
+                    TopicRow(
+                        topic = topic,
+                        stats = stats,
+                        onClick = { onTopicClick(topic) },
+                        modifier = Modifier.animateItem().padding(start = 28.dp, end = 28.dp, bottom = 14.dp)
+                    )
+                }
+
+                // What to do next while the subject is still empty
+                if (studyMeta.topicCount == 0 || studyMeta.questionCount == 0) {
+                    item(key = "next_step") {
+                        val needsTopic = studyMeta.topicCount == 0
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .padding(horizontal = 28.dp)
+                                .testTag("subject_next_step_card"),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = LightTeal,
-                                    modifier = Modifier.size(40.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = AppIcons.ExportFile,
-                                            contentDescription = null,
-                                            tint = DeepTeal,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column {
-                                    Text(
-                                        text = "Export as PDF",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "Combine topics, questions, memos, or papers",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            Icon(
-                                imageVector = AppIcons.ChevronRight,
-                                contentDescription = "Open Export as PDF",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            Text(
+                                text = if (needsTopic) "Start by adding a topic." else "No questions yet.",
+                                color = VaultColors.Muted,
+                                fontSize = 16.sp
                             )
+                            Button(
+                                onClick = if (needsTopic) onAddTopicClick else ({ showAddSheet = true }),
+                                colors = ButtonDefaults.buttonColors(containerColor = VaultColors.Violet),
+                                modifier = Modifier
+                                    .heightIn(min = 52.dp)
+                                    .testTag(
+                                        if (needsTopic) "subject_next_step_add_topic_button"
+                                        else "subject_next_step_import_button"
+                                    )
+                            ) {
+                                Text(if (needsTopic) "Add a topic" else "Add questions", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
             }
-        }
 
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
         if (showAddedToAiJobsBanner) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -717,10 +218,8 @@ fun SubjectHomeScreen(
                 shadowElevation = 8.dp,
                 tonalElevation = 4.dp,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
                     .widthIn(max = 560.dp)
                     .fillMaxWidth()
-                    .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 12.dp)
                     .testTag("subject_ai_added_bar")
             ) {
@@ -773,8 +272,110 @@ fun SubjectHomeScreen(
                 }
             }
         }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 28.dp, end = 28.dp, top = 8.dp, bottom = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (showAiJobsRow) {
+                        val chipText = when {
+                            pendingAiInboxCount > 0 -> "$pendingAiInboxCount to review"
+                            else -> aiJobsSummary?.takeIf { it.isNotBlank() } ?: "AI jobs"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = VaultColors.Amber,
+                            modifier = Modifier
+                                .heightIn(min = 64.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onNavigateToAiJobs() }
+                                .testTag("subject_ai_jobs_row")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = chipText,
+                                    color = VaultColors.AmberInk,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .widthIn(max = 180.dp)
+                                        .padding(horizontal = 22.dp, vertical = 20.dp)
+                                        .testTag("ai_jobs_waiting_badge")
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(14.dp))
+                    }
+                    Button(
+                        onClick = { showAddSheet = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = VaultColors.Ink),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(64.dp)
+                            .testTag("subject_add_questions_button")
+                    ) {
+                        Icon(AppIcons.Add, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Add questions", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
-    }
+
+        if (showAddSheet) {
+            VaultSheet(title = "Add questions", onDismiss = { showAddSheet = false }) {
+                SheetRow(AppIcons.AiSparkle, "Import with AI", "Find questions in your papers", "grid_card_import_ai") {
+                    showAddSheet = false
+                    if (!hasAiApiKey) showMissingKeySheet = true else onNavigateToAiImport()
+                }
+                SheetRow(AppIcons.ImportFile, "Import Paper", "Add questions and memos yourself", "grid_card_import_paper") {
+                    showAddSheet = false
+                    onNavigateToImportPaper()
+                }
+            }
+        }
+
+        if (showMoreSheet) {
+            VaultSheet(title = "More", onDismiss = { showMoreSheet = false }) {
+                fun open(action: () -> Unit) {
+                    showMoreSheet = false
+                    action()
+                }
+                if (studyMeta.revisitCount > 0) {
+                    SheetRow(
+                        AppIcons.FlagFilled,
+                        "To revisit",
+                        "${studyMeta.revisitCount} flagged ${if (studyMeta.revisitCount == 1) "question" else "questions"}",
+                        "subject_revisit_card"
+                    ) { open(onNavigateToRevisit) }
+                }
+                val notes = studyMeta.notesPdfCount + studyMeta.writtenNotesCount
+                SheetRow(AppIcons.Book, "Notes", "$notes ${if (notes == 1) "item" else "items"}", "grid_card_notes") {
+                    open(onNavigateToNotes)
+                }
+                SheetRow(AppIcons.FavouriteFilled, "Favourites", "${studyMeta.favouritesCount} starred", "grid_card_favourites") {
+                    open(onNavigateToFavourites)
+                }
+                val sheets = studyMeta.referenceSheetCount
+                SheetRow(
+                    AppIcons.Functions,
+                    "Reference sheets",
+                    "$sheets ${if (sheets == 1) "sheet" else "sheets"}",
+                    "subject_reference_sheets_row"
+                ) { open(onNavigateToReferenceSheets) }
+                SheetRow(AppIcons.Schedule, "AI jobs", "Imports running or waiting", "subject_more_ai_jobs") {
+                    open(onNavigateToAiJobs)
+                }
+                SheetRow(AppIcons.ExportFile, "Export to PDF", "Questions, memos or papers", "subject_export_pdf_card") {
+                    open(onNavigateToExportPdf)
+                }
+            }
+        }
 
     if (showMissingKeySheet) {
         ModalBottomSheet(
@@ -866,129 +467,188 @@ fun SubjectHomeScreen(
             }
         }
     }
+    }
 }
 
 @Composable
-private fun SubjectBanner(
+private fun SheetHeader(
     subjectName: String,
-    subjectColor: Color,
-    studyMeta: SubjectStudyMeta
+    paperCount: Int,
+    canPractise: Boolean,
+    onBack: () -> Unit,
+    onSearch: () -> Unit,
+    onMore: () -> Unit,
+    onPractiseAll: () -> Unit,
+    onPapers: () -> Unit
 ) {
-    val metaLine = "${studyMeta.questionCount} ${if (studyMeta.questionCount == 1) "question" else "questions"} · " +
-        "${studyMeta.paperCount} ${if (studyMeta.paperCount == 1) "paper" else "papers"}"
-
-    Surface(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("subject_banner"),
-        shape = RoundedCornerShape(20.dp),
-        color = subjectColor.copy(alpha = 0.1f),
-        border = BorderStroke(1.dp, subjectColor.copy(alpha = 0.3f))
+            .background(Brush.linearGradient(listOf(VaultColors.Violet, VaultColors.Indigo)))
+            .testTag("subject_banner")
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp)
-        ) {
-            Text(
-                text = "Subject Dashboard",
-                style = MaterialTheme.typography.labelMedium,
-                color = subjectColor,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(modifier = Modifier.height(4.dp))
+        Column(modifier = Modifier.padding(start = 28.dp, end = 28.dp, top = 24.dp, bottom = 32.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("subject_home_top_bar"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                HeaderButton(AppIcons.Back, "Back to home", "subject_home_back_button", onBack)
+                Spacer(Modifier.weight(1f))
+                HeaderButton(AppIcons.Search, "Search questions", "subject_search_card", onSearch)
+                Spacer(Modifier.width(12.dp))
+                HeaderButton(AppIcons.MoreVert, "More", "subject_more_button", onMore)
+            }
+            val titleSize = when {
+                subjectName.length <= 8 -> 64
+                subjectName.length <= 16 -> 48
+                else -> 38
+            }
             Text(
                 text = subjectName,
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
+                fontSize = titleSize.sp,
+                lineHeight = (titleSize + 8).sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-2).sp,
+                color = Color.White,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 20.dp, bottom = 24.dp)
             )
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                border = BorderStroke(1.dp, subjectColor.copy(alpha = 0.2f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Button(
+                    onClick = onPractiseAll,
+                    enabled = canPractise,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White,
+                        contentColor = VaultColors.Violet,
+                        disabledContainerColor = Color.White.copy(alpha = 0.4f),
+                        disabledContentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier.weight(1f).height(64.dp).testTag("subject_practise_all_button")
                 ) {
-                    Icon(
-                        imageVector = AppIcons.Help,
-                        contentDescription = null,
-                        tint = subjectColor,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = metaLine,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Text("Practise all", fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                Button(
+                    onClick = onPapers,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.16f),
+                        contentColor = Color.White
+                    ),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier.weight(1f).height(64.dp).testTag("grid_card_papers")
+                ) {
+                    Text("Papers · $paperCount", fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
             }
+        }
+        // The rounded top edge of the sheet the topics sit on
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .background(VaultColors.Background, RoundedCornerShape(topStart = 40.dp, topEnd = 40.dp))
+        )
+    }
+}
+
+@Composable
+private fun HeaderButton(icon: ImageVector, description: String, tag: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(52.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.16f))
+    ) {
+        IconButton(onClick = onClick, modifier = Modifier.fillMaxSize().testTag(tag)) {
+            Icon(icon, contentDescription = description, tint = Color.White)
         }
     }
 }
 
 @Composable
-private fun SubjectOptionCard(item: SubjectGridItem) {
-    Card(
-        modifier = Modifier
+private fun TopicRow(
+    topic: TopicEntity,
+    stats: TopicPracticeStats,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(26.dp)
+    Row(
+        modifier = modifier
             .fillMaxWidth()
-            .height(152.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .clickable { item.onClick() }
-            .testTag("grid_card_${item.id}"),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            .shadow(3.dp, shape)
+            .clip(shape)
+            .background(Color.White)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 26.dp, vertical = 20.dp)
+            .testTag("subject_topic_${topic.id}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = topic.name,
+                fontSize = 22.sp,
+                lineHeight = 28.sp,
+                fontWeight = FontWeight.Bold,
+                color = VaultColors.Ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val count = "${stats.totalCount} ${if (stats.totalCount == 1) "question" else "questions"}"
+            Text(
+                text = if (stats.practisedCount > 0) "$count · ${stats.practisedCount} practised" else count,
+                fontSize = 15.sp,
+                color = VaultColors.Muted
+            )
+        }
+        Icon(AppIcons.ChevronRight, contentDescription = null, tint = VaultColors.Muted)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VaultSheet(title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Color.White,
+        scrimColor = VaultColors.Scrim,
+        shape = RoundedCornerShape(topStart = 40.dp, topEnd = 40.dp)
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-            horizontalAlignment = Alignment.Start
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 28.dp, end = 28.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(item.bgTint),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = item.icon,
-                    contentDescription = null,
-                    tint = item.iconTint,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-
-            Column {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = item.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Text(title, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = VaultColors.Ink)
+            content()
         }
+    }
+}
+
+@Composable
+private fun SheetRow(icon: ImageVector, title: String, subtitle: String, tag: String, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(24.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 84.dp)
+            .clip(shape)
+            .background(VaultColors.Background)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 22.dp, vertical = 14.dp)
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = VaultColors.Violet, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.width(18.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = VaultColors.Ink)
+            Text(subtitle, fontSize = 14.sp, color = VaultColors.Muted)
+        }
+        Icon(AppIcons.ChevronRight, contentDescription = null, tint = VaultColors.Muted)
     }
 }

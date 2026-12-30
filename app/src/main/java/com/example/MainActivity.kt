@@ -70,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -717,6 +718,27 @@ private fun StudyVaultAppContent(
                 return@Surface
             }
 
+            // The redesigned screens have their own backgrounds, so pick bar icon colours per screen.
+            val barsView = LocalView.current
+            LaunchedEffect(currentScreen, effectiveDarkTheme) {
+                val window = (barsView.context as? android.app.Activity)?.window ?: return@LaunchedEffect
+                val bars = androidx.core.view.WindowCompat.getInsetsController(window, barsView)
+                val redesigned = currentScreen is StudyVaultScreen.Home ||
+                    currentScreen is StudyVaultScreen.SubjectHome
+                bars.isAppearanceLightStatusBars = when (currentScreen) {
+                    is StudyVaultScreen.Home -> true
+                    is StudyVaultScreen.SubjectHome -> false
+                    else -> !effectiveDarkTheme
+                }
+                bars.isAppearanceLightNavigationBars = redesigned || !effectiveDarkTheme
+            }
+
+            // Kept above the screen switcher so scroll positions survive going back and forth.
+            val homeListState = androidx.compose.foundation.lazy.rememberLazyListState()
+            val subjectListStates = remember {
+                mutableMapOf<Long, androidx.compose.foundation.lazy.LazyListState>()
+            }
+
             Box(modifier = Modifier.fillMaxSize()) {
                 AnimatedContent(
                     targetState = currentScreen,
@@ -726,9 +748,12 @@ private fun StudyVaultAppContent(
                 ) { screen ->
                     when (screen) {
             is StudyVaultScreen.Home -> {
+                val subjectCardCounts by viewModel.subjectCardCounts.collectAsStateWithLifecycle()
                 MainHomeScreen(
                     stats = stats,
                     subjects = subjects,
+                    cardCounts = subjectCardCounts,
+                    listState = homeListState,
                     backupPrefs = backupPrefs,
                     hasAnyData = hasAnyData,
                     activeImportSession = activeImportSession,
@@ -1039,9 +1064,36 @@ private fun StudyVaultAppContent(
                     }
                 }
 
+                val subjectTopics by remember(screen.subjectId) {
+                    viewModel.getTopicsForSubject(screen.subjectId)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val subjectTopicStats by remember(screen.subjectId) {
+                    viewModel.getTopicPracticeStatsForSubject(screen.subjectId)
+                }.collectAsStateWithLifecycle(initialValue = emptyMap())
+
                 SubjectHomeScreen(
                     subject = activeSubject,
                     studyMeta = subjectStudyMeta,
+                    topics = subjectTopics,
+                    topicStats = subjectTopicStats,
+                    listState = subjectListStates.getOrPut(screen.subjectId) {
+                        androidx.compose.foundation.lazy.LazyListState()
+                    },
+                    onTopicClick = { topic ->
+                        viewModel.navigateTo(
+                            StudyVaultScreen.TopicQuestions(screen.subjectId, topic.id, topic.name)
+                        )
+                    },
+                    onPractiseAll = {
+                        viewModel.navigateTo(
+                            StudyVaultScreen.QuestionViewer(
+                                title = activeSubject?.name ?: "All questions",
+                                subjectId = screen.subjectId,
+                                topicId = null,
+                                questionIds = emptyList()
+                            )
+                        )
+                    },
                     onBack = { viewModel.navigateBack() },
                     onNavigateToPractice = {
                         viewModel.navigateTo(StudyVaultScreen.PracticeProblems(screen.subjectId))

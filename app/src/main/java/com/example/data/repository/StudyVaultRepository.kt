@@ -350,6 +350,7 @@ class StudyVaultRepository(private val database: AppDatabase) {
 
     // ---------------- Subjects ----------------
     val allSubjects: Flow<List<SubjectEntity>> = subjectDao.getAllSubjects()
+    val subjectCardCounts = statsDao.getSubjectCardCounts()
     val archivedSubjects: Flow<List<SubjectEntity>> = subjectDao.getArchivedSubjects()
     val archivedSubjectCount: Flow<Int> = subjectDao.getArchivedSubjectCount()
 
