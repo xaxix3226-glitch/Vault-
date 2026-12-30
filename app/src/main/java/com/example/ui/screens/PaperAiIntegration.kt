@@ -49,6 +49,16 @@ fun ChooseFromPapersDialog(
             ) {
                 if (papers.isEmpty()) {
                     Text("No papers saved for this subject yet.")
+                } else {
+                    val allSelected = selectedIds.size == papers.size
+                    CheckRow(
+                        checked = allSelected,
+                        title = "Select all (${papers.size})",
+                        subtitle = null,
+                        onToggle = {
+                            selectedIds = if (allSelected) emptySet() else papers.map { it.id }.toSet()
+                        }
+                    )
                 }
                 papers.forEach { paper ->
                     CheckRow(

@@ -65,6 +65,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -111,9 +112,12 @@ import com.example.ui.theme.LightSuccess
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.WarmAmber
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.thread
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -220,55 +224,53 @@ fun PaperViewerScreen(
     }
 
     val lowMemoryProfile = remember(context) { DeviceCapabilityUtils.getProfile(context) }
-    var session by remember(activePdfPath) { mutableStateOf<PdfDocumentSession?>(null) }
+    // Both PDFs stay open while the viewer is showing, so switching Paper/Memo is instant.
+    val sessions = remember(paper.paperPdfPath, paper.memoPdfPath) {
+        mutableStateMapOf<String, PdfDocumentSession>()
+    }
     LaunchedEffect(activePdfPath, isPdfSource, lowMemoryProfile.lowRamMode) {
-        session = if (isPdfSource) {
-            withContext(Dispatchers.IO) {
+        if (isPdfSource && activePdfPath !in sessions) {
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
                 DataModule.openPdfReaderSession(
                     file = File(activePdfPath),
                     lowRamMode = lowMemoryProfile.lowRamMode
                 )
             }
-        } else {
-            null
+            sessions.put(activePdfPath, opened)?.let { previous -> thread { previous.close() } }
         }
     }
-    DisposableEffect(activePdfPath) {
+    DisposableEffect(sessions) {
         onDispose {
-            session?.close()
+            val open = sessions.values.toList()
+            sessions.clear()
+            // Closing waits for any page being drawn, so keep it off the main thread.
+            thread { open.forEach { it.close() } }
         }
     }
 
-    val activeSession = session
+    val activeSession = sessions[activePdfPath]
     val totalPages = if (!isPdfSource) 1 else (activeSession?.pageCount ?: 0)
-    val startPage = remember(activeTab, totalPages, paper.id) {
-        if (activeTab == PaperViewerTab.PAPER && totalPages > 0) {
-            paper.lastPage.coerceIn(0, totalPages - 1)
-        } else {
-            0
-        }
-    }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = startPage)
+    // Each tab keeps its own scroll position.
+    val paperListState = rememberLazyListState()
+    val memoListState = rememberLazyListState()
+    val listState = if (activeTab == PaperViewerTab.PAPER) paperListState else memoListState
+    var restoredPaperPage by remember(paper.id) { mutableStateOf(false) }
 
     LaunchedEffect(activeTab, totalPages) {
-        if (totalPages > 0) {
-            val targetIdx = if (activeTab == PaperViewerTab.PAPER) {
-                paper.lastPage.coerceIn(0, totalPages - 1)
-            } else {
-                0
-            }
-            listState.scrollToItem(targetIdx)
+        if (!restoredPaperPage && activeTab == PaperViewerTab.PAPER && totalPages > 0) {
+            paperListState.scrollToItem(paper.lastPage.coerceIn(0, totalPages - 1))
+            restoredPaperPage = true
         }
     }
 
-    val currentPageIndex by remember(totalPages) {
+    val currentPageIndex by remember(totalPages, listState) {
         derivedStateOf {
             if (totalPages <= 0) 0 else listState.firstVisibleItemIndex.coerceIn(0, totalPages - 1)
         }
     }
 
     LaunchedEffect(currentPageIndex, totalPages, activeTab) {
-        if (totalPages > 0 && activeTab == PaperViewerTab.PAPER) {
+        if (totalPages > 0 && restoredPaperPage && activeTab == PaperViewerTab.PAPER) {
             onUpdateLastPage(paper.id, currentPageIndex)
         }
     }
@@ -371,10 +373,12 @@ fun PaperViewerScreen(
                     LaunchedEffect(isPdfSource, currentPageIndex, settledRenderWidthPx, activeSession, lowMemoryProfile.enablePreloading) {
                         val pdfSess = activeSession ?: return@LaunchedEffect
                         if (!isPdfSource) return@LaunchedEffect
+                        // Give the page on screen the renderer first.
+                        delay(250)
                         withContext(Dispatchers.IO) {
                             if (lowMemoryProfile.enablePreloading) {
                                 pdfSess.evictDistantPages(currentPageIndex, keepRadius = 8)
-                                pdfSess.prefetchAdjacentPages(currentPageIndex, settledRenderWidthPx, radius = 1)
+                                pdfSess.prefetchAdjacentPages(currentPageIndex, settledRenderWidthPx, radius = 1) { isActive }
                             } else {
                                 pdfSess.evictDistantPages(currentPageIndex, keepRadius = 2)
                             }
@@ -509,7 +513,7 @@ fun PaperViewerScreen(
                                     .fillMaxHeight()
                                     .width(34.dp)
                                     .padding(vertical = 90.dp)
-                                    .pointerInput(totalPages, usableTrackPx) {
+                                    .pointerInput(totalPages, usableTrackPx, listState) {
                                         detectVerticalDragGestures(
                                             onDragStart = { isFastScrolling = true },
                                             onDragEnd = { isFastScrolling = false },
@@ -1142,7 +1146,7 @@ private fun PaperPdfPageItem(
         } else {
             val bmp = withContext(Dispatchers.IO) {
                 try {
-                    session.renderPage(pageIndex, renderWidthPx)
+                    session.renderPage(pageIndex, renderWidthPx) { isActive }
                 } catch (_: OutOfMemoryError) {
                     System.gc()
                     null

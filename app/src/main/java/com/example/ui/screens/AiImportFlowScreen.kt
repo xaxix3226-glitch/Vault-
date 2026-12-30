@@ -1705,6 +1705,30 @@ fun AiImportFlowScreen(
                     }
                 }
 
+                // Bulk add papers that are already saved in the app
+                item(key = "ai_bulk_from_papers") {
+                    OutlinedButton(
+                        onClick = { showPapersChooser = true },
+                        enabled = libraryPapers.isNotEmpty() && !isStagingFiles,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .testTag("ai_bulk_from_papers_button")
+                    ) {
+                        Icon(AppIcons.Document, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (libraryPapers.isEmpty()) {
+                                "No saved papers to add yet"
+                            } else {
+                                "Add from Papers (${libraryPapers.size} saved)"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
                 // 3. Link row: Check which memo goes with which paper (full-screen overview)
                 item {
                     Surface(

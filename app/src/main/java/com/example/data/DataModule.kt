@@ -43,10 +43,20 @@ class PdfDocumentSession(
     val aspectRatios: FloatArray
     val errorType: PdfOpenError?
 
-    // Bounded LRU cache (6MB on low-RAM phones, 24MB otherwise) so 200+ page PDFs stay responsive without OOM
-    private val bitmapCache = object : LruCache<PdfPageCacheKey, Bitmap>(
-        if (lowRamMode) 6 * 1024 * 1024 else 24 * 1024 * 1024
-    ) {
+    // Bounded LRU cache so 200+ page PDFs stay responsive without OOM. A full-width tablet page is
+    // about 8MB, so the budget has to hold several of them or scrolling re-renders every page.
+    private val cacheBytes: Int = if (lowRamMode) {
+        12 * 1024 * 1024
+    } else {
+        (Runtime.getRuntime().maxMemory() / 8)
+            .coerceIn(32L * 1024 * 1024, 64L * 1024 * 1024)
+            .toInt()
+    }
+
+    @Volatile
+    private var closing = false
+
+    private val bitmapCache = object : LruCache<PdfPageCacheKey, Bitmap>(cacheBytes) {
         override fun sizeOf(key: PdfPageCacheKey, value: Bitmap): Int {
             return value.allocationByteCount.coerceAtLeast(1)
         }
@@ -94,12 +104,12 @@ class PdfDocumentSession(
     }
 
     fun getCached(pageIndex: Int, targetWidthPx: Int): Bitmap? {
-        return synchronized(lock) {
-            bitmapCache.get(PdfPageCacheKey(pageIndex, targetWidthPx))?.takeIf { !it.isRecycled }
-        }
+        // No lock here: this is called on the main thread and LruCache is already thread-safe.
+        // Waiting on the render lock would freeze the screen for as long as a page takes to draw.
+        return bitmapCache.get(PdfPageCacheKey(pageIndex, targetWidthPx))?.takeIf { !it.isRecycled }
     }
 
-    fun renderPage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
+    fun renderPage(pageIndex: Int, targetWidthPx: Int, isWanted: () -> Boolean = { true }): Bitmap? {
         if (pageIndex < 0 || pageIndex >= pageCount) return null
         val maxCap = if (lowRamMode) DataModule.DEFAULT_BASE_MAX_WIDTH_PX else DataModule.MAX_RENDER_WIDTH_PX
         val safeW = targetWidthPx.coerceIn(240, maxCap)
@@ -107,6 +117,8 @@ class PdfDocumentSession(
 
         synchronized(lock) {
             bitmapCache.get(key)?.let { if (!it.isRecycled) return it }
+            // Skip pages that were scrolled past while waiting for the renderer.
+            if (closing || !isWanted()) return null
             val r = renderer ?: return null
             return try {
                 r.openPage(pageIndex).use { page ->
@@ -148,14 +160,15 @@ class PdfDocumentSession(
     fun prefetchAdjacentPages(
         centerPageIndex: Int,
         targetWidthPx: Int,
-        radius: Int = 1
+        radius: Int = 1,
+        isWanted: () -> Boolean = { true }
     ) {
         if (pageCount <= 0 || errorType != null) return
         val start = (centerPageIndex - radius).coerceAtLeast(0)
         val end = (centerPageIndex + radius).coerceAtMost(pageCount - 1)
         for (idx in start..end) {
             if (idx != centerPageIndex && getCached(idx, targetWidthPx) == null) {
-                renderPage(idx, targetWidthPx)
+                renderPage(idx, targetWidthPx, isWanted)
             }
         }
     }
@@ -181,6 +194,7 @@ class PdfDocumentSession(
     }
 
     fun close() {
+        closing = true
         synchronized(lock) {
             bitmapCache.evictAll()
             runCatching { renderer?.close() }
